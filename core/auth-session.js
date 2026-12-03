@@ -1570,27 +1570,21 @@ function normalizeSingleSystemVariable(rawName, rawEntry, existingMap) {
 
   const rawValue = entry.value !== undefined && entry.value !== null ? String(entry.value) : '';
   const prev = existingMap.get(name);
-  const value = ((rawValue === '[SECRET]' || rawValue === '[REDACTED]') && prev && prev.value)
-    ? prev.value
-    : rawValue;
+  const isSentinelValue = rawValue === '[SECRET]' || rawValue === '[REDACTED]';
+  const preservedPrevValue = Boolean(isSentinelValue && prev && prev.value);
+  const value = preservedPrevValue ? prev.value : rawValue;
 
   const rawCat = typeof entry.category === 'string' ? entry.category.trim().toLowerCase() : '';
-  const category = SYSTEM_VARIABLE_CATEGORIES.has(rawCat)
+  const prevIsSecretCat = Boolean(prev && SECRET_VARIABLE_CATEGORIES.has(prev.category));
+  const category = (SYSTEM_VARIABLE_CATEGORIES.has(rawCat) && !(preservedPrevValue && prevIsSecretCat && !SECRET_VARIABLE_CATEGORIES.has(rawCat)))
     ? rawCat
     : (prev?.category || 'custom');
 
-  let isSecret;
-  if (entry.isSecret === false) {
-    isSecret = false;
-  } else if (
-    entry.isSecret === true ||
+  const mustBeSecret =
     SECRET_VARIABLE_CATEGORIES.has(category) ||
-    SECRET_VARIABLE_NAME_RE.test(name)
-  ) {
-    isSecret = true;
-  } else {
-    isSecret = false;
-  }
+    SECRET_VARIABLE_NAME_RE.test(name) ||
+    Boolean(prev && prev.isSecret === true && (preservedPrevValue || isSentinelValue || rawValue === ''));
+  const isSecret = mustBeSecret || entry.isSecret === true;
 
   const description = typeof entry.description === 'string'
     ? entry.description.trim()
@@ -2296,7 +2290,22 @@ export class AuthSessionManager {
       for (const item of normalizeSystemVariables(rawVars)) {
         const prev = this.systemVariables.get(item.name);
         if (prev && prev.value && (item.value === '[SECRET]' || item.value === '[REDACTED]')) {
-          this.systemVariables.set(item.name, { ...item, value: prev.value });
+          const preservedCategory =
+            SECRET_VARIABLE_CATEGORIES.has(prev.category) && !SECRET_VARIABLE_CATEGORIES.has(item.category)
+              ? prev.category
+              : item.category;
+          const preservedIsSecret = Boolean(
+            item.isSecret ||
+            prev.isSecret ||
+            SECRET_VARIABLE_CATEGORIES.has(preservedCategory) ||
+            SECRET_VARIABLE_NAME_RE.test(item.name)
+          );
+          this.systemVariables.set(item.name, {
+            ...item,
+            category: preservedCategory,
+            isSecret: preservedIsSecret,
+            value: prev.value
+          });
         } else if (this.systemVariables.has(item.name) || this.systemVariables.size < MAX_SYSTEM_VARIABLES) {
           this.systemVariables.set(item.name, item);
         }

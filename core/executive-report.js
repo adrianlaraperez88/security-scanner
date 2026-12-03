@@ -1,6 +1,12 @@
 import { mapCweToCompliance } from './compliance-proof.js';
 import { calculateRisk } from './severity.js';
 import { escapeHtml } from './html-report.js';
+import { fingerprintFinding } from './ci-gate.js';
+import {
+  isSuppressionActive,
+  normalizeTriageLookupMap,
+  matchFindingTriage
+} from './findings-triage.js';
 
 const DEFAULT_SLA_DAYS = Object.freeze({
   CRITICAL: 3,
@@ -101,6 +107,30 @@ function extractCves(finding) {
   return Array.from(out);
 }
 
+function lookupFindingTriage(finding, fallbackTarget, triageMap, triageNowMs) {
+  if (!(triageMap instanceof Map) || triageMap.size === 0 || !finding || typeof finding !== 'object') {
+    return null;
+  }
+  const candidate = !finding.target && !finding.url && fallbackTarget
+    ? { ...finding, target: fallbackTarget }
+    : finding;
+  let extraFp = null;
+  try {
+    extraFp = fingerprintFinding(candidate);
+  } catch {
+    extraFp = null;
+  }
+  return matchFindingTriage(candidate, triageMap, {
+    ...(triageNowMs !== undefined ? { nowMs: triageNowMs } : {}),
+    extraFingerprints: extraFp ? [extraFp] : []
+  });
+}
+
+function isTriageStatusActive(matchedTriage, targetStatus, triageNowMs) {
+  if (!matchedTriage || matchedTriage.status !== targetStatus) return false;
+  return isSuppressionActive(matchedTriage, triageNowMs ?? Date.now());
+}
+
 /**
  * Computes executive trend, MTTR, SLA breach, compliance readiness,
  * ecosystem, and recurring check analytics from scan history records.
@@ -117,6 +147,20 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
     LOW: Number(options?.slaDays?.LOW ?? DEFAULT_SLA_DAYS.LOW)
   };
 
+  let triageNowMs;
+  if (options.nowMs !== undefined && options.nowMs !== null && Number.isFinite(Number(options.nowMs))) {
+    triageNowMs = Number(options.nowMs);
+  } else if (options.now !== undefined && options.now !== null) {
+    triageNowMs = parseTimeMs(options.now, Date.now());
+  }
+
+  const triageMap = options.triageRecords
+    ? normalizeTriageLookupMap(options.triageRecords, {
+        ...(options.tenantId !== undefined && options.tenantId !== null ? { tenantId: options.tenantId } : {}),
+        ...(triageNowMs !== undefined ? { nowMs: triageNowMs } : {})
+      })
+    : new Map();
+
   const validScans = (Array.isArray(scanHistory) ? scanHistory : [])
     .filter(s => s && typeof s === 'object')
     .map((s, idx) => ({
@@ -129,6 +173,7 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
   const targetSet = new Set();
   const trendSeries = [];
   const openTrackers = new Map();
+  const falsePositiveOpen = new Map();
   const resolvedRecords = [];
   const checkStats = new Map();
 
@@ -153,6 +198,8 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
     const fallbackTarget = Array.isArray(scan.targets) && scan.targets[0] ? String(scan.targets[0]) : '';
     const scanEcosystems = extractEcosystemsFromScan(scan);
     const seenInScan = new Map();
+    const seenFalsePositivesInScan = new Set();
+    const effectiveResults = [];
 
     let vulnerableCount = 0;
     let suspiciousCount = 0;
@@ -168,20 +215,42 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
       }
 
       const status = normalizeStatus(f.status);
+      const key = buildFindingKey(f, fallbackTarget);
+      const matchedTriage = lookupFindingTriage(f, fallbackTarget, triageMap, triageNowMs);
+      const isFalsePositive = isTriageStatusActive(matchedTriage, 'false_positive', triageNowMs);
+      const isAcceptedRisk = isTriageStatusActive(matchedTriage, 'accepted_risk', triageNowMs);
+
+      if (isFalsePositive) {
+        const fpTrackKey = matchedTriage.fingerprint || key;
+        const fTargetLower = String(f.target || fallbackTarget || 'default').trim().toLowerCase();
+        if (isActiveStatus(status)) {
+          falsePositiveOpen.set(fpTrackKey, fTargetLower);
+          seenFalsePositivesInScan.add(fpTrackKey);
+        } else if (status === 'SAFE') {
+          falsePositiveOpen.delete(fpTrackKey);
+        }
+        continue;
+      }
+
+      effectiveResults.push(f);
       if (status === 'VULNERABLE') vulnerableCount += 1;
       else if (status === 'SUSPICIOUS') suspiciousCount += 1;
 
-      const key = buildFindingKey(f, fallbackTarget);
       const prevInScan = seenInScan.get(key);
       const sev = normalizeSeverity(f.severity);
       if (!prevInScan || (isActiveStatus(status) && !isActiveStatus(prevInScan.status)) ||
         (SEVERITY_RANK[sev] > SEVERITY_RANK[prevInScan.severity])) {
-        seenInScan.set(key, { finding: f, status, severity: sev });
+        seenInScan.set(key, {
+          finding: f,
+          status,
+          severity: sev,
+          acceptedRisk: isAcceptedRisk
+        });
       }
     }
 
     const computedRisk = results.length > 0
-      ? calculateRisk(results)
+      ? calculateRisk(effectiveResults)
       : (scan.risk && typeof scan.risk === 'object' ? scan.risk : { score: 0, grade: 'A+', level: 'LOW' });
 
     trendSeries.push({
@@ -193,7 +262,7 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
     });
 
     for (const [key, entry] of seenInScan.entries()) {
-      const { finding, status, severity } = entry;
+      const { finding, status, severity, acceptedRisk } = entry;
       const checkId = String(finding.checkId || finding.name || 'unknown');
       const title = String(finding.title || finding.name || checkId);
       const target = String(finding.target || fallbackTarget || 'default');
@@ -228,6 +297,7 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
             cwe,
             cves,
             ecosystem,
+            acceptedRisk: Boolean(acceptedRisk),
             firstSeenMs: timeMs,
             firstSeenAt: timestamp,
             lastSeenMs: timeMs,
@@ -240,6 +310,7 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
           existing.scanCount += 1;
           existing.status = status;
           existing.severity = severity;
+          existing.acceptedRisk = Boolean(acceptedRisk);
           if (title) existing.title = title;
           if (cwe) existing.cwe = cwe;
           if (cves.length > 0) existing.cves = cves;
@@ -272,6 +343,11 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
             durationHours
           });
           openTrackers.delete(key);
+        }
+      }
+      for (const [fpTrackKey, targetLower] of falsePositiveOpen.entries()) {
+        if (scanTargets.has(targetLower) && !seenFalsePositivesInScan.has(fpTrackKey)) {
+          falsePositiveOpen.delete(fpTrackKey);
         }
       }
     }
@@ -430,6 +506,9 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
     .sort((a, b) => b.occurrences - a.occurrences || (SEVERITY_RANK[b.maxSeverity] - SEVERITY_RANK[a.maxSeverity]))
     .slice(0, 10);
 
+  const acceptedRiskCount = openFindings.filter(f => f.acceptedRisk === true).length;
+  const falsePositiveSuppressedCount = falsePositiveOpen.size;
+
   return {
     generatedAt: new Date().toISOString(),
     totalScans: validScans.length,
@@ -441,6 +520,8 @@ export function computeExecutiveMetrics(scanHistory = [], options = {}) {
     trendSeries,
     openBySeverity,
     openFindingsCount: openFindings.length,
+    acceptedRiskCount,
+    falsePositiveSuppressedCount,
     slaDays,
     slaBreaches,
     slaCompliancePct,
@@ -524,6 +605,8 @@ export function renderExecutiveHtmlReport(metrics = {}, options = {}) {
   const compliance = metrics.complianceReadiness || { overallReadinessPct: 100, frameworks: [] };
   const ecosystems = Array.isArray(metrics.topVulnerableEcosystems) ? metrics.topVulnerableEcosystems : [];
   const recurring = Array.isArray(metrics.topRecurringChecks) ? metrics.topRecurringChecks : [];
+  const acceptedRiskCount = Number(metrics.acceptedRiskCount ?? 0);
+  const falsePositiveSuppressedCount = Number(metrics.falsePositiveSuppressedCount ?? 0);
 
   const maxTrendScore = Math.max(10, ...trendSeries.map(pt => Number(pt.riskScore || 0)));
 
@@ -1218,6 +1301,11 @@ export function renderExecutiveHtmlReport(metrics = {}, options = {}) {
           <div class="metric-value">${escapeHtml(compliance.overallReadinessPct ?? 100)}%</div>
           <span class="metric-note">Across 5 enterprise frameworks</span>
         </article>
+        ${(acceptedRiskCount > 0 || falsePositiveSuppressedCount > 0) ? `<article class="metric-card">
+          <span class="metric-label">Triage &amp; Risk Acceptance</span>
+          <div class="metric-value">${escapeHtml(acceptedRiskCount)} / ${escapeHtml(falsePositiveSuppressedCount)}</div>
+          <span class="metric-note">${escapeHtml(acceptedRiskCount)} accepted risk · ${escapeHtml(falsePositiveSuppressedCount)} false positive(s) excluded</span>
+        </article>` : ''}
       </div>
     </section>
 
@@ -1311,4 +1399,20 @@ export function renderExecutiveHtmlReport(metrics = {}, options = {}) {
   </script>
 </body>
 </html>`;
+}
+
+export { computeExecutiveMetrics as buildExecutiveSummary };
+
+/**
+ * Generates an HTML5 executive report from either precomputed metrics or raw scan history.
+ *
+ * @param {object|Array<object>} [metricsOrHistory={}]
+ * @param {object} [options={}]
+ * @returns {string}
+ */
+export function generateExecutiveReport(metricsOrHistory = {}, options = {}) {
+  const metrics = Array.isArray(metricsOrHistory)
+    ? computeExecutiveMetrics(metricsOrHistory, options)
+    : metricsOrHistory;
+  return renderExecutiveHtmlReport(metrics, options);
 }

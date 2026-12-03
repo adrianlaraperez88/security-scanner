@@ -14,6 +14,14 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      # Enterprise P3: Multi-Tenant RBAC & AES-256-GCM Secret Vault
+      - SECSCAN_AUTH_ENABLED=${SECSCAN_AUTH_ENABLED:-0}
+      - SECSCAN_VAULT_KEY=${SECSCAN_VAULT_KEY:-}
+      - SECSCAN_VAULT_PREVIOUS_KEYS=${SECSCAN_VAULT_PREVIOUS_KEYS:-}
+      - SECSCAN_TOKEN_SECRET=${SECSCAN_TOKEN_SECRET:-}
+      - SECSCAN_DEFAULT_TENANT=${SECSCAN_DEFAULT_TENANT:-default}
+      - SECSCAN_ADMIN_EMAIL=${SECSCAN_ADMIN_EMAIL:-}
+      - SECSCAN_ADMIN_PASSWORD=${SECSCAN_ADMIN_PASSWORD:-}
     # node --watch automatically reloads the server in <1s whenever bind-mounted files change
     command: ["node", "--watch", "core/server.js"]
     volumes:
@@ -21,6 +29,8 @@ services:
       - ./core:/app/core
       - ./ui:/app/ui
       - ./bin:/app/bin
+      - ./templates:/app/templates
+      - ./cve-labs:/app/cve-labs
       - ./scan.js:/app/scan.js
       - ./reports:/app/reports
       - ./.secscan-history:/app/.secscan-history
@@ -38,6 +48,12 @@ services:
         - action: sync
           path: ./bin
           target: /app/bin
+        - action: sync
+          path: ./templates
+          target: /app/templates
+        - action: sync
+          path: ./cve-labs
+          target: /app/cve-labs
         - action: rebuild
           path: ./package.json
     restart: unless-stopped

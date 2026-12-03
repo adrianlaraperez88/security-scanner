@@ -11,6 +11,7 @@ import { renderTrafficInspector } from './components/traffic-inspector.js';
 import { renderSessionExplorer } from './components/session-explorer.js';
 import { renderSystemGuardrails } from './components/system-guardrails.js';
 import { renderCveCoveragePanel } from './components/cve-coverage.js';
+import { renderEnterpriseSuitePanel } from './components/enterprise-suite.js';
 
 // ── Application State ────────────────────────────────────────────────────────
 const state = {
@@ -605,6 +606,26 @@ function switchTab(rawTabId) {
     renderLsrSequenceCards();
     if (state.activeAuthArtifacts) {
       renderAuthArtifactsCard(state.activeAuthArtifacts, { sourceLabel: 'Active Vault Artifacts' });
+    }
+  } else if (tabId === 'enterprise-suite') {
+    const root = document.getElementById('enterprise-suite-root');
+    if (root) {
+      renderEnterpriseSuitePanel(root, {
+        totalChecks: state.checks?.length || 86,
+        getCurrentResults: () => state.currentResults,
+        onConfigureNewScan: () => {
+          switchTab('new-scan');
+          const btnAdv = document.getElementById('btn-toggle-advanced');
+          const advDrawer = document.getElementById('advanced-drawer');
+          if (advDrawer && advDrawer.classList.contains('hidden')) {
+            btnAdv?.setAttribute('aria-expanded', 'true');
+            advDrawer.classList.remove('hidden');
+          }
+          const spaInput = document.getElementById('opt-spa-crawl') || document.getElementById('opt-oast-mode');
+          spaInput?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          spaInput?.focus?.();
+        }
+      });
     }
   }
 }
@@ -1407,11 +1428,17 @@ function initNewScanForm() {
 
     const deviceMode = state.selectedPreset === 'device';
     const deviceCategory = deviceMode ? (document.getElementById('opt-device-category')?.value || 'all') : 'all';
+    const spa = Boolean(document.getElementById('opt-spa-crawl')?.checked);
+    const oastMode = document.getElementById('opt-oast-mode')?.value || 'auto';
+    const oastRelay = document.getElementById('opt-oast-relay')?.value?.trim() || undefined;
 
     await startScan({
       target,
       profile: state.selectedPreset,
       ...(deviceMode ? { deviceMode: true, deviceCategory } : {}),
+      spa,
+      oastMode,
+      oastRelay,
       forceAll,
       maxDepth: depth,
       concurrency,
@@ -2315,6 +2342,14 @@ async function startScan(options, prelaunchedData = null) {
           renderRecordedSessionPreview(data.authSession);
         }
 
+        if (data.type === 'oast_status' || data.type === 'oast_warning') {
+          const oastDiv = document.createElement('div');
+          oastDiv.className = data.type === 'oast_warning' ? 'feed-item feed-warn' : 'feed-item feed-info';
+          oastDiv.textContent = `${data.type === 'oast_warning' ? '⚠️' : '📡'} ${data.message || `OAST mode: ${data.effectiveMode || data.oastMode || 'off'}`}`;
+          capFeedNodes(activityFeed, 250);
+          activityFeed.appendChild(oastDiv);
+        }
+
         if (data.type === 'fingerprint') {
           const tags = Array.isArray(data.detectedTags) && data.detectedTags.length > 0
             ? data.detectedTags
@@ -2438,6 +2473,8 @@ async function startScan(options, prelaunchedData = null) {
     [
       'start',
       'auth_session',
+      'oast_status',
+      'oast_warning',
       'fingerprinting',
       'fingerprint',
       'crawling',

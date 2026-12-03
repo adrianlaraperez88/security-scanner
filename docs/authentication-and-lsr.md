@@ -1,6 +1,6 @@
-# 🔐 Authentication, Visual Login Sequence Recorder (`.lsr`), System Variables & TOTP MFA Guide
+# 🔐 Authentication, Visual Login Sequence Recorder (`.lsr`), System Variables, Multi-Tenant RBAC & Secret Vault Guide
 
-Security Scanner v2.7 includes a full stateful authentication engine (`core/auth-session.js`) capable of handling single-step form/JSON login macros, bearer/custom header authentication, **multi-step Login Sequence Recorder (`.lsr`)** flows (e.g., SSO/Wrapper login $\rightarrow$ application login $\rightarrow$ RFC 6238 TOTP MFA prompt), **System Variables (`{{VAR:name}}`)**, a masked **Secrets Vault (`{{SECRET:name}}`)**, **Top Failure Diagnostics**, an interactive **Visual `Play` Preview**, and automatic mid-scan session recovery.
+Security Scanner v2.8 includes a full stateful target authentication engine (`core/auth-session.js`)—handling form/JSON login macros, **multi-step `.lsr` flows**, **System Variables (`{{VAR:name}}`)**, **Top Failure Diagnostics**, interactive **Visual `Play` Preview**, and RFC 6238 TOTP MFA—alongside **P3 Multi-Tenant RBAC (`core/auth-rbac.js`)** and an **AES-256-GCM Secret Vault (`/api/vault/secrets`)** for securing the scanner platform itself.
 
 ---
 
@@ -217,4 +217,70 @@ secscan https://example.com --login-url https://example.com/login \
 
 # Run scan using saved session file
 secscan https://example.com --load-session session.json
+```
+
+---
+
+## 6. P3 Multi-Tenant RBAC (`core/auth-rbac.js`) & AES-256-GCM Secret Vault
+
+When deploying Security Scanner as a shared team or enterprise server, enable **P3 Multi-Tenant RBAC** and the **AES-256-GCM Secret Vault** instead of the default localhost `local-single-user` mode.
+
+### Enabling Multi-Tenant Auth & Vault Encryption
+- **`SECSCAN_AUTH_ENABLED=1`**: Activates `createAuthMiddleware()` in `core/server.js`. All `/api/*` endpoints fail closed with `401` unless a valid `Authorization: Bearer <token-or-api-key>` header is provided (except public liveness `/healthz`, `/api/health`, `POST /api/auth/login`, and HMAC-signed VPC runner endpoints `/api/runners/poll`, `/api/runners/heartbeat`, `/api/runners/complete`).
+- **`SECSCAN_VAULT_KEY`**: 32-byte key or passphrase (derived via `scrypt` with unique per-record `kdfSalt` and 16-hex `keyId` v2 envelopes) used by `SecretVault` to encrypt tenant vault secrets (`vault.enc.json`) and persisted secret System Variables (`system-variables.json`, AAD `sysvar:<tenantId>:<name>`).
+- **`SECSCAN_VAULT_PREVIOUS_KEYS`**: Optional comma- or newline-separated previous master keys kept readable during zero-downtime key rotation.
+
+### RBAC Roles & Permissions (`ROLES` / `ROLE_PERMISSIONS`)
+
+| Role | Granted Permissions | Typical Principal |
+|---|---|---|
+| `admin` | `*` (full access including `admin:manage`, `runners:manage`, `vault:write`) | Security platform administrator |
+| `analyst` | `scans:read`, `scans:write`, `reports:read`, `vault:read`, `issues:sync`, `easm:read`, `easm:write` | AppSec engineer / pentester |
+| `viewer` | `scans:read`, `reports:read`, `easm:read` | Executive / read-only auditor |
+| `runner` | `runners:poll`, `runners:heartbeat`, `runners:complete` | Outbound VPC runner identity |
+
+### Cryptographic Controls & Tenant Isolation
+1. **`scrypt` Password Hashing (`hashPassword`, `verifyPassword`)**: Passwords (8–1024 chars) are salted with 16 random bytes and hashed using `scrypt` (`N=16384`, `r=8`, `p=1`, 64-byte derived key), verified in constant time via `crypto.timingSafeEqual` (including dummy `scrypt` checks across multi-tenant login probes to prevent account enumeration).
+2. **HMAC-SHA256 Session Tokens & SHA-256 API Keys**:
+   - `POST /api/auth/login` validates credentials and mints a signed `HS256` session token (`tenantId`, `userId`, `role`, `iat`, `exp`, `jti`).
+   - `GET /api/auth/me` inspects the active principal and mode (`local-single-user` vs. `multi-tenant`).
+   - Programmatic API keys (`secscan_<48-hex>`) store only a SHA-256 digest and prefix (`keyHash`, `prefix`), never the raw key.
+3. **Strict Tenant Isolation**: `X-Tenant-Id` and `?tenantId=` parameters are validated against `principal.tenantId` (conflicting or cross-tenant requests fail closed with `403 Cross-tenant access denied`), isolating scans, target systems, `.lsr` sequences, recorded sessions, system variables, traffic stores, EASM snapshots, and runner queues per tenant.
+4. **Tamper-Evident Hash-Chained Audit Log (`recordAudit`, `verifyAuditLogIntegrity`)**: Every login, authorization decision, API key action, and vault mutation appends an immutable entry linked by SHA-256 `prevHash -> entryHash` starting from a 64-zero genesis hash.
+
+### AES-256-GCM Secret Vault & Zero-Downtime Key Rotation (`GET|POST|DELETE /api/vault/secrets`, `GET /api/vault/status`, `POST /api/vault/reencrypt`)
+`SecretVault` encrypts every secret with **AES-256-GCM** (`v: 2` envelope), a fresh random **96-bit IV**, a **128-bit auth tag**, per-record **`kdfSalt`**, **`keyId`**, and **per-record Additional Authenticated Data (AAD)** bound to `${tenantId}:${secretName}` (or `sysvar:${tenantId}:${varName}` for encrypted `system-variables.json` secrets such as `password`, `token`, `otp_seed`, and `isSecret: true`). Ciphertext cannot be transplanted across tenants, secret names, or subsystems.
+
+#### 3-Step Zero-Downtime Key Rotation Procedure (Docker `.env` + Web UI + CLI)
+1. **Step 1 — Keep the Old Key Readable**: In `.env` (consumed automatically by `docker-compose.yml`), move the current key into `SECSCAN_VAULT_PREVIOUS_KEYS=<old-key>` (comma/newline-separated if retiring multiple older keys) and set `SECSCAN_VAULT_KEY=<new-key>`, then restart (`docker compose up -d`). All existing vault secrets and encrypted system variables remain readable seamlessly.
+2. **Step 2 — Re-Encrypt Under Current Key**:
+   - **Web UI (Tab 10 `🏢 DevSecOps & Enterprise` $\rightarrow$ `🔐 Enterprise Ops`)**: Inspect the **Key Rotation Status Bar** (`GET /api/vault/status`) and click **🔁 Re-Encrypt All Under Current Key** (`POST /api/vault/reencrypt`), or
+   - **CLI / Docker**: Run `node bin/cli.js --vault-rotate` (or `docker compose exec secscan node bin/cli.js --vault-rotate`). Both `vault.enc.json` and `system-variables.json` are atomically re-encrypted while undecryptable orphan records are preserved untouched.
+3. **Step 3 — Safely Retire Previous Keys**: Verify `GET /api/vault/status` (or `--vault-rotate`) reports **0 stale secrets**, **0 stale system variables**, and **`canRetirePreviousKeys: true`** (`✅ Ready to Retire Previous Keys`), then clear `SECSCAN_VAULT_PREVIOUS_KEYS=` in `.env` and restart.
+
+```bash
+# 1. Authenticate and obtain a bearer session token
+TOKEN=$(curl -sS -X POST http://127.0.0.1:4321/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin@acme.io","password":"StrongPassword#2026","tenantId":"acme"}' | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.token)")
+
+# 2. Verify active principal
+curl -sS http://127.0.0.1:4321/api/auth/me -H "Authorization: Bearer $TOKEN"
+
+# 3. Store an encrypted tenant secret (vault:write)
+curl -sS -X POST http://127.0.0.1:4321/api/vault/secrets \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"jira_token","value":"ATATT3xFfGF0..."}'
+
+# 4. List masked secret metadata & check key rotation readiness (vault:read)
+curl -sS http://127.0.0.1:4321/api/vault/secrets -H "Authorization: Bearer $TOKEN"
+curl -sS http://127.0.0.1:4321/api/vault/status -H "Authorization: Bearer $TOKEN"
+
+# 5. Re-encrypt stale vault secrets & encrypted system-variables.json under SECSCAN_VAULT_KEY (vault:write)
+curl -sS -X POST http://127.0.0.1:4321/api/vault/reencrypt -H "Authorization: Bearer $TOKEN"
+
+# 6. Delete a secret (vault:write)
+curl -sS -X DELETE "http://127.0.0.1:4321/api/vault/secrets?name=jira_token" \
+  -H "Authorization: Bearer $TOKEN"
 ```

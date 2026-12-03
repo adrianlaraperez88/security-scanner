@@ -1,11 +1,20 @@
-# 🛡️ Security Scanner v2.7 — Autonomous Security Platform & Burp/Invicti Workbench
+# 🛡️ Security Scanner v2.8 — Autonomous Security Platform, Enterprise Suite & Burp/Invicti Workbench
 
-An autonomous web security verification platform, Burp-class interactive workbench, and CLI scanner built on **Node.js v24 ESM** with embedded **`node:sqlite` + `FTS5`** persistence.
+An autonomous web security verification platform, Burp-class interactive workbench, Enterprise AppSec suite, and CLI scanner built on **Node.js v24 ESM** with embedded **`node:sqlite` + `FTS5`** persistence.
 
-- **85 Built-in Security Checks** across CVEs, injection, modern web, APIs, AI/LLM, supply chain, cloud, headers, CMS, Yii 1/2, and LAN/OS targets
-- **77 Web/Runtime + 22 OS/Edge Curated CVE Advisories (`99` Total)** with external CVE DB confirmation, Zero-Touch SBOM Drift Monitoring & Tri-State Docker Labs
-- **22 Scan Profiles** (`smart`, `quick`, `api`, `modern`, `device`, `ops`, `nginx`, `apache`, `spring`, `laravel`, `yii`, `wordpress`, `full`, etc.)
+- **86 Built-in Security Checks** across CVEs (including `cve-django-2026`), injection, modern web, APIs, AI/LLM, supply chain, cloud, headers, CMS, Yii 1/2, and LAN/OS targets
+- **132 Curated CVE Advisories** (`110` Web/Runtime + `22` OS/Edge across `21` ecosystems) — including **100% 2026 Django security coverage** (**33 CVEs** across all 10 monthly releases Feb–Dec 2026, including `CVE-2026-124827`, `CVE-2026-87890`, `CVE-2026-15307`, `CVE-2026-115868`, `CVE-2026-125673`, `CVE-2026-132092`)
+- **11 Tri-State Docker CVE Labs** (including `CVE-2026-124827`) + **`cve-labs/django-2026-live`** multi-version real-Django (`5.2.16` vs. `5.2.19` vs. `5.2.20`) Docker validation harness
+- **10-Tab Web UI Dashboard** (including the `/web-standards` **Tab 10: `🏢 DevSecOps & Enterprise`**) & **22 Scan Profiles** (`smart`, `quick`, `api`, `modern`, `device`, `ops`, `nginx`, `apache`, `spring`, `laravel`, `yii`, `python`, `wordpress`, `full`, etc.)
 - **Zero-Infrastructure** native execution or **`<1s` Docker Live Auto-Sync** (`docker compose`)
+
+---
+
+## 🎬 Interactive Visual Walkthroughs
+
+| 10-Tab Web UI & Enterprise Suite | OAST Blind Callback Mode (`auto` + Multi-Protocol) |
+|---|---|
+| ![10-Tab Web UI Tour](docs/media/webui-10-tab-tour.gif)<br/>🎥 [Watch HD Video (`webui-10-tab-tour.mp4`)](docs/media/webui-10-tab-tour.mp4) | ![OAST Blind Callback Flow](docs/media/oast-blind-callback-flow.gif)<br/>🎥 [Watch HD Video (`oast-blind-callback-flow.mp4`)](docs/media/oast-blind-callback-flow.mp4) · [CLI Demo (`cli-oast-demo.mp4`)](docs/media/cli-oast-demo.mp4) |
 
 ---
 
@@ -13,12 +22,13 @@ An autonomous web security verification platform, Burp-class interactive workben
 
 | Guide | What It Covers |
 |---|---|
-| **[🔐 Authentication, Visual `.lsr` Recorder, System Variables & TOTP MFA](docs/authentication-and-lsr.md)** | Dedicated **🔐 Login & LSR Studio** tab (`#tab-login-lsr`), **Top Token/Cookie/LocalStorage Harvester & Local Store Checker** (`#top-auth-token-bar`), **System Variables (`{{VAR:name}}`)** & Secrets Vault (`{{SECRET:name}}`), `#lsr-recorder-backdrop` modal, **Top Failure Diagnostics Banner** (all 8 codes), interactive **Visual `Play` Preview**, 6 action types (including `local_storage`/`session_storage` token extraction), and RFC 6238 TOTP MFA |
-| **[🖥️ 8-Tab Web UI Dashboard, Menus & Workbenches](docs/web-ui-guide.md)** | Walkthrough of the Header & `🩺 System Doctor` modal plus all 8 tabs: `New Scan` (with Saved Target Systems bar, Top Auth Token/Cookie/LocalStore Bar & compact `.lsr` selector), `Login & LSR Studio`, `Scan Results & Evidence` (including **🧭 Discovered Menus, Submenus & Tested Forms** + RBAC/BFLA filter bar), `Tasks & Sessions`, `Dual-Graph Explorer`, `Traffic & Replay`, `Past Scans & Compare`, and `Checks & System Guardrails` |
-| **[📘 User Manual & Saved Target Systems Guide](docs/USER_MANUAL.md)** | Step-by-step operator manual for **Saved Target Systems, 1-Click Configuration Cloner, Scheduled Fix Verification (`Verify Open Issues Only`)**, delta tracking across environments, and `/api/target-systems` REST endpoints |
-| **[📦 Runtime SCA, Zero-Touch SBOM, 85-Check Catalog, 22 Profiles & CVE Labs](docs/runtime-sca-and-cve-audits.md)** | Invicti-style **Runtime SCA Findings** (`Identified Version`, `Latest Branch`, `Overall Latest`, `CVSS`, `EOL`), **Zero-Touch SBOM & CVE Drift Monitor** (`GET /api/asm/sbom`), full **22 Profiles** table (including `yii`), complete **85-Check Catalog** tables, `--cve-audit`, `--cve-db`, and Tri-State (`vulnerable` / `patched` / `fp_trap`) CVE Labs |
-| **[🌐 Origin IP Discovery, Pinned `--source-ip`, Internal Networks & Devices](docs/network-origin-ip-and-devices.md)** | Discovering origin IPs behind CDN/WAF (`--get-real-ip`, `--scan-real-ip`), `ResolveCache` + `PinnedDialer` (`--source-ip`), authorized RFC1918 scanning (`--allow-private`) & Scope/Deny rules, `--device-category` (`Smart TV`, `IP Camera`, `PC`), and `--pc-local` host auditor |
-| **[🧰 CLI Flags, `.secscanrc`, REST API, Agent Mode, LLM Pool & Docker](docs/cli-and-api-reference.md)** | Complete `secscan --help` CLI flag reference, `.secscanrc` config, full `core/server.js` REST API table (including `/api/asm/sbom` & `/api/asm/rbac-audit`), `--agent` mode, Multi-LLM Pool & Ollama setup, 7-Gate VDP Reviewer, 9-Probe Posture Check, Pre-Report FP Gate, and Docker live auto-sync |
+| **[📡 OAST Blind Callback Mode — Interactive Guide (GIFs & Videos)](docs/oast-blind-callbacks.md)** | Complete visual guide to **Out-of-Band Blind SSRF/XXE verification**, smart **`auto`** default mode (auto-enables `local-http` on localhost/private targets, `off` on public targets unless relay URL is set), `local-dns-http` UDP DNS + HTTP listener, `interactsh`, `remote-relay`, HMAC-SHA256 anti-spoofing, and interactive GIF/MP4 demos |
+| **[🔐 Authentication, Visual `.lsr` Recorder, System Variables, RBAC & Secret Vault](docs/authentication-and-lsr.md)** | Dedicated **🔐 Login & LSR Studio** tab (`#tab-login-lsr`), **Top Token/Cookie/LocalStorage Harvester & Local Store Checker** (`#top-auth-token-bar`), **System Variables (`{{VAR:name}}`)**, `#lsr-recorder-backdrop` modal, **Top Failure Diagnostics Banner** (all 9 codes), interactive **Visual `Play` Preview**, 6 action types, RFC 6238 TOTP MFA, plus **P3 Multi-Tenant RBAC (`core/auth-rbac.js`)**, **AES-256-GCM Secret Vault** (`/api/vault/secrets`), & **Zero-Downtime Key Rotation** (`SECSCAN_VAULT_PREVIOUS_KEYS`, `/api/vault/status`, `/api/vault/reencrypt`, `--vault-rotate`) |
+| **[🖥️ 10-Tab Web UI Dashboard, Menus & Workbenches](docs/web-ui-guide.md)** | Walkthrough of the Header & `🩺 System Doctor` modal plus all **10 tabs**: `New Scan` (including P0 `#opt-spa-crawl`, `#opt-oast-mode`, `#opt-oast-relay`), `Scan Results & Evidence`, `Saved Scans`, `Login & LSR Studio`, `Tasks & Sessions`, `Dual-Graph Explorer`, `Traffic & Replay`, `Past Scans & Compare`, `Checks & System Guardrails`, and **Tab 10: `🏢 DevSecOps & Enterprise`** (`#tab-enterprise-suite`) |
+| **[📘 User Manual, Saved Target Systems & Enterprise Workflows](docs/USER_MANUAL.md)** | Step-by-step operator manual for **Saved Target Systems, 1-Click Configuration Cloner, Scheduled Fix Verification (`Verify Open Issues Only`)**, P0–P3 enterprise workflows (SPA/OAST, SBOM correlation & CI PR gate, YAML templates, issue sync, VPC runners, EASM drift), and **Executive Posture & SLA Board Reports** |
+| **[📦 Runtime SCA, Zero-Touch SBOM, 86-Check Catalog, 132 CVEs & 11 Tri-State Labs](docs/runtime-sca-and-cve-audits.md)** | Invicti-style **Runtime SCA Findings**, **Zero-Touch SBOM Drift Monitor** (`GET /api/asm/sbom`), **CycloneDX SBOM + Repo Reachability Correlator** (`--repo`, `--sbom`), full **22 Profiles** & **86-Check Catalog** (including `checks/cve-django-2026.js`), **Nuclei-v3 Safe YAML Templates** (`templates/*.yaml`), **OSV/CISA KEV Cache** (`core/cve-feed-sync.js`), **11 Tri-State Labs**, and `cve-labs/django-2026-live` |
+| **[🌐 Origin IP Discovery, Pinned `--source-ip`, VPC Runners, EASM & OAST](docs/network-origin-ip-and-devices.md)** | Discovering origin IPs behind CDN/WAF (`--get-real-ip`, `--scan-real-ip`), `ResolveCache` + `PinnedDialer` (`--source-ip`), authorized RFC1918 scanning (`--allow-private`) & Scope/Deny rules, **Outbound VPC Runner Agent (`--runner-agent`)**, **EASM Drift Monitor (`--easm`)**, **Multi-Protocol DNS+HTTP/Interactsh OAST (`--oast-mode`)**, `--device-category`, and `--pc-local` |
+| **[🧰 CLI Flags, `.secscanrc`, REST API, Agent Mode, LLM Pool & Docker](docs/cli-and-api-reference.md)** | Complete `secscan --help` CLI flag reference (including all P0–P3 flags), `.secscanrc` config, full `core/server.js` REST API reference (RBAC permissions & JSON schemas for all P0–P3 endpoints), `--agent` mode, Multi-LLM Pool & Ollama setup, 7-Gate VDP Reviewer, 9-Probe Posture Check, Pre-Report FP Gate, and Docker live auto-sync |
 
 ---
 
@@ -31,19 +41,29 @@ npm run ui
 ```
 Open `http://127.0.0.1:4321` in your browser (bound strictly to `127.0.0.1` with Host/Origin anti-CSRF validation and CSP hardening).
 
-### 2. CLI Scans
+### 2. CLI Scans & P0–P3 Workflows
 ```bash
 # Smart tech-stack-aware scan (default) with dark-mode HTML & JSON reports
 secscan https://example.com --html --json
 
+# P0: SPA browser/bundle crawler + multi-protocol DNS+HTTP OAST blind verification
+secscan https://app.example.com --spa --oast-mode local-dns-http --html
+
+# P1: Correlate local repo / CycloneDX SBOM against DAST findings + CI PR Gate
+secscan https://example.com --repo . --sbom sbom.cdx.json --baseline baseline.json --fail-on-new high --pr-comment pr-comment.md
+
+# P2: Safe Nuclei-v3 YAML templates, offline OSV/CISA KEV sync & Jira/GitHub dry-run sync
+secscan https://example.com --templates ./templates --sync-issues github --dry-run
+secscan --sync-advisories osv,cisa-kev
+
+# P3: Passive CT EASM drift monitor, Executive HTML/PDF board report, VPC Runner Agent & Zero-Downtime Vault Rotation
+secscan --easm example.com --json
+secscan --executive-report executive-report.html
+SECSCAN_RUNNER_ID=vpc-runner-1 SECSCAN_RUNNER_SECRET=supersecret secscan --runner-agent https://scanner.internal:4321 --once
+SECSCAN_VAULT_KEY="new-master-key" SECSCAN_VAULT_PREVIOUS_KEYS="old-master-key" secscan --vault-rotate
+
 # Discover origin IP behind CDN/WAF and scan directly with --source-ip pinning
 secscan example.com --scan-real-ip --cve CVE-2026-123007 --html
-
-# Export Markdown, formula-safe CSV, and OASIS SARIF v2.1.0
-secscan https://example.com --markdown report.md --csv report.csv --sarif report.sarif
-
-# Autonomous Agent Mode with verification goal & Noise Governor
-secscan https://example.com --agent --goal "Verify API auth and headers" --noise-profile quiet
 
 # Authorized internal network or LAN device audit
 secscan https://10.20.30.40 --allow-private --scope "allow:10.20.0.0/16,deny:10.20.0.5" --html
@@ -64,33 +84,70 @@ docker compose exec secscan node bin/cli.js https://example.com --html --json
 
 ---
 
+## 🏢 Enterprise & P0–P3 Capabilities
+
+Security Scanner v2.8 ships a complete **P0–P3 Enterprise AppSec Suite** alongside the core scanner and workbench:
+
+| Priority | Module(s) | Capabilities |
+|---|---|---|
+| **P0 — Deep Discovery & Blind Verification** | `core/spa-crawler.js`, `core/oast-server.js` | • **SPA Crawler & DOM Sink Discovery (`--spa`)**: Crawls client-side routes, JS bundles, GraphQL operations, and DOM XSS sinks (with isolated `node:vm` sandbox verification and secret/token redaction).<br/>• **Multi-Protocol OAST (`--oast-mode`, `--oast-relay`)**: Smart **`auto` default** (automatically starts `local-http` for local/private targets, stays off on public targets unless a relay URL is set) plus explicit `off`, `local-http`, `local-dns-http` (UDP DNS + HTTP listener), `interactsh`, and `remote-relay` with HMAC-bound tokens (`/oast/<tokenId>/<hmacSig>` & `<tokenId>.<hmacSig>.<domain>`). |
+| **P1 — Code/SBOM Correlation & CI/CD Gate** | `core/repo-sbom-correlator.js`, `core/ci-gate.js`, `core/findings-triage.js` | • **CycloneDX SBOM & Repo Reachability Correlator (`--repo`, `--sbom`, `POST /api/sbom/correlate`)**: Parses `package.json`, `composer.json`, `requirements.txt`, `pom.xml`, framework configs, and CycloneDX JSON SBOMs, scoring CVEs across 4 DAST reachability tiers (`REACHABLE_CONFIRMED`, `INSTALLED_EXPOSED`, `INSTALLED_UNVERIFIED_EXPOSURE`, `POTENTIAL_RANGE`).<br/>• **Differential CI Baseline, PR Gate & Triage Integration (`--baseline`, `--fail-on-new`, `--pr-comment`, `POST /api/ci/diff`)**: Diffs current vs. baseline findings by stable fingerprint, automatically honors active **Findings Triage** suppressions (`accepted_risk` / `false_positive`) and re-blocks expired exceptions, fails builds on new `>= critical\|high\|medium\|low\|any`, generates PR Markdown comments, and builds targeted verify-fix plans. |
+| **P2 — Templates, Feeds & Issue Sync** | `core/template-loader.js`, `core/cve-feed-sync.js`, `core/issue-tracker.js` | • **Nuclei-v3 Safe YAML Templates (`--templates`, `templates/*.yaml`, `POST /api/templates/run`)**: Executes declarative HTTP YAML/JSON templates while fail-closed blocking non-HTTP execution keys (`code`, `file`, `javascript`, `headless`, `workflow`, `network`, `tcp`, `dns`, `ssl`, `websocket`, `exec`, `shell`, `flow`) and ReDoS patterns.<br/>• **OSV / CISA KEV / NVD Advisory Feed Sync (`--sync-advisories`)**: Populates `.secscan-history/advisory-cache.json` with graceful offline fallback.<br/>• **Jira / Linear / GitHub Issue Sync (`--sync-issues`, `--dry-run`, `POST /api/issues/sync`)**: Reconciles open/resolved findings against issue trackers with full dry-run preview. |
+| **P3 — Multi-Tenant RBAC, Key Rotation, Triage, Runners, EASM & Executive Reporting** | `core/auth-rbac.js`, `core/findings-triage.js`, `core/runner-agent.js`, `core/easm-monitor.js`, `core/executive-report.js` | • **Multi-Tenant RBAC, AES-256-GCM Secret Vault & Zero-Downtime Key Rotation (`SECSCAN_AUTH_ENABLED=1`)**: `admin`/`analyst`/`viewer`/`runner` roles, `scrypt` password hashing, HMAC-SHA256 bearer tokens, SHA-256 API keys, strict tenant isolation, SHA-256 hash-chained audit logs, per-tenant AAD-bound AES-256-GCM Secret Vault (`/api/vault/secrets`), encrypted `system-variables.json` storage, and 3-step keyring rotation (`SECSCAN_VAULT_PREVIOUS_KEYS`, `GET /api/vault/status`, `POST /api/vault/reencrypt`, `--vault-rotate`).<br/>• **Persistent Findings Triage & Risk Acceptance (`GET\|POST\|DELETE /api/findings/triage`)**: Tenant-isolated suppression workflows (`open`, `in_progress`, `accepted_risk`, `false_positive`, `fixed`) with justification enforcement, UTC expiry auto-reactivation, CI Gate integration, and Executive Report exclusion tracking.<br/>• **Outbound VPC Runner Agent (`--runner-agent`, `--once`)**: Scans private VPCs without opening inbound firewall ports via HMAC-SHA256 signed polling, atomic job leases, heartbeats, and 5-minute replay protection (`/api/runners/*`).<br/>• **EASM Surface Drift Monitor (`--easm`, `POST /api/easm/diff`)**: Passive Certificate Transparency subdomain discovery, dangling CNAME detection, sensitive port/label alerts, and baseline drift diffing.<br/>• **Executive Posture & SLA Board Report (`--executive-report`, `GET\|POST /api/reports/executive?format=html`)**: Generates printable `/web-standards` HTML/PDF board reports with risk score trends, SLA compliance, accepted-risk/FP counters, and framework posture (`PCI-DSS v4.0`, `ISO 27001:2022`, `SOC 2`, `HIPAA`, `NIST SP 800-53`). |
+
+---
+
 ## 🏗️ Architecture & 5-Stage Data Flow
 
 ```mermaid
 flowchart LR
-    A["1. Target Validation, ResolveCache & PinnedDialer<br/>validator.js · fetch.js · guard.js · egress.js"] --> B["2. Fingerprinting, SPA/Menu/AJAX Crawl & RBAC Matrix<br/>fingerprint.js · profiles.js · crawler.js · rbac-matrix.js"]
+    A["1. Target Validation, ResolveCache & PinnedDialer<br/>validator.js · fetch.js · guard.js · egress.js"] --> B["2. Fingerprinting, SPA/Menu/AJAX Crawl & RBAC Matrix<br/>fingerprint.js · profiles.js · crawler.js · spa-crawler.js · rbac-matrix.js"]
     B --> C{"Scan Mode"}
-    C -->|Standard Discovery| D["85 Check Plugins & JSON/Stored Fuzzers<br/>checks/*.js · fuzzer.js"]
+    C -->|Standard Discovery| D["86 Check Plugins, YAML Templates & OAST<br/>checks/*.js · fuzzer.js · template-loader.js · oast-server.js"]
     C -->|"Agentic Mode (--agent)"| E["Planner-Worker Loop & Dual-Graph<br/>agent-engine.js · graph-store.js · llmpool.js"]
     D --> F["4. Pre-Report FP Gate, Traffic Capture & S1 Receipts<br/>fp-engine.js · check-verify.js · traffic.js · evidence.js"]
     E --> F
-    F --> G["5. Grading, Zero-Touch SBOM, 7-Gate VDP Review & Reports<br/>severity.js · sbom-monitor.js · cve-audit.js · report.js"]
+    F --> G["5. Grading, SBOM Correlation, CI Gate & Executive Reports<br/>severity.js · repo-sbom-correlator.js · ci-gate.js · executive-report.js"]
 ```
+
+---
+
+## 🏆 Competitive Benchmark: SecScan v2.8 vs. Top 10 Professional Security Tools
+
+| Platform | Category | What It Excels At | SecScan v2.8 Advantage / Parity |
+|---|---|---|---|
+| **SecScan v2.8** | Autonomous DAST, Burp Workbench & Enterprise AppSec | **86 checks**, **132 CVEs** (100% 2026 Django), **11 Tri-State Labs** + `django-2026-live`, S1 verbatim proofs, SPA/OAST, CycloneDX SBOM reachability, CI PR gate, YAML templates, Multi-Tenant RBAC, VPC Runners, EASM drift, Executive SLA reports | **Baseline reference** (`100%` local/self-hosted, zero licensing fee, deterministic FP gates) |
+| **1. Burp Suite Pro / Enterprise** | Interactive Workbench & Enterprise DAST | Manual Repeater/Intruder, HTTP/2 single-packet race, Collaborator OAST, BCheck extensions | SecScan matches Intruder/Autorize/Decoder/Comparer + OAST/Relay, adds **132-CVE catalog**, **Tri-State Labs**, and **SBOM/CI/EASM** |
+| **2. Invicti / Acunetix** | Commercial Proof-Based Enterprise DAST | Proof-Based Scanning™, AcuSensor IAST, AcuMonitor OAST, Runtime SCA | SecScan delivers Proof-Based certainty + Runtime SCA + OAST + RBAC matrix **openly with 11 Tri-State Docker Labs** |
+| **3. ProjectDiscovery Nuclei Enterprise** | Template-Driven CVE & Recon Scanner | Massive YAML template ecosystem, Interactsh OAST, cloud fleet | SecScan runs **safe Nuclei-v3 HTTP templates** + **Soft-404 shingle & negative-control FP gates** + **S1 verbatim receipts** |
+| **4. OWASP ZAP** | Open-Source DAST & Intercepting Proxy | Intercepting proxy, Ajax Spider, generic injection fuzzing, CI automation | SecScan adds **framework CVE checks (Next.js/Spring/Django 2026)**, **Tri-State precision**, and **SBOM reachability** |
+| **5. Tenable WAS / Nessus** | Vulnerability Management & WAS | Broad OS/network CVE plugins, enterprise compliance dashboards | SecScan provides **deep web/SPA/LSR/MFA**, **S1 PoE L3 verification**, and **Executive SLA reports** without SaaS lock-in |
+| **6. Qualys WAS** | Cloud-Based Web App & API Scanning | Large-scale cloud scheduling, PCI/compliance reporting | SecScan adds **Zero-Touch SBOM Drift**, **CI PR Gate**, **VPC Runner Agents**, and **local Burp-class replay** |
+| **7. Snyk** | Developer-First SCA, SAST & Container | IDE/PR lockfile SCA, SAST dataflow, container scanning | SecScan pairs **CycloneDX/Repo SCA with live DAST reachability tiers** (`REACHABLE_CONFIRMED`) & active exploit proofs |
+| **8. Wiz** | Cloud CNAPP & Attack-Path Graph | Agentless cloud posture, IAM/workload graph, vulnerability context | SecScan provides **self-hosted EASM CT drift**, **SBOM + DAST correlation**, and **zero cloud-credential footprint** |
+| **9. Aikido Security** | Unified DevSecOps (SCA/DAST/CSPM) | Consolidating SCA, DAST, secrets, and Jira/GitHub triage | SecScan unifies **DAST + Repo/SBOM + YAML templates + CI PR gate + Jira/Linear/GitHub sync + Executive SLA** locally |
+| **10. Trivy + Vulhub / Escape API** | OSS SCA/Container + Vulnerable Labs / API DAST | Trivy SBOM/container CVEs, Vulhub vulnerable targets, Escape GraphQL/API testing | Unlike Vulhub (`vulnerable` only), SecScan ships **Tri-State (`vulnerable` / `patched` / `fp_trap`) labs** + active DAST + API/GraphQL discovery |
+
+### Honest Remaining Gaps vs. Commercial Suites
+While SecScan v2.8 closes major parity gaps (P0–P3), three specialized capabilities remain outside its current scope:
+1. **Bytecode / Runtime IAST Sensors**: No in-process JVM/CLR/V8/PHP runtime instrumentation agent (e.g., AcuSensor / Contrast-style file-line stack hooks).
+2. **Full Cross-File AST SAST Dataflow Engine**: `--repo` inspects dependency manifests, lockfiles, and framework security flags—not full inter-procedural AST taint analysis across application source code.
+3. **Cloud CSPM IAM & Control-Plane Graph**: No AWS/GCP/Azure IAM policy ingestion or multi-cloud lateral-movement graph (Wiz/CNAPP domain).
 
 ---
 
 ## ✨ Key Feature Highlights
 
-- **Saved Target Systems, 1-Click Configuration Cloner & Scheduled Fix Verification (`core/target-systems.js`)**: Persist reusable target configurations (URL, environment, scan profile, linked `.lsr` login sequence, headers, and recurring schedule), clone an existing system in 1 click to spin up staging/QA targets, track open unfixed check IDs across runs, and execute fast delta re-scans (`Verify Open Issues Only`) or recurring scheduled runs (`hourly`, `every_6h`, `daily`, `weekly`).
-- **Invicti Runtime SCA Findings & Zero-Touch SBOM Drift Monitor (`core/runtime-sca.js`, `core/sbom-monitor.js`, `POST /api/sca/analyze`, `GET /api/asm/sbom`)**: Extracts client/server versions from headers, HTML attributes, script URLs, and same-origin JS bundle banners, comparing **Identified Version (Highest CVSS)** against **Latest Branch Version** and **Overall Latest Version** with EOL alerts, plus instant zero-network CVE drift re-evaluation across all historical scan SBOMs.
-- **Visual Login Sequence Recorder (`.lsr`), System Variables & RFC 6238 TOTP MFA (`core/auth-session.js`)**: Multi-step `.lsr` flows (`navigate`, `change_input`, `fill_otp`, `click_button`, `extract_token`, `custom_request`), global **System Variables (`{{VAR:name}}`)**, masked **Secrets Vault (`{{SECRET:name}}`)**, **Top Failure Diagnostics Banner** (`8` diagnostic codes), interactive **Visual `Play` Preview**, cross-version Yii 1/2 selector normalization, Restrictions, and Session Detection auto-replay.
+- **Saved Target Systems, 1-Click Configuration Cloner & Scheduled Fix Verification (`core/target-systems.js`)**: Persist reusable target configurations (URL, environment, scan profile, linked `.lsr` login sequence, headers, and recurring schedule), clone in 1 click, track open unfixed check IDs across runs, and execute fast delta re-scans (`Verify Open Issues Only`) or recurring scheduled runs (`hourly`, `every_6h`, `daily`, `weekly`).
+- **Invicti Runtime SCA Findings & Zero-Touch SBOM Drift Monitor (`core/runtime-sca.js`, `core/sbom-monitor.js`, `POST /api/sca/analyze`, `GET /api/asm/sbom`)**: Extracts client/server versions from headers, HTML attributes, script URLs, and same-origin JS bundle banners with EOL alerts and instant zero-network CVE drift re-evaluation.
+- **Visual Login Sequence Recorder (`.lsr`), System Variables & RFC 6238 TOTP MFA (`core/auth-session.js`)**: Multi-step `.lsr` flows (`navigate`, `change_input`, `fill_otp`, `click_button`, `extract_token`, `custom_request`), global **System Variables (`{{VAR:name}}`)**, masked **Secrets Vault (`{{SECRET:name}}`)**, **Top Failure Diagnostics Banner** (`9` diagnostic codes), interactive **Visual `Play` Preview**, cross-version Yii 1/2 selector normalization, Restrictions, and Session Detection auto-replay.
 - **Deep Post-Login Menu, Dropdown Submenu, SPA `$routeProvider`, JS AJAX & OpenAPI Crawler + JSON/Second-Order Fuzzer (`core/crawler.js`, `core/fuzzer.js`)**: Automatically resolves AngularJS `$routeProvider` `templateUrl` views, `ng-click="selectPage(...)"` menus/submenus, `ng-model` controls, JS controller `$http`/`fetch`/`axios`/`$.ajax` endpoints, and OpenAPI v3/Swagger v2 operations—fuzzing both `application/x-www-form-urlencoded` and `application/json` payloads and verifying second-order (`STORED_REFLECTED`) payloads across views.
 - **Automated Multi-Role RBAC & Forced-Browsing (BFLA/BOLA) Access Control Matrix (`core/rbac-matrix.js`, `POST /api/asm/rbac-audit`)**: Re-probes discovered authenticated menus, submenus, SPA views, and forms without session cookies (and optionally with low-privilege `secondaryAuthHeaders`) using an isolated unauthenticated fetcher to detect Broken Function Level Authorization (`CWE-285`) while strictly skipping logout and destructive routes.
 - **Invicti Proof-Based Scanning™ & 6-Framework Compliance (`core/compliance-proof.js`)**: Deterministic `0–100%` certainty scoring, structured `proofArtifact` objects, and automatic mapping across **PCI-DSS v4.0**, **OWASP API 2023**, **ISO 27001**, **NIST 800-53**, **SOC 2**, and **HIPAA**.
 - **Burp-Class Workbench (`core/intruder.js`, `core/decoder-comparer.js`, `extension/`)**: **Intruder `§marker§`** (4 attack modes), **Autorize** 3-context BOLA/IDOR matrix, 17-op **Decoder & JWT Inspector**, **Response Comparer**, **OpenAPI/Swagger Importer**, **Chrome/Edge CDP Traffic Extension**, and **HAR 1.2** export.
 - **Origin IP Discovery & Pinned Source-IP (`core/real-ip-finder.js`, `core/validator.js`, `core/fetch.js`)**: Discovers origin servers behind CDN/WAF (`--get-real-ip`, `--scan-real-ip`) and dials `--source-ip` directly at the socket layer with `Host` + TLS SNI preserved and automatic `--resolve` `curl` reproduction commands.
 - **Autonomous Agent Mode, Dual-Graph & Multi-LLM Pool (`core/agent-engine.js`, `core/graph-store.js`, `core/llmpool.js`)**: Planner-worker loop with 19-field Asset Query DSL, Okapi BM25 tool selection, `/btw` read-only side questions, and multi-provider failover (`gemini`, `anthropic`, `openai`, `ollama`) with offline deterministic playbooks.
-- **Pre-Report FP Gate, OAST, Sandbox DOM & Host PC Auditor**: `verifyFindingBeforeReport` + Soft-404 shingle filtering (`core/fp-engine.js`), HMAC-tokenized blind OAST callbacks (`core/oast-server.js`), isolated `node:vm` DOM taint verifier (`core/dom-sandbox-verifier.js`), declarative YAML/JSON templates (`core/template-loader.js`), and local host PC security audits (`--pc-local`).
+- **Pre-Report FP Gate, Sandbox DOM & Host PC Auditor**: `verifyFindingBeforeReport` + Soft-404 shingle filtering (`core/fp-engine.js`), isolated `node:vm` DOM taint verifier (`core/dom-sandbox-verifier.js`), and local host PC security audits (`--pc-local`).
 
 ---
 
@@ -98,16 +155,17 @@ flowchart LR
 
 | Tool / Capability | CLI Flags | REST API Endpoints | Web UI Controls |
 |---|---|---|---|
-| **Saved Target Systems, Cloner & Scheduled Fix Verification** | Pass `targetSystemId` in scan requests | `GET\|POST /api/target-systems`, `GET\|PUT\|DELETE /api/target-systems/:id`, `POST /api/target-systems/:id/clone`, `POST /api/target-systems/:id/run` | Tab 1 `#target-systems-quick-bar`, `#target-systems-manager-card`, `#btn-run-target-system-fixes` |
+| **DevSecOps & Enterprise Suite** | `--spa`, `--oast-mode`, `--repo`, `--sbom`, `--baseline`, `--fail-on-new`, `--pr-comment`, `--templates`, `--sync-advisories`, `--sync-issues`, `--easm`, `--executive-report`, `--runner-agent`, `--vault-rotate` | `/api/sbom/correlate`, `/api/ci/diff`, `/api/templates/run`, `/api/issues/sync`, `/api/easm/diff`, `/api/reports/executive`, `/api/auth/login`, `/api/vault/secrets`, `/api/vault/status`, `/api/vault/reencrypt`, `/api/findings/triage`, `/api/runners/*` | Tab 10 **`🏢 DevSecOps & Enterprise`** (`#tab-enterprise-suite`) + Tab 1 `#opt-spa-crawl`, `#opt-oast-mode`, `#opt-oast-relay` |
+| **Saved Target Systems, Cloner & Scheduled Fix Verification** | Pass `targetSystemId` in scan requests | `GET\|POST /api/target-systems`, `GET\|PUT\|DELETE /api/target-systems/:id`, `POST /api/target-systems/:id/clone`, `POST /api/target-systems/:id/run` | Tab 1 `#target-systems-quick-bar`, Tab 3 `#tab-saved-scans`, `#btn-run-target-system-fixes` |
 | **Runtime SCA & Zero-Touch SBOM Monitor** | `--check runtime-sca` | `POST /api/sca/analyze`, `GET /api/asm/sbom`, `POST /api/fingerprint` | Tab 2 `#results-runtime-sca-card` + Tab 1 `#tech-detect-sca-row` |
 | **Discovered Menus, Submenus, Forms & RBAC/BFLA Matrix** | Automatic on crawled & authenticated scans | `POST /api/asm/rbac-audit`, `GET /api/scan/:id` (`discoveredMenus`, `discoveredForms`, `rbacMatrix`) | Tab 2 `#results-crawl-inventory-card`, `#results-menus-filter-bar`, `#results-menus-tbody`, `#results-forms-tbody` |
-| **Visual `.lsr` Recorder, System Variables & TOTP MFA** | `--username`, `--password`, `--login-url`, `--save-session`, `--load-session` | `GET\|POST\|PUT\|DELETE /api/auth/variables`, `GET\|POST\|DELETE /api/auth/sequences`, `POST /api/auth/inspect-page`, `POST /api/auth/otp-preview`, `POST /api/auth/record-session` | `#sys-vars-panel`, `#lsr-reuse-select`, `#btn-open-otp-config`, `#btn-new-lsr-sequence`, `#lsr-recorder-backdrop` |
+| **Visual `.lsr` Recorder, System Variables & TOTP MFA** | `--username`, `--password`, `--login-url`, `--save-session`, `--load-session` | `GET\|POST\|PUT\|DELETE /api/auth/variables`, `GET\|POST\|DELETE /api/auth/sequences`, `POST /api/auth/inspect-page`, `POST /api/auth/otp-preview`, `POST /api/auth/record-session` | Tab 4 **`🔐 Login & LSR Studio`**, `#sys-vars-panel`, `#lsr-recorder-backdrop` |
 | **Real / Origin IP & Source-IP Pinning** | `--get-real-ip`, `--scan-real-ip`, `--source-ip <ip>` | `POST /api/real-ip`, `POST /api/scan` (`sourceIp`) | `#get-real-ip-btn`, `#adv-get-real-ip-btn`, `#adv-source-ip` |
 | **Device & Local Host PC Auditing** | `--device`, `--tv`, `--camera`, `--pc`, `--device-category`, `--pc-local` | `POST /api/scan` (`deviceCategory`), `GET /api/system/pc-audit` | `#allow-private-toggle`, `#opt-device-category` |
-| **Burp Intruder / Autorize / Decoder / Comparer** | `--intruder`, `--payloads`, `--attack-mode`, `--autorize`, `--auth-low` | `POST /api/intruder/run`, `/api/autorize/run`, `/api/tools/decode`, `/api/tools/compare` | Tab 5 **Traffic & Replay** workbenches |
-| **OpenAPI Importer & CDP Traffic Extension** | Auto-discovered during API scans | `POST /api/openapi/import`, `POST /api/traffic/ingest`, `GET /api/traffic/export.har` | `#btn-discover-openapi`, `extension/` popup, Tab 5 **Export HAR 1.2** |
+| **Burp Intruder / Autorize / Decoder / Comparer** | `--intruder`, `--payloads`, `--attack-mode`, `--autorize`, `--auth-low` | `POST /api/intruder/run`, `/api/autorize/run`, `/api/tools/decode`, `/api/tools/compare` | Tab 7 **Traffic & Replay** workbenches |
+| **OpenAPI Importer & CDP Traffic Extension** | Auto-discovered during API scans | `POST /api/openapi/import`, `POST /api/traffic/ingest`, `GET /api/traffic/export.har` | `#btn-discover-openapi`, `extension/` popup, Tab 7 **Export HAR 1.2** |
 | **Proof-Based Scanning & 6-Framework Compliance** | Included in `--json`, `--html`, `--sarif` | `GET /api/scan/:id`, `GET\|POST /api/compliance/summary` | Tab 2 certainty badges, Evidence Drawer & Compliance tags |
-| **CVE Audit, External DB & Tri-State Labs** | `--cve-audit`, `--cve-db`, `--cve-lab`, `--new-cve-lab` | `GET /api/cves/coverage`, `POST /api/cves/audit`, `/confirm-db`, `/labs/run` | Tab 7 **🎯 CVE Coverage Audit** |
+| **CVE Audit, External DB & Tri-State Labs** | `--cve-audit`, `--cve-db`, `--cve-lab` (CLI also prints internal benchmark matrix), `--new-cve-lab` | `GET /api/cves/coverage`, `POST /api/cves/audit`, `/confirm-db`, `/labs/run` | Tab 9 **`🎯 CVE Coverage Audit`** & Tab 10 **`🧪 CVE Verification Labs`** (no competitor table in UI) |
 | **Diagnostics, VDP Review & Posture Check** | `--doctor`, `--review-report`, `--posture-check` | `GET /api/system/doctor`, `POST /api/system/diagnose-target`, `/api/reports/review`, `/api/llm/posture-check` | Header **`🩺 System Doctor`** modal |
 
 ---
@@ -132,17 +190,18 @@ node bin/cli.js --list-checks
 
 ```
 security-scanner/
-├── bin/cli.js                  # CLI entrypoint (--ui, --intruder, --autorize, --source-ip, --cve-lab, --pc-local, etc.)
-├── checks/                     # 85 modular ESM security check plugins
-├── core/                       # Engine modules (auth-session, runtime-sca, rbac-matrix, sbom-monitor, crawler, fuzzer, server, etc.)
-├── cve-labs/                   # 10 Tri-State Per-CVE Docker Labs + unified multi-persona gateway
+├── bin/cli.js                  # CLI entrypoint (--ui, --spa, --oast-mode, --repo, --sbom, --baseline, --easm, --runner-agent, --cve-lab, etc.)
+├── checks/                     # 86 modular ESM security check plugins (including checks/cve-django-2026.js)
+├── core/                       # Engine & P0–P3 modules (spa-crawler, oast-server, repo-sbom-correlator, ci-gate, template-loader,
+│                               # cve-feed-sync, issue-tracker, auth-rbac, runner-agent, easm-monitor, executive-report, server, etc.)
+├── cve-labs/                   # 11 Tri-State Per-CVE Docker Labs (incl. CVE-2026-124827) + django-2026-live multi-version harness
 ├── docs/                       # Detailed topic guides linked from this README
 ├── e2e/                        # End-to-end test suite
 ├── extension/                  # Manifest V3 Chrome/Edge CDP Traffic Capture Extension
 ├── skills/                     # Modular agent verification methodologies (SKILL.md)
-├── templates/                  # Declarative YAML/JSON CVE templates
+├── templates/                  # Declarative Nuclei-v3 safe YAML CVE/exposure templates
 ├── tests/                      # Unit & integration tests (checks/, core/, ui/)
-├── ui/                         # 7-tab Web UI Dashboard (index.html, app.js, styles.css, components/)
+├── ui/                         # 10-tab Web UI Dashboard (index.html, app.js, styles.css, components/)
 ├── Dockerfile                  # Node 24 Alpine container image
 ├── docker-compose.yml          # Live auto-sync Docker Compose config (bind mounts + node --watch)
 └── scan.js                     # Main Discovery Mode & Agentic Mode orchestrator

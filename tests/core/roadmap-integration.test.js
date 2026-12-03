@@ -1,11 +1,16 @@
-import { describe, test } from 'node:test';
+import { describe, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createAppServer } from '../../core/server.js';
+import {
+  createAppServer,
+  writeJsonFileSecure,
+  loadPersistedSystemVariables,
+  inspectSystemVariablesRotationStatus
+} from '../../core/server.js';
 import { AuthRbacStore, SecretVault } from '../../core/auth-rbac.js';
 import { RunnerJobBroker, VpcRunnerAgent, computeRunnerSignature } from '../../core/runner-agent.js';
 import { runCli, withTempDir } from '../../e2e/helpers/cli-runner.mjs';
@@ -2324,6 +2329,1183 @@ describe('Cycle 3 FINDING-1: Admin RBAC Enforcement & Persisted Scan Tenant Owne
       server2.closeAllConnections?.();
       await new Promise(resolve => server2.close(resolve));
       await mockTarget.close();
+      fs.rmSync(tmpHistoryDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Step 2.3A: Multi-Key Vault Rotation API & Persistent Findings Triage Integration', () => {
+  test('GET /api/vault/status & POST /api/vault/reencrypt rotate persisted vault.enc.json + system-variables.json across restarts and preserve undecryptable entries', async () => {
+    const tmpHistoryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'secscan-step23a-vault-'));
+    const prevVaultKey = process.env.SECSCAN_VAULT_KEY;
+    const prevPreviousKeys = process.env.SECSCAN_VAULT_PREVIOUS_KEYS;
+
+    const { authStore, runnerBroker } = buildMultiTenantTestFixtures();
+    authStore.createUser({
+      userId: 'dan-analyst',
+      tenantId: 'org-a',
+      email: 'dan@orga.test',
+      password: 'AlphaAnalystPassword!2026',
+      role: 'analyst'
+    });
+
+    const startDiskServer = async () => {
+      const srv = createAppServer({
+        inMemory: false,
+        historyDir: tmpHistoryDir,
+        enableScheduler: false,
+        authStore,
+        authEnabled: true,
+        runnerBroker
+      });
+      await new Promise((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', resolve);
+      });
+      const port = srv.address().port;
+      return {
+        server: srv,
+        baseUrl: `http://127.0.0.1:${port}`,
+        close: () => new Promise(resolve => {
+          srv.closeAllConnections?.();
+          srv.close(() => resolve());
+        })
+      };
+    };
+
+    const loginAs = async (baseUrl, tenantId, email, password) => {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tenantId, email, password })
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    const oldKey = 'vault-rotation-key-v1-alpha-2026';
+    const newKey = 'vault-rotation-key-v2-beta-2026';
+    const vaultSecretVal = 'live_jira_token_v1_secret_987654321';
+    const sysVarSecretVal = 'sysvar_oauth_client_secret_ABC123';
+
+    try {
+      // Phase 0: Verify 503 when vault is not configured
+      delete process.env.SECSCAN_VAULT_KEY;
+      delete process.env.SECSCAN_VAULT_PREVIOUS_KEYS;
+      const srvNoVault = await startDiskServer();
+      try {
+        const adminS = await loginAs(srvNoVault.baseUrl, 'org-a', 'alice@orga.test', 'AlphaAdminPassword!2026');
+        const noVaultStatus = await fetch(`${srvNoVault.baseUrl}/api/vault/status`, {
+          headers: { Authorization: `Bearer ${adminS.token}` }
+        });
+        assert.equal(noVaultStatus.status, 503);
+        const noVaultRotate = await fetch(`${srvNoVault.baseUrl}/api/vault/reencrypt`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminS.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        assert.equal(noVaultRotate.status, 503);
+      } finally {
+        await srvNoVault.close();
+      }
+
+      // Phase 1: Seed Vault secret + System Variables under oldKey
+      process.env.SECSCAN_VAULT_KEY = oldKey;
+      delete process.env.SECSCAN_VAULT_PREVIOUS_KEYS;
+
+      const srv1 = await startDiskServer();
+      let oldKeyId;
+      try {
+        oldKeyId = srv1.server.context.secretVault.activeKeyId;
+        const alphaAdmin = await loginAs(srv1.baseUrl, 'org-a', 'alice@orga.test', 'AlphaAdminPassword!2026');
+        const hdrAdmin = { Authorization: `Bearer ${alphaAdmin.token}`, 'Content-Type': 'application/json' };
+
+        const setVaultRes = await fetch(`${srv1.baseUrl}/api/vault/secrets`, {
+          method: 'POST',
+          headers: hdrAdmin,
+          body: JSON.stringify({ name: 'jira_api_token', value: vaultSecretVal })
+        });
+        assert.equal(setVaultRes.status, 201);
+
+        const setVarsRes = await fetch(`${srv1.baseUrl}/api/auth/variables`, {
+          method: 'POST',
+          headers: hdrAdmin,
+          body: JSON.stringify({
+            variables: [
+              { name: 'OAUTH_CLIENT_SECRET', value: sysVarSecretVal, isSecret: true, category: 'token' },
+              { name: 'LOGIN_USERNAME', value: 'alice@orga.test', isSecret: false, category: 'username' }
+            ]
+          })
+        });
+        assert.equal(setVarsRes.status, 200);
+        const setVarsJson = await setVarsRes.json();
+        assert.equal(setVarsJson.variables.length, 2);
+        assert.equal(JSON.stringify(setVarsJson).includes(sysVarSecretVal), false);
+      } finally {
+        await srv1.close();
+      }
+
+      const vaultFile = path.join(tmpHistoryDir, 'vault.enc.json');
+      const sysVarsFile = path.join(tmpHistoryDir, 'system-variables.json');
+      assert.equal(fs.existsSync(vaultFile), true);
+      assert.equal(fs.existsSync(sysVarsFile), true);
+      const rawVaultDisk1 = fs.readFileSync(vaultFile, 'utf8');
+      const rawSysVarsDisk1 = fs.readFileSync(sysVarsFile, 'utf8');
+      assert.equal(rawVaultDisk1.includes(vaultSecretVal), false);
+      assert.equal(rawSysVarsDisk1.includes(sysVarSecretVal), false);
+      const parsedSysVarsDisk1 = JSON.parse(rawSysVarsDisk1);
+      const encVarDisk1 = parsedSysVarsDisk1.find(v => v.name === 'OAUTH_CLIENT_SECRET');
+      assert.equal(encVarDisk1.value, '');
+      assert.equal(encVarDisk1.encryptedValue.v, 2);
+      assert.equal(encVarDisk1.encryptedValue.keyId, oldKeyId);
+
+      // Phase 2: Restart with newKey + previousKeys=oldKey, inspect status, enforce RBAC, and rotate via API
+      process.env.SECSCAN_VAULT_KEY = newKey;
+      process.env.SECSCAN_VAULT_PREVIOUS_KEYS = oldKey;
+
+      const srv2 = await startDiskServer();
+      let newKeyId;
+      try {
+        newKeyId = srv2.server.context.secretVault.activeKeyId;
+        assert.notEqual(newKeyId, oldKeyId);
+
+        // Decrypted cleanly in memory during startup transition window
+        assert.equal(srv2.server.context.secretVault.get('org-a', 'jira_api_token'), vaultSecretVal);
+        assert.equal(
+          srv2.server.context.systemVariables.get('org-a::OAUTH_CLIENT_SECRET')?.value,
+          sysVarSecretVal
+        );
+
+        const alphaAdmin = await loginAs(srv2.baseUrl, 'org-a', 'alice@orga.test', 'AlphaAdminPassword!2026');
+        const alphaAnalyst = await loginAs(srv2.baseUrl, 'org-a', 'dan@orga.test', 'AlphaAnalystPassword!2026');
+        const alphaViewer = await loginAs(srv2.baseUrl, 'org-a', 'bob@orga.test', 'AlphaViewerPassword!2026');
+        const betaAdmin = await loginAs(srv2.baseUrl, 'org-b', 'carol@orgb.test', 'BetaAdminPassword!2026');
+
+        const hdrAdmin = { Authorization: `Bearer ${alphaAdmin.token}`, 'Content-Type': 'application/json' };
+        const hdrAnalyst = { Authorization: `Bearer ${alphaAnalyst.token}`, 'Content-Type': 'application/json' };
+        const hdrViewer = { Authorization: `Bearer ${alphaViewer.token}`, 'Content-Type': 'application/json' };
+        const hdrBeta = { Authorization: `Bearer ${betaAdmin.token}`, 'Content-Type': 'application/json' };
+
+        // GET /api/vault/secrets includes keyId, needsRotation, and rotationStatus
+        const listSecretsRes = await fetch(`${srv2.baseUrl}/api/vault/secrets`, { headers: hdrAdmin });
+        assert.equal(listSecretsRes.status, 200);
+        const listSecretsJson = await listSecretsRes.json();
+        assert.equal(listSecretsJson.secrets[0].keyId, oldKeyId);
+        assert.equal(listSecretsJson.secrets[0].needsRotation, true);
+        assert.equal(listSecretsJson.rotationStatus.staleKeyCount, 1);
+        assert.equal(listSecretsJson.rotationStatus.canRetirePreviousKeys, false);
+
+        // RBAC & cross-tenant enforcement on /api/vault/status and /api/vault/reencrypt
+        assert.equal((await fetch(`${srv2.baseUrl}/api/vault/status`, { headers: hdrViewer })).status, 403);
+        assert.equal((await fetch(`${srv2.baseUrl}/api/vault/status?tenantId=org-a`, { headers: hdrBeta })).status, 403);
+        assert.equal((await fetch(`${srv2.baseUrl}/api/vault/status`, { headers: hdrAnalyst })).status, 200);
+
+        assert.equal(
+          (await fetch(`${srv2.baseUrl}/api/vault/reencrypt`, { method: 'POST', headers: hdrViewer, body: '{}' })).status,
+          403
+        );
+        assert.equal(
+          (await fetch(`${srv2.baseUrl}/api/vault/reencrypt`, { method: 'POST', headers: hdrAnalyst, body: '{}' })).status,
+          403
+        );
+        assert.equal(
+          (await fetch(`${srv2.baseUrl}/api/vault/reencrypt`, {
+            method: 'POST',
+            headers: hdrBeta,
+            body: JSON.stringify({ tenantId: 'org-a' })
+          })).status,
+          403
+        );
+
+        // Pre-rotation status shows stale vault + stale system variable
+        const statusPreRes = await fetch(`${srv2.baseUrl}/api/vault/status`, { headers: hdrAdmin });
+        assert.equal(statusPreRes.status, 200);
+        const statusPreJson = await statusPreRes.json();
+        assert.equal(statusPreJson.tenantId, 'org-a');
+        assert.equal(statusPreJson.vault.staleKeyCount, 1);
+        assert.equal(statusPreJson.systemVariables.encryptedCount, 1);
+        assert.equal(statusPreJson.systemVariables.staleCount, 1);
+        assert.equal(statusPreJson.systemVariables.undecryptableCount, 0);
+        assert.equal(statusPreJson.systemVariables.plaintextSecretCount, 0);
+        assert.equal(statusPreJson.totalStaleCount, 2);
+        assert.equal(statusPreJson.canRetirePreviousKeys, false);
+
+        // Trigger rotation via POST /api/vault/reencrypt
+        const rotateRes = await fetch(`${srv2.baseUrl}/api/vault/reencrypt`, {
+          method: 'POST',
+          headers: hdrAdmin,
+          body: JSON.stringify({})
+        });
+        assert.equal(rotateRes.status, 200);
+        const rotateJson = await rotateRes.json();
+        assert.equal(rotateJson.activeKeyId, newKeyId);
+        assert.equal(rotateJson.rotatedVaultCount, 1);
+        assert.equal(rotateJson.alreadyCurrentVaultCount, 0);
+        assert.equal(rotateJson.failedVaultCount, 0);
+        assert.equal(rotateJson.rotatedVariablesCount, 1);
+        assert.equal(rotateJson.alreadyCurrentVariablesCount, 1);
+        assert.equal(rotateJson.failedVariablesCount, 0);
+        assert.equal(rotateJson.totalFailedCount, 0);
+        assert.equal(rotateJson.canRetirePreviousKeys, true);
+        assert.equal(rotateJson.status.totalStaleCount, 0);
+        assert.equal(rotateJson.status.canRetirePreviousKeys, true);
+
+        // Post-rotation status confirms zero stale entries
+        const statusPostRes = await fetch(`${srv2.baseUrl}/api/vault/status`, { headers: hdrAdmin });
+        assert.equal(statusPostRes.status, 200);
+        const statusPostJson = await statusPostRes.json();
+        assert.equal(statusPostJson.vault.staleKeyCount, 0);
+        assert.equal(statusPostJson.vault.currentKeyCount, 1);
+        assert.equal(statusPostJson.systemVariables.staleCount, 0);
+        assert.equal(statusPostJson.systemVariables.currentKeyCount, 1);
+        assert.equal(statusPostJson.totalStaleCount, 0);
+        assert.equal(statusPostJson.canRetirePreviousKeys, true);
+
+        // Audit trail recorded vault.reencrypt
+        const audits = authStore.getAuditLog({ tenantId: 'org-a' });
+        assert.ok(audits.some(a => a.action === 'vault.reencrypt' && a.outcome === 'allowed'));
+      } finally {
+        await srv2.close();
+      }
+
+      // Phase 3: Restart WITHOUT SECSCAN_VAULT_PREVIOUS_KEYS — both Vault secret & System Variable still decrypt!
+      process.env.SECSCAN_VAULT_KEY = newKey;
+      delete process.env.SECSCAN_VAULT_PREVIOUS_KEYS;
+
+      const srv3 = await startDiskServer();
+      try {
+        assert.equal(srv3.server.context.secretVault.previousKeysCount, 0);
+        assert.equal(srv3.server.context.secretVault.get('org-a', 'jira_api_token'), vaultSecretVal);
+        assert.equal(
+          srv3.server.context.systemVariables.get('org-a::OAUTH_CLIENT_SECRET')?.value,
+          sysVarSecretVal
+        );
+        assert.equal(
+          srv3.server.context.systemVariables.get('org-a::LOGIN_USERNAME')?.value,
+          'alice@orga.test'
+        );
+
+        const alphaAdmin = await loginAs(srv3.baseUrl, 'org-a', 'alice@orga.test', 'AlphaAdminPassword!2026');
+        const statusRetiredRes = await fetch(`${srv3.baseUrl}/api/vault/status`, {
+          headers: { Authorization: `Bearer ${alphaAdmin.token}` }
+        });
+        assert.equal(statusRetiredRes.status, 200);
+        const statusRetiredJson = await statusRetiredRes.json();
+        assert.equal(statusRetiredJson.totalStaleCount, 0);
+        assert.equal(statusRetiredJson.canRetirePreviousKeys, true);
+
+        // Phase 4: Inject an undecryptable variable encrypted with an unknown key, restart without it,
+        // verify startup doesn't crash, status reports undecryptableCount: 1, and saving another variable preserves it!
+      } finally {
+        await srv3.close();
+      }
+
+      const unknownVault = new SecretVault({ masterKey: 'lost-unknown-vault-key-xyz' });
+      const orphanEnvelope = unknownVault.encryptSecret('orphan_secret_val', 'sysvar:org-a:ORPHAN_SECRET');
+      const sysVarsList = JSON.parse(fs.readFileSync(sysVarsFile, 'utf8'));
+      sysVarsList.push({
+        name: 'ORPHAN_SECRET',
+        value: '',
+        isSecret: true,
+        category: 'token',
+        description: 'Legacy orphan secret',
+        updatedAt: new Date().toISOString(),
+        hasValue: true,
+        encryptedValue: orphanEnvelope,
+        tenantId: 'org-a'
+      });
+      fs.writeFileSync(sysVarsFile, JSON.stringify(sysVarsList, null, 2), 'utf8');
+
+      const srv4 = await startDiskServer();
+      try {
+        const orphanEntry = srv4.server.context.systemVariables.get('org-a::ORPHAN_SECRET');
+        assert.ok(orphanEntry, 'Undecryptable variable metadata must be preserved');
+        assert.deepEqual(orphanEntry._undecryptableEnvelope, orphanEnvelope);
+
+        const alphaAdmin = await loginAs(srv4.baseUrl, 'org-a', 'alice@orga.test', 'AlphaAdminPassword!2026');
+        const hdrAdmin = { Authorization: `Bearer ${alphaAdmin.token}`, 'Content-Type': 'application/json' };
+
+        const statusOrphanRes = await fetch(`${srv4.baseUrl}/api/vault/status`, { headers: hdrAdmin });
+        assert.equal(statusOrphanRes.status, 200);
+        const statusOrphanJson = await statusOrphanRes.json();
+        assert.equal(statusOrphanJson.systemVariables.undecryptableCount, 1);
+        assert.equal(statusOrphanJson.canRetirePreviousKeys, false);
+
+        // Saving a separate variable MUST NOT overwrite or lose ORPHAN_SECRET's encryptedValue
+        const addOtherVarRes = await fetch(`${srv4.baseUrl}/api/auth/variables`, {
+          method: 'POST',
+          headers: hdrAdmin,
+          body: JSON.stringify({
+            name: 'SECOND_TOKEN',
+            value: 'second_secret_value_123',
+            isSecret: true,
+            category: 'token'
+          })
+        });
+        assert.equal(addOtherVarRes.status, 200);
+
+        const diskAfterSave = JSON.parse(fs.readFileSync(sysVarsFile, 'utf8'));
+        const preservedOrphanDisk = diskAfterSave.find(v => v.name === 'ORPHAN_SECRET');
+        assert.ok(preservedOrphanDisk, 'ORPHAN_SECRET must remain persisted on disk');
+        assert.deepEqual(preservedOrphanDisk.encryptedValue, orphanEnvelope);
+      } finally {
+        await srv4.close();
+      }
+    } finally {
+      if (prevVaultKey === undefined) {
+        delete process.env.SECSCAN_VAULT_KEY;
+      } else {
+        process.env.SECSCAN_VAULT_KEY = prevVaultKey;
+      }
+      if (prevPreviousKeys === undefined) {
+        delete process.env.SECSCAN_VAULT_PREVIOUS_KEYS;
+      } else {
+        process.env.SECSCAN_VAULT_PREVIOUS_KEYS = prevPreviousKeys;
+      }
+      fs.rmSync(tmpHistoryDir, { recursive: true, force: true });
+    }
+  });
+
+  test('GET/POST/DELETE /api/findings/triage enforces RBAC & tenant isolation, persists to disk, and gates /api/ci/diff & /api/reports/executive', async () => {
+    const tmpHistoryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'secscan-step23a-triage-'));
+    const { authStore, secretVault, runnerBroker } = buildMultiTenantTestFixtures();
+    authStore.createUser({
+      userId: 'dan-analyst',
+      tenantId: 'org-a',
+      email: 'dan@orga.test',
+      password: 'AlphaAnalystPassword!2026',
+      role: 'analyst'
+    });
+
+    const startTriageServer = async () => {
+      const srv = createAppServer({
+        inMemory: false,
+        historyDir: tmpHistoryDir,
+        enableScheduler: false,
+        authStore,
+        authEnabled: true,
+        secretVault,
+        runnerBroker
+      });
+      await new Promise((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', resolve);
+      });
+      return {
+        server: srv,
+        baseUrl: `http://127.0.0.1:${srv.address().port}`,
+        close: () => new Promise(resolve => {
+          srv.closeAllConnections?.();
+          srv.close(() => resolve());
+        })
+      };
+    };
+
+    const loginAs = async (baseUrl, tenantId, email, password) => {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tenantId, email, password })
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    const highFinding = {
+      checkId: 'xss-reflected',
+      name: 'Reflected XSS',
+      target: 'https://app.orga.example/search?token=volatile123',
+      status: 'VULNERABLE',
+      severity: 'HIGH',
+      cwe: 'CWE-79',
+      title: 'Reflected XSS in search parameter'
+    };
+
+    try {
+      const srv1 = await startTriageServer();
+      let triageFp;
+      try {
+        const analystA = await loginAs(srv1.baseUrl, 'org-a', 'dan@orga.test', 'AlphaAnalystPassword!2026');
+        const viewerA = await loginAs(srv1.baseUrl, 'org-a', 'bob@orga.test', 'AlphaViewerPassword!2026');
+        const adminB = await loginAs(srv1.baseUrl, 'org-b', 'carol@orgb.test', 'BetaAdminPassword!2026');
+
+        const hdrAnalystA = { Authorization: `Bearer ${analystA.token}`, 'Content-Type': 'application/json' };
+        const hdrViewerA = { Authorization: `Bearer ${viewerA.token}`, 'Content-Type': 'application/json' };
+        const hdrAdminB = { Authorization: `Bearer ${adminB.token}`, 'Content-Type': 'application/json' };
+
+        // 1. Viewer can GET (200) but is blocked (403) on POST & DELETE
+        const viewerListRes = await fetch(`${srv1.baseUrl}/api/findings/triage`, { headers: hdrViewerA });
+        assert.equal(viewerListRes.status, 200);
+        assert.deepEqual((await viewerListRes.json()).items, []);
+
+        assert.equal(
+          (await fetch(`${srv1.baseUrl}/api/findings/triage`, {
+            method: 'POST',
+            headers: hdrViewerA,
+            body: JSON.stringify({
+              finding: highFinding,
+              status: 'accepted_risk',
+              reason: 'Viewer should not mutate triage'
+            })
+          })).status,
+          403
+        );
+        assert.equal(
+          (await fetch(`${srv1.baseUrl}/api/findings/triage?fingerprint=trg_123456`, {
+            method: 'DELETE',
+            headers: hdrViewerA
+          })).status,
+          403
+        );
+
+        // 2. Mandatory reason validation returns 400
+        const missingReasonRes = await fetch(`${srv1.baseUrl}/api/findings/triage`, {
+          method: 'POST',
+          headers: hdrAnalystA,
+          body: JSON.stringify({
+            finding: highFinding,
+            status: 'accepted_risk',
+            reason: 'ab'
+          })
+        });
+        assert.equal(missingReasonRes.status, 400);
+
+        // 3. Analyst creates active accepted_risk with future expiresAt -> 200
+        const futureExpiry = new Date(Date.now() + 3600_000).toISOString();
+        const upsertActiveRes = await fetch(`${srv1.baseUrl}/api/findings/triage`, {
+          method: 'POST',
+          headers: hdrAnalystA,
+          body: JSON.stringify({
+            finding: highFinding,
+            status: 'accepted_risk',
+            reason: 'Mitigated by WAF rule pending sprint patch',
+            expiresAt: futureExpiry
+          })
+        });
+        assert.equal(upsertActiveRes.status, 200);
+        const upsertActiveJson = await upsertActiveRes.json();
+        assert.equal(upsertActiveJson.tenantId, 'org-a');
+        assert.equal(upsertActiveJson.item.status, 'accepted_risk');
+        assert.equal(upsertActiveJson.item.activeSuppression, true);
+        assert.equal(upsertActiveJson.item.expired, false);
+        assert.equal(upsertActiveJson.item.updatedBy, 'dan-analyst');
+        triageFp = upsertActiveJson.item.fingerprint;
+
+        // 4. Cross-tenant isolation: Org B cannot read, mutate, or delete Org A's triage record
+        const betaListRes = await fetch(`${srv1.baseUrl}/api/findings/triage`, { headers: hdrAdminB });
+        assert.equal(betaListRes.status, 200);
+        assert.deepEqual((await betaListRes.json()).items, []);
+
+        assert.equal(
+          (await fetch(`${srv1.baseUrl}/api/findings/triage?tenantId=org-a`, { headers: hdrAdminB })).status,
+          403
+        );
+        assert.equal(
+          (await fetch(`${srv1.baseUrl}/api/findings/triage`, {
+            method: 'POST',
+            headers: hdrAdminB,
+            body: JSON.stringify({
+              tenantId: 'org-a',
+              fingerprint: triageFp,
+              status: 'open',
+              reason: 'Cross-tenant tamper'
+            })
+          })).status,
+          403
+        );
+        assert.equal(
+          (await fetch(`${srv1.baseUrl}/api/findings/triage`, {
+            method: 'DELETE',
+            headers: hdrAdminB,
+            body: JSON.stringify({ tenantId: 'org-a', fingerprint: triageFp })
+          })).status,
+          403
+        );
+
+        // 5. POST /api/ci/diff suppresses the active accepted_risk HIGH finding automatically
+        const ciSuppressedRes = await fetch(`${srv1.baseUrl}/api/ci/diff`, {
+          method: 'POST',
+          headers: hdrAnalystA,
+          body: JSON.stringify({
+            failOnNew: 'high',
+            baselineFindings: [],
+            currentFindings: [highFinding]
+          })
+        });
+        assert.equal(ciSuppressedRes.status, 200);
+        const ciSuppressedJson = await ciSuppressedRes.json();
+        assert.equal(ciSuppressedJson.passed, true);
+        assert.equal(ciSuppressedJson.exitCode, 0);
+        assert.equal(ciSuppressedJson.suppressedCount, 1);
+        assert.equal(ciSuppressedJson.diff.stats.suppressedCount, 1);
+        assert.equal(ciSuppressedJson.diff.newFindings.length, 0);
+        assert.ok(ciSuppressedJson.prCommentMarkdown.includes('Suppressed'));
+
+        // Org B running CI diff on identical finding is NOT suppressed by Org A's triage
+        const ciBetaRes = await fetch(`${srv1.baseUrl}/api/ci/diff`, {
+          method: 'POST',
+          headers: hdrAdminB,
+          body: JSON.stringify({
+            failOnNew: 'high',
+            baselineFindings: [],
+            currentFindings: [highFinding]
+          })
+        });
+        assert.equal(ciBetaRes.status, 200);
+        const ciBetaJson = await ciBetaRes.json();
+        assert.equal(ciBetaJson.passed, false);
+        assert.equal(ciBetaJson.suppressedCount, 0);
+
+        // 6. Executive report reflects Org A's triage counts
+        const execRes = await fetch(`${srv1.baseUrl}/api/reports/executive`, {
+          method: 'POST',
+          headers: hdrAnalystA,
+          body: JSON.stringify({
+            scanHistory: [
+              {
+                timestamp: '2026-12-01T00:00:00.000Z',
+                targets: ['https://app.orga.example'],
+                results: [highFinding]
+              }
+            ]
+          })
+        });
+        assert.equal(execRes.status, 200);
+        const execJson = await execRes.json();
+        assert.equal(execJson.acceptedRiskCount, 1);
+
+        const execHtmlRes = await fetch(`${srv1.baseUrl}/api/reports/executive?format=html`, {
+          method: 'POST',
+          headers: hdrAnalystA,
+          body: JSON.stringify({
+            scanHistory: [
+              {
+                timestamp: '2026-12-01T00:00:00.000Z',
+                targets: ['https://app.orga.example'],
+                results: [highFinding]
+              }
+            ]
+          })
+        });
+        assert.equal(execHtmlRes.status, 200);
+        const execHtml = await execHtmlRes.text();
+        assert.ok(execHtml.includes('Triage &amp; Risk Acceptance'));
+      } finally {
+        await srv1.close();
+      }
+
+      // Verify findings-triage.json persisted on disk and survives restart
+      assert.equal(fs.existsSync(path.join(tmpHistoryDir, 'findings-triage.json')), true);
+
+      const srv2 = await startTriageServer();
+      try {
+        const analystA = await loginAs(srv2.baseUrl, 'org-a', 'dan@orga.test', 'AlphaAnalystPassword!2026');
+        const hdrAnalystA = { Authorization: `Bearer ${analystA.token}`, 'Content-Type': 'application/json' };
+
+        const listAfterRestart = await fetch(`${srv2.baseUrl}/api/findings/triage`, { headers: hdrAnalystA });
+        assert.equal(listAfterRestart.status, 200);
+        const listAfterJson = await listAfterRestart.json();
+        assert.equal(listAfterJson.items.length, 1);
+        assert.equal(listAfterJson.items[0].fingerprint, triageFp);
+        assert.equal(listAfterJson.items[0].activeSuppression, true);
+
+        // 7. Update triage to EXPIRED accepted_risk -> POST /api/ci/diff MUST fail gate!
+        const upsertExpiredRes = await fetch(`${srv2.baseUrl}/api/findings/triage`, {
+          method: 'POST',
+          headers: hdrAnalystA,
+          body: JSON.stringify({
+            fingerprint: triageFp,
+            status: 'accepted_risk',
+            reason: 'Previously accepted risk now expired',
+            expiresAt: '2020-01-01T00:00:00.000Z'
+          })
+        });
+        assert.equal(upsertExpiredRes.status, 200);
+        const upsertExpiredJson = await upsertExpiredRes.json();
+        assert.equal(upsertExpiredJson.item.expired, true);
+        assert.equal(upsertExpiredJson.item.activeSuppression, false);
+
+        const activeOnlyRes = await fetch(`${srv2.baseUrl}/api/findings/triage?includeExpired=false`, {
+          headers: hdrAnalystA
+        });
+        assert.equal(activeOnlyRes.status, 200);
+        assert.deepEqual((await activeOnlyRes.json()).items, []);
+
+        const ciExpiredRes = await fetch(`${srv2.baseUrl}/api/ci/diff`, {
+          method: 'POST',
+          headers: hdrAnalystA,
+          body: JSON.stringify({
+            failOnNew: 'high',
+            baselineFindings: [],
+            currentFindings: [highFinding]
+          })
+        });
+        assert.equal(ciExpiredRes.status, 200);
+        const ciExpiredJson = await ciExpiredRes.json();
+        assert.equal(ciExpiredJson.passed, false);
+        assert.equal(ciExpiredJson.exitCode, 1);
+        assert.equal(ciExpiredJson.suppressedCount, 0);
+        assert.equal(ciExpiredJson.blockingFindings.length, 1);
+        assert.equal(ciExpiredJson.blockingFindings[0].expiredException, true);
+
+        // 8. DELETE /api/findings/triage removes record cleanly
+        const delRes = await fetch(`${srv2.baseUrl}/api/findings/triage`, {
+          method: 'DELETE',
+          headers: hdrAnalystA,
+          body: JSON.stringify({ fingerprint: triageFp })
+        });
+        assert.equal(delRes.status, 200);
+        const delJson = await delRes.json();
+        assert.equal(delJson.deleted, true);
+        assert.equal(delJson.fingerprint, triageFp);
+
+        const listAfterDel = await fetch(`${srv2.baseUrl}/api/findings/triage`, { headers: hdrAnalystA });
+        assert.equal(listAfterDel.status, 200);
+        assert.deepEqual((await listAfterDel.json()).items, []);
+
+        const audits = authStore.getAuditLog({ tenantId: 'org-a' });
+        assert.ok(audits.some(a => a.action === 'triage.upserted'));
+        assert.ok(audits.some(a => a.action === 'triage.deleted'));
+      } finally {
+        await srv2.close();
+      }
+    } finally {
+      fs.rmSync(tmpHistoryDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Step 3B Server Security Regressions (FINDING-1, FINDING-2, FINDING-5, FINDING-7)', () => {
+  test('FINDING-1: tenant-a admin POST /api/vault/reencrypt leaves tenant-b system-variables.json untouched, does not leak tenant-b counts or canRetirePreviousKeys, and blocks allTenants: true with 403', async () => {
+    const tmpHistoryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'secscan-finding1-reencrypt-'));
+    const prevVaultKey = process.env.SECSCAN_VAULT_KEY;
+    const prevPreviousKeys = process.env.SECSCAN_VAULT_PREVIOUS_KEYS;
+
+    const authStore = new AuthRbacStore({
+      tokenSecret: 'finding1-reencrypt-signing-secret-0123456789'
+    });
+    authStore.createOrg({ tenantId: 'tenant-a', name: 'Tenant A' });
+    authStore.createOrg({ tenantId: 'tenant-b', name: 'Tenant B' });
+    authStore.createUser({
+      userId: 'admin-a',
+      tenantId: 'tenant-a',
+      email: 'admin@tenanta.test',
+      password: 'TenantAAdminPassword!2026',
+      role: 'admin'
+    });
+    authStore.createUser({
+      userId: 'admin-b',
+      tenantId: 'tenant-b',
+      email: 'admin@tenantb.test',
+      password: 'TenantBAdminPassword!2026',
+      role: 'admin'
+    });
+
+    const startDiskServer = async () => {
+      const srv = createAppServer({
+        inMemory: false,
+        historyDir: tmpHistoryDir,
+        enableScheduler: false,
+        authStore,
+        authEnabled: true
+      });
+      await new Promise((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', resolve);
+      });
+      return {
+        server: srv,
+        baseUrl: `http://127.0.0.1:${srv.address().port}`,
+        close: () => new Promise(resolve => {
+          srv.closeAllConnections?.();
+          srv.close(() => resolve());
+        })
+      };
+    };
+
+    const loginAs = async (baseUrl, tenantId, email, password) => {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tenantId, email, password })
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    const oldKey = 'finding1-key-v1-alpha-2026';
+    const newKey = 'finding1-key-v2-beta-2026';
+
+    try {
+      process.env.SECSCAN_VAULT_KEY = oldKey;
+      delete process.env.SECSCAN_VAULT_PREVIOUS_KEYS;
+
+      let oldKeyId;
+      const srv1 = await startDiskServer();
+      try {
+        oldKeyId = srv1.server.context.secretVault.activeKeyId;
+        const tokA = await loginAs(srv1.baseUrl, 'tenant-a', 'admin@tenanta.test', 'TenantAAdminPassword!2026');
+        const tokB = await loginAs(srv1.baseUrl, 'tenant-b', 'admin@tenantb.test', 'TenantBAdminPassword!2026');
+        const hdrA = { Authorization: `Bearer ${tokA.token}`, 'Content-Type': 'application/json' };
+        const hdrB = { Authorization: `Bearer ${tokB.token}`, 'Content-Type': 'application/json' };
+
+        assert.equal((await fetch(`${srv1.baseUrl}/api/vault/secrets`, {
+          method: 'POST',
+          headers: hdrA,
+          body: JSON.stringify({ name: 'secret_a', value: 'tenant_a_vault_secret_val' })
+        })).status, 201);
+        assert.equal((await fetch(`${srv1.baseUrl}/api/vault/secrets`, {
+          method: 'POST',
+          headers: hdrB,
+          body: JSON.stringify({ name: 'secret_b', value: 'tenant_b_vault_secret_val' })
+        })).status, 201);
+
+        assert.equal((await fetch(`${srv1.baseUrl}/api/auth/variables`, {
+          method: 'POST',
+          headers: hdrA,
+          body: JSON.stringify({ name: 'VAR_A', value: 'tenant_a_sysvar_secret', isSecret: true, category: 'token' })
+        })).status, 200);
+        assert.equal((await fetch(`${srv1.baseUrl}/api/auth/variables`, {
+          method: 'POST',
+          headers: hdrB,
+          body: JSON.stringify({ name: 'VAR_B', value: 'tenant_b_sysvar_secret', isSecret: true, category: 'token' })
+        })).status, 200);
+      } finally {
+        await srv1.close();
+      }
+
+      const sysVarsFile = path.join(tmpHistoryDir, 'system-variables.json');
+      const diskBefore = JSON.parse(fs.readFileSync(sysVarsFile, 'utf8'));
+      const varBBefore = diskBefore.find(v => v.tenantId === 'tenant-b' && v.name === 'VAR_B');
+      assert.ok(varBBefore);
+      assert.equal(varBBefore.encryptedValue.keyId, oldKeyId);
+
+      process.env.SECSCAN_VAULT_KEY = newKey;
+      process.env.SECSCAN_VAULT_PREVIOUS_KEYS = oldKey;
+
+      const srv2 = await startDiskServer();
+      try {
+        const newKeyId = srv2.server.context.secretVault.activeKeyId;
+        assert.notEqual(newKeyId, oldKeyId);
+
+        const tokA = await loginAs(srv2.baseUrl, 'tenant-a', 'admin@tenanta.test', 'TenantAAdminPassword!2026');
+        const tokB = await loginAs(srv2.baseUrl, 'tenant-b', 'admin@tenantb.test', 'TenantBAdminPassword!2026');
+        const hdrA = { Authorization: `Bearer ${tokA.token}`, 'Content-Type': 'application/json' };
+        const hdrB = { Authorization: `Bearer ${tokB.token}`, 'Content-Type': 'application/json' };
+
+        // allTenants: true MUST be rejected with 403 in multi-tenant mode
+        const allTenantsRes = await fetch(`${srv2.baseUrl}/api/vault/reencrypt`, {
+          method: 'POST',
+          headers: hdrA,
+          body: JSON.stringify({ allTenants: true })
+        });
+        assert.equal(allTenantsRes.status, 403);
+        const allTenantsJson = await allTenantsRes.json();
+        assert.equal(allTenantsJson.error, 'Cross-tenant vault re-encryption is forbidden in multi-tenant mode');
+
+        // tenant-a scoped re-encryption succeeds and computes status strictly from tenant-a
+        const reencRes = await fetch(`${srv2.baseUrl}/api/vault/reencrypt`, {
+          method: 'POST',
+          headers: hdrA,
+          body: JSON.stringify({})
+        });
+        assert.equal(reencRes.status, 200);
+        const reencJson = await reencRes.json();
+        assert.equal(reencJson.rotatedVaultCount, 1);
+        assert.equal(reencJson.rotatedVariablesCount, 1);
+        assert.equal(reencJson.totalFailedCount, 0);
+        assert.equal(reencJson.canRetirePreviousKeys, true);
+        assert.equal(reencJson.status.tenantId, 'tenant-a');
+        assert.equal(reencJson.status.vault.totalSecrets, 1);
+        assert.equal(reencJson.status.vault.staleKeyCount, 0);
+        assert.equal(reencJson.status.systemVariables.totalVariables, 1);
+        assert.equal(reencJson.status.systemVariables.staleCount, 0);
+        assert.equal(reencJson.status.totalStaleCount, 0);
+        assert.equal(reencJson.status.canRetirePreviousKeys, true);
+
+        // tenant-b system-variables.json entry MUST remain untouched on disk
+        const diskAfter = JSON.parse(fs.readFileSync(sysVarsFile, 'utf8'));
+        const varAAfter = diskAfter.find(v => v.tenantId === 'tenant-a' && v.name === 'VAR_A');
+        const varBAfter = diskAfter.find(v => v.tenantId === 'tenant-b' && v.name === 'VAR_B');
+        assert.equal(varAAfter.encryptedValue.keyId, newKeyId);
+        assert.deepEqual(varBAfter, varBBefore);
+
+        // tenant-b status still reports its own stale secrets & variables
+        const statusBRes = await fetch(`${srv2.baseUrl}/api/vault/status`, { headers: hdrB });
+        assert.equal(statusBRes.status, 200);
+        const statusBJson = await statusBRes.json();
+        assert.equal(statusBJson.tenantId, 'tenant-b');
+        assert.equal(statusBJson.vault.staleKeyCount, 1);
+        assert.equal(statusBJson.systemVariables.staleCount, 1);
+        assert.equal(statusBJson.canRetirePreviousKeys, false);
+      } finally {
+        await srv2.close();
+      }
+    } finally {
+      if (prevVaultKey === undefined) delete process.env.SECSCAN_VAULT_KEY;
+      else process.env.SECSCAN_VAULT_KEY = prevVaultKey;
+      if (prevPreviousKeys === undefined) delete process.env.SECSCAN_VAULT_PREVIOUS_KEYS;
+      else process.env.SECSCAN_VAULT_PREVIOUS_KEYS = prevPreviousKeys;
+      fs.rmSync(tmpHistoryDir, { recursive: true, force: true });
+    }
+  });
+
+  test('FINDING-2: writeJsonFileSecure, loadPersistedSystemVariables & inspectSystemVariablesRotationStatus reject symlinks and never fall back to non-atomic write on renameSync failure', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'secscan-finding2-symlink-'));
+    const sysVarsPath = path.join(tmpDir, 'system-variables.json');
+    const sentinelContent = JSON.stringify([{ name: 'ORIG', value: 'keep', isSecret: false, category: 'custom' }], null, 2);
+    fs.writeFileSync(sysVarsPath, sentinelContent, 'utf8');
+
+    try {
+      // 1. Symlink rejection via mocked fs.lstatSync
+      const origLstat = fs.lstatSync;
+      const lstatMock = mock.method(fs, 'lstatSync', (p, ...rest) => {
+        if (path.resolve(String(p)) === path.resolve(sysVarsPath)) {
+          return {
+            isSymbolicLink: () => true,
+            isFile: () => false,
+            isDirectory: () => false,
+            size: 64
+          };
+        }
+        return origLstat.call(fs, p, ...rest);
+      });
+      try {
+        assert.throws(
+          () => writeJsonFileSecure(sysVarsPath, [{ name: 'POISON', value: 'bad' }]),
+          (err) => err && err.code === 'SYMLINK_BLOCKED' && err.statusCode === 403
+        );
+        assert.throws(
+          () => loadPersistedSystemVariables(tmpDir, new Map()),
+          (err) => err && err.code === 'SYMLINK_BLOCKED' && err.statusCode === 403
+        );
+        assert.throws(
+          () => inspectSystemVariablesRotationStatus(tmpDir, null, null, null, false),
+          (err) => err && err.code === 'SYMLINK_BLOCKED' && err.statusCode === 403
+        );
+      } finally {
+        lstatMock.mock.restore();
+      }
+      assert.equal(fs.readFileSync(sysVarsPath, 'utf8'), sentinelContent);
+
+      // 2. renameSync failure must unlink tmp file and NEVER perform non-atomic writeFileSync(targetPath, ...)
+      const origWriteFileSync = fs.writeFileSync;
+      const writtenPaths = [];
+      const writeMock = mock.method(fs, 'writeFileSync', (p, ...rest) => {
+        writtenPaths.push(path.resolve(String(p)));
+        return origWriteFileSync.call(fs, p, ...rest);
+      });
+      const renameMock = mock.method(fs, 'renameSync', () => {
+        const err = new Error('Simulated EXDEV rename failure');
+        err.code = 'EXDEV';
+        throw err;
+      });
+      try {
+        assert.throws(
+          () => writeJsonFileSecure(sysVarsPath, [{ name: 'NEW', value: 'should_not_clobber' }]),
+          /Simulated EXDEV rename failure/
+        );
+      } finally {
+        renameMock.mock.restore();
+        writeMock.mock.restore();
+      }
+
+      assert.equal(writtenPaths.length, 1, 'Expected only one temp file write before renameSync failed');
+      assert.notEqual(writtenPaths[0], path.resolve(sysVarsPath), 'Must never fall back to non-atomic target write');
+      assert.ok(writtenPaths[0].endsWith('.tmp'));
+      assert.equal(fs.readFileSync(sysVarsPath, 'utf8'), sentinelContent);
+      assert.deepEqual(fs.readdirSync(tmpDir), ['system-variables.json'], 'Temp file must be cleaned up on failure');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('FINDING-5: viewer triageRecords override returns 403, invalid inline triageRecords returns 400, and 70-char tenantId succeeds cleanly on GET /api/reports/executive', async () => {
+    const { authStore, secretVault, runnerBroker } = buildMultiTenantTestFixtures();
+    authStore.createUser({
+      userId: 'dan-analyst',
+      tenantId: 'org-a',
+      email: 'dan@orga.test',
+      password: 'AlphaAnalystPassword!2026',
+      role: 'analyst'
+    });
+    const longTenantId = `tenant-${'a'.repeat(63)}`;
+    assert.equal(longTenantId.length, 70);
+    authStore.createOrg({ tenantId: longTenantId, name: 'Long Tenant Org' });
+    authStore.createUser({
+      userId: 'long-tenant-viewer',
+      tenantId: longTenantId,
+      email: 'viewer@longtenant.test',
+      password: 'LongTenantPassword!2026',
+      role: 'viewer'
+    });
+
+    const srv = await startLiveAppServer({
+      authEnabled: true,
+      authStore,
+      secretVault,
+      runnerBroker
+    });
+    const localSrv = await startLiveAppServer({
+      authEnabled: false
+    });
+
+    const loginAs = async (baseUrl, tenantId, email, password) => {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tenantId, email, password })
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    try {
+      const viewerA = await loginAs(srv.baseUrl, 'org-a', 'bob@orga.test', 'AlphaViewerPassword!2026');
+      const analystA = await loginAs(srv.baseUrl, 'org-a', 'dan@orga.test', 'AlphaAnalystPassword!2026');
+      const longViewer = await loginAs(srv.baseUrl, longTenantId, 'viewer@longtenant.test', 'LongTenantPassword!2026');
+
+      const hdrViewer = { Authorization: `Bearer ${viewerA.token}`, 'Content-Type': 'application/json' };
+      const hdrAnalyst = { Authorization: `Bearer ${analystA.token}`, 'Content-Type': 'application/json' };
+      const hdrLongViewer = { Authorization: `Bearer ${longViewer.token}` };
+
+      const sampleFinding = {
+        checkId: 'sqli-check',
+        name: 'SQL Injection',
+        target: 'https://app.orga.example/items?id=1',
+        status: 'VULNERABLE',
+        severity: 'HIGH'
+      };
+      const validInlineTriage = [{
+        fingerprint: 'trg_abcdef123456',
+        status: 'accepted_risk',
+        reason: 'Compensating WAF filter active'
+      }];
+
+      // 1. Viewer sending body.triageRecords to POST /api/ci/diff or POST /api/reports/executive gets 403
+      const viewerDiffRes = await fetch(`${srv.baseUrl}/api/ci/diff`, {
+        method: 'POST',
+        headers: hdrViewer,
+        body: JSON.stringify({
+          baselineFindings: [],
+          currentFindings: [sampleFinding],
+          triageRecords: validInlineTriage
+        })
+      });
+      assert.equal(viewerDiffRes.status, 403);
+
+      const viewerExecRes = await fetch(`${srv.baseUrl}/api/reports/executive`, {
+        method: 'POST',
+        headers: hdrViewer,
+        body: JSON.stringify({
+          scanHistory: [],
+          triageRecords: validInlineTriage
+        })
+      });
+      assert.equal(viewerExecRes.status, 403);
+
+      // 2. Analyst sending invalid inline triageRecords (missing reason) gets 400
+      const invalidReasonDiff = await fetch(`${srv.baseUrl}/api/ci/diff`, {
+        method: 'POST',
+        headers: hdrAnalyst,
+        body: JSON.stringify({
+          baselineFindings: [],
+          currentFindings: [sampleFinding],
+          triageRecords: [{ fingerprint: 'trg_abcdef123456', status: 'accepted_risk' }]
+        })
+      });
+      assert.equal(invalidReasonDiff.status, 400);
+
+      const invalidReasonExec = await fetch(`${srv.baseUrl}/api/reports/executive`, {
+        method: 'POST',
+        headers: hdrAnalyst,
+        body: JSON.stringify({
+          scanHistory: [],
+          triageRecords: [{ fingerprint: 'trg_abcdef123456', status: 'false_positive', reason: 'x' }]
+        })
+      });
+      assert.equal(invalidReasonExec.status, 400);
+
+      // 3. Rolled-over expiresAt, mismatched tenantId, and prototype-pollution keys get 400
+      const invalidDateExec = await fetch(`${srv.baseUrl}/api/reports/executive`, {
+        method: 'POST',
+        headers: hdrAnalyst,
+        body: JSON.stringify({
+          scanHistory: [],
+          triageRecords: [{
+            fingerprint: 'trg_abcdef123456',
+            status: 'accepted_risk',
+            reason: 'Valid reason string',
+            expiresAt: '2026-02-30T00:00:00.000Z'
+          }]
+        })
+      });
+      assert.equal(invalidDateExec.status, 400);
+
+      const crossTenantInlineDiff = await fetch(`${srv.baseUrl}/api/ci/diff`, {
+        method: 'POST',
+        headers: hdrAnalyst,
+        body: JSON.stringify({
+          baselineFindings: [],
+          currentFindings: [sampleFinding],
+          triageRecords: [{
+            tenantId: 'org-b',
+            fingerprint: 'trg_abcdef123456',
+            status: 'accepted_risk',
+            reason: 'Cross-tenant inline record'
+          }]
+        })
+      });
+      assert.equal(crossTenantInlineDiff.status, 400);
+
+      const protoInlineExec = await fetch(`${srv.baseUrl}/api/reports/executive`, {
+        method: 'POST',
+        headers: hdrAnalyst,
+        body: '{"scanHistory":[],"triageRecords":[{"fingerprint":"trg_abcdef123456","status":"open","__proto__":{"polluted":true}}]}'
+      });
+      assert.equal(protoInlineExec.status, 400);
+
+      // 4. 70-char tenantId succeeds cleanly on GET /api/reports/executive (no hang / unhandled rejection)
+      const longExecRes = await fetch(`${srv.baseUrl}/api/reports/executive`, {
+        headers: hdrLongViewer,
+        signal: AbortSignal.timeout(5000)
+      });
+      assert.equal(longExecRes.status, 200);
+      const longExecJson = await longExecRes.json();
+      assert.equal(typeof longExecJson.totalScans, 'number');
+
+      // 5. Invalid >128-char tenantId in local mode returns clean 400 JSON without hanging
+      const badLocalExecRes = await fetch(
+        `${localSrv.baseUrl}/api/reports/executive?tenantId=${'a'.repeat(140)}`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      assert.equal(badLocalExecRes.status, 400);
+      const badLocalExecJson = await badLocalExecRes.json();
+      assert.equal(badLocalExecJson.code, 'INVALID_TENANT_ID');
+    } finally {
+      await srv.close();
+      await localSrv.close();
+    }
+  });
+
+  test('FINDING-7: PUT /api/auth/variables/:name with [SECRET] and isSecret: false never unmasks secret values', async () => {
+    const tmpHistoryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'secscan-finding7-vars-'));
+    const { authStore, secretVault, runnerBroker } = buildMultiTenantTestFixtures();
+
+    const srv = createAppServer({
+      inMemory: false,
+      historyDir: tmpHistoryDir,
+      enableScheduler: false,
+      authStore,
+      authEnabled: true,
+      secretVault,
+      runnerBroker
+    });
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', resolve);
+    });
+    const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId: 'org-a',
+          email: 'alice@orga.test',
+          password: 'AlphaAdminPassword!2026'
+        })
+      });
+      assert.equal(loginRes.status, 200);
+      const { token } = await loginRes.json();
+      const hdr = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+      const createRes = await fetch(`${baseUrl}/api/auth/variables`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({
+          name: 'db_pass',
+          category: 'password',
+          value: 'TopSecret123!'
+        })
+      });
+      assert.equal(createRes.status, 200);
+
+      // Attempt downgrade via PUT with [SECRET] placeholder + isSecret: false
+      const putMaskBypassRes = await fetch(`${baseUrl}/api/auth/variables/db_pass`, {
+        method: 'PUT',
+        headers: hdr,
+        body: JSON.stringify({
+          value: '[SECRET]',
+          isSecret: false
+        })
+      });
+      assert.equal(putMaskBypassRes.status, 200);
+      const putMaskJson = await putMaskBypassRes.json();
+      assert.equal(putMaskJson.variable.isSecret, true);
+      assert.equal(putMaskJson.variable.value, '[SECRET]');
+      assert.equal(putMaskJson.variable.hasValue, true);
+      assert.equal(JSON.stringify(putMaskJson).includes('TopSecret123!'), false);
+
+      // Attempt downgrade via PUT with empty string and category change + isSecret: false
+      const putCatBypassRes = await fetch(`${baseUrl}/api/auth/variables/db_pass`, {
+        method: 'PUT',
+        headers: hdr,
+        body: JSON.stringify({
+          value: '',
+          category: 'username',
+          isSecret: false
+        })
+      });
+      assert.equal(putCatBypassRes.status, 200);
+      const putCatJson = await putCatBypassRes.json();
+      assert.equal(putCatJson.variable.isSecret, true);
+      assert.equal(putCatJson.variable.value, '[SECRET]');
+      assert.equal(JSON.stringify(putCatJson).includes('TopSecret123!'), false);
+
+      // GET /api/auth/variables NEVER returns TopSecret123! in plaintext
+      const getRes = await fetch(`${baseUrl}/api/auth/variables`, { headers: hdr });
+      assert.equal(getRes.status, 200);
+      const getJson = await getRes.json();
+      const dbPass = getJson.variables.find(v => v.name === 'db_pass');
+      assert.ok(dbPass);
+      assert.equal(dbPass.isSecret, true);
+      assert.equal(dbPass.value, '[SECRET]');
+      assert.equal(dbPass.hasValue, true);
+      assert.equal(JSON.stringify(getJson).includes('TopSecret123!'), false);
+
+      // Custom category secret variable is also protected against [SECRET] + isSecret: false downgrade
+      const createCustomRes = await fetch(`${baseUrl}/api/auth/variables`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({
+          name: 'custom_secret_flag',
+          category: 'custom',
+          isSecret: true,
+          value: 'CustomSecret999!'
+        })
+      });
+      assert.equal(createCustomRes.status, 200);
+
+      const putCustomRes = await fetch(`${baseUrl}/api/auth/variables/custom_secret_flag`, {
+        method: 'PUT',
+        headers: hdr,
+        body: JSON.stringify({
+          value: '[SECRET]',
+          isSecret: false
+        })
+      });
+      assert.equal(putCustomRes.status, 200);
+      const putCustomJson = await putCustomRes.json();
+      assert.equal(putCustomJson.variable.isSecret, true);
+      assert.equal(putCustomJson.variable.value, '[SECRET]');
+      assert.equal(JSON.stringify(putCustomJson).includes('CustomSecret999!'), false);
+    } finally {
+      await new Promise(resolve => {
+        srv.closeAllConnections?.();
+        srv.close(() => resolve());
+      });
       fs.rmSync(tmpHistoryDir, { recursive: true, force: true });
     }
   });

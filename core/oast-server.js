@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import http from 'node:http';
 import net from 'node:net';
-import { validateTargetUrl, resolveAndValidateTarget } from './validator.js';
+import {
+  validateTargetUrl,
+  resolveAndValidateTarget,
+  isPrivateOrReservedIP,
+  isMetadataOrForbiddenIP
+} from './validator.js';
+import { evaluateAssetGate } from './guard.js';
 import { dialPinnedSourceIpRequest } from './fetch.js';
 
 const MAX_CALLBACK_BODY_BYTES = 8192;
@@ -60,6 +66,150 @@ export const OAST_PROVIDER_MODES = Object.freeze([
   'interactsh',
   'remote-relay'
 ]);
+
+export const OAST_SCAN_MODE_OPTIONS = Object.freeze([
+  'auto',
+  'off',
+  ...OAST_PROVIDER_MODES
+]);
+
+const LOCAL_OAST_HOSTNAMES = new Set([
+  'localhost',
+  'host.docker.internal',
+  'gateway.docker.internal'
+]);
+
+const LOCAL_OAST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.localdomain',
+  '.internal',
+  '.lan',
+  '.home.arpa'
+];
+
+/**
+ * Returns true if a scan target URL or host points to a local loopback or
+ * RFC1918/private host where an ephemeral local OAST HTTP listener can receive callbacks.
+ * Cloud metadata hosts/IPs are strictly excluded.
+ *
+ * @param {string} rawTarget
+ * @returns {boolean}
+ */
+export function isLocalOrPrivateTarget(rawTarget) {
+  if (typeof rawTarget !== 'string') return false;
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return false;
+
+  let host = '';
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    host = new URL(withScheme).hostname;
+  } catch {
+    host = trimmed.split('/')[0];
+  }
+
+  const clean = String(host || '')
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
+    .toLowerCase();
+  if (!clean) return false;
+
+  if (LOCAL_OAST_HOSTNAMES.has(clean)) return true;
+  if (LOCAL_OAST_SUFFIXES.some(suffix => clean.endsWith(suffix))) {
+    // Never classify cloud metadata hostnames as local OAST targets
+    if (clean === 'metadata.google.internal' || clean.endsWith('.metadata.google.internal') || clean === 'instance-data.ec2.internal') {
+      return false;
+    }
+    return true;
+  }
+
+  if (net.isIP(clean) !== 0) {
+    return isPrivateOrReservedIP(clean) && !isMetadataOrForbiddenIP(clean);
+  }
+
+  return false;
+}
+
+/**
+ * Resolves a requested OAST scan mode (`auto`, `off`, or an explicit provider mode)
+ * into the effective provider mode for a scan's targets and relay configuration.
+ *
+ * - `off`: disabled
+ * - explicit mode (`local-http`, `local-dns-http`, `interactsh`, `remote-relay`): used as-is
+ * - `auto`: uses `remote-relay` if `relayUrl` is supplied; otherwise enables `local-http`
+ *   when at least one target is localhost/private, and stays off for public internet targets.
+ *
+ * @param {{ requestedMode?: string, targets?: string|string[], relayUrl?: string|null, allowPrivate?: boolean }} [params={}]
+ * @returns {{ requestedMode: string, effectiveMode: string|null, enabled: boolean, autoResolved: boolean, reason: string }}
+ */
+export function resolveAutoOastMode({
+  requestedMode = 'auto',
+  targets = [],
+  relayUrl = null
+} = {}) {
+  const normMode = String(requestedMode ?? 'auto').trim().toLowerCase() || 'auto';
+  if (!OAST_SCAN_MODE_OPTIONS.includes(normMode)) {
+    throw new Error(
+      `Unsupported OAST mode "${requestedMode}"; expected one of: ${OAST_SCAN_MODE_OPTIONS.join(', ')}`
+    );
+  }
+
+  if (normMode === 'off') {
+    return {
+      requestedMode: 'off',
+      effectiveMode: null,
+      enabled: false,
+      autoResolved: false,
+      reason: 'OAST explicitly disabled'
+    };
+  }
+
+  if (OAST_PROVIDER_MODES.includes(normMode)) {
+    return {
+      requestedMode: normMode,
+      effectiveMode: normMode,
+      enabled: true,
+      autoResolved: false,
+      reason: `Explicit OAST mode (${normMode})`
+    };
+  }
+
+  const cleanRelay = typeof relayUrl === 'string' ? relayUrl.trim() : '';
+  if (cleanRelay) {
+    return {
+      requestedMode: 'auto',
+      effectiveMode: 'remote-relay',
+      enabled: true,
+      autoResolved: true,
+      reason: 'Auto-selected remote-relay because OAST Relay URL is configured'
+    };
+  }
+
+  const targetList = Array.isArray(targets)
+    ? targets
+    : (typeof targets === 'string' && targets.trim() ? [targets] : []);
+  const hasLocalTarget = targetList.some(t => isLocalOrPrivateTarget(t));
+
+  if (hasLocalTarget) {
+    return {
+      requestedMode: 'auto',
+      effectiveMode: 'local-http',
+      enabled: true,
+      autoResolved: true,
+      reason: 'Auto-enabled local-http callback server for local/private target'
+    };
+  }
+
+  return {
+    requestedMode: 'auto',
+    effectiveMode: null,
+    enabled: false,
+    autoResolved: true,
+    reason: 'Auto-skipped for public target (configure interactsh or remote-relay with an OAST Relay URL for internet-facing blind callbacks)'
+  };
+}
 
 function normalizeSecretBuffer(secretInput) {
   if (Buffer.isBuffer(secretInput) && secretInput.length > 0) {
@@ -1328,6 +1478,7 @@ export class OastProviderManager {
       ? options.pinnedDialer
       : dialPinnedSourceIpRequest;
     this.dnsResolver = options.dnsResolver ?? options.resolver ?? null;
+    this.scopeRules = Array.isArray(options.scopeRules) ? options.scopeRules.slice() : null;
     this.autoRegister = options.autoRegister !== false;
 
     const reqTimeout = Number(options.requestTimeoutMs ?? 5000);
@@ -1450,7 +1601,30 @@ export class OastProviderManager {
       throw err;
     }
 
-    const dnsCheck = await resolveAndValidateTarget(baseCheck.normalized || rawUrl, {
+    const normalizedUrl = baseCheck.normalized || rawUrl;
+    const hasScopeRules = Array.isArray(this.scopeRules) && this.scopeRules.length > 0;
+    const denyOnlyRules = hasScopeRules
+      ? this.scopeRules.filter(
+          r =>
+            r &&
+            r.enabled !== false &&
+            (r.isAllowed === false ||
+              r.is_allowed === false ||
+              r.is_allowed === 0 ||
+              ['deny', 'block'].includes(String(r.action || r.effect || r.constraint_type || r.constraintType || '').toLowerCase()))
+        )
+      : [];
+
+    if (hasScopeRules) {
+      const preGate = evaluateAssetGate(normalizedUrl, { rules: denyOnlyRules });
+      if (!preGate.allowed) {
+        const err = new Error(`OAST relayUrl blocked by scope policy: ${preGate.reason}`);
+        err.code = preGate.code || 'TARGET_RULE_BLOCKED';
+        throw err;
+      }
+    }
+
+    const dnsCheck = await resolveAndValidateTarget(normalizedUrl, {
       allowPrivate: this.allowPrivate,
       resolver: this.dnsResolver
     });
@@ -1460,9 +1634,27 @@ export class OastProviderManager {
       throw err;
     }
 
+    const resolvedIps = Array.isArray(dnsCheck.resolvedIps) ? dnsCheck.resolvedIps : [];
+    const finalUrl = dnsCheck.normalized || normalizedUrl;
+    if (hasScopeRules) {
+      const postGate = evaluateAssetGate(
+        {
+          url: finalUrl,
+          hostname: dnsCheck.hostname,
+          resolvedIps
+        },
+        { rules: denyOnlyRules }
+      );
+      if (!postGate.allowed) {
+        const err = new Error(`OAST relayUrl blocked by post-DNS scope policy: ${postGate.reason}`);
+        err.code = postGate.code || 'TARGET_RULE_BLOCKED';
+        throw err;
+      }
+    }
+
     return {
-      url: dnsCheck.normalized || baseCheck.normalized || rawUrl,
-      resolvedIps: Array.isArray(dnsCheck.resolvedIps) ? dnsCheck.resolvedIps : []
+      url: finalUrl,
+      resolvedIps
     };
   }
 

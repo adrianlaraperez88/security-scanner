@@ -1,6 +1,6 @@
-# 🌐 Real / Origin IP Discovery, Pinned Source-IP (`--source-ip`), Internal Networks & Device Scanning
+# 🌐 Real / Origin IP Discovery, Pinned Source-IP (`--source-ip`), VPC Runners, EASM, OAST & Device Scanning
 
-Security Scanner v2.7 provides network-layer target discovery, direct origin socket pinning, authorized internal/LAN auditing, IoT/TV/Camera/Workstation scanning, and local host PC security auditing—all governed by SSRF and Scope/Deny guardrails.
+Security Scanner v2.8 provides network-layer target discovery, direct origin socket pinning, authorized internal/LAN auditing, **outbound VPC runner agents**, **passive CT EASM drift monitoring**, **multi-protocol DNS+HTTP/Interactsh OAST callbacks**, IoT/TV/Camera/Workstation scanning, and local host PC security auditing—all governed by SSRF and Scope/Deny guardrails.
 
 ---
 
@@ -121,4 +121,72 @@ npm run pc:audit
 
 # REST API local host PC audit
 curl -sS http://127.0.0.1:4321/api/system/pc-audit
+```
+
+---
+
+## 6. Outbound VPC Runner Agent (`--runner-agent`, `--once`, `core/runner-agent.js`)
+
+Scan private VPC applications, staging subnets, and internal microservices **without opening any inbound firewall ports** into your VPC. An outbound `VpcRunnerAgent` running inside the private network polls the central Security Scanner broker over outbound HTTPS/HTTP and executes leased scan jobs locally.
+
+### Security & Broker Protocol
+1. **Register Runner (`POST /api/runners/register`)**: An administrator (`runners:manage`) registers a tenant-scoped `runnerId`, `labels` (e.g., `["vpc-east", "private"]`), and shared HMAC `secret` (minimum 8 characters).
+2. **Enqueue Scan Job (`POST /api/runners/jobs`)**: An analyst (`scans:write`) queues a job (`target`, `profile`, `checks`, `labels`, `allowPrivate`).
+3. **Outbound HMAC-SHA256 Signed Polling (`/api/runners/poll`, `/api/runners/heartbeat`, `/api/runners/complete`)**:
+   - Every runner request is signed with canonical HMAC-SHA256 (`runnerId\ntimestampMs\n[nonce\n]bodyStr`) and transmitted via `X-Secscan-Runner-Id`, `X-Secscan-Timestamp`, `X-Secscan-Signature`, and `X-Secscan-Nonce`.
+   - The broker enforces a **5-minute replay window** (`RUNNER_SIGNATURE_WINDOW_MS`), deduplicates seen signatures, issues atomic job leases (`leaseToken`, default `60,000 ms`, max `3,600,000 ms`), reclaims expired leases automatically, and bounds submitted result payloads to `1 MiB` (`MAX_RESULT_PAYLOAD_BYTES`).
+
+```bash
+# Run a single outbound poll/execute cycle inside a private VPC and exit
+SECSCAN_RUNNER_ID="vpc-runner-1" SECSCAN_RUNNER_SECRET="shared-runner-secret" \
+secscan --runner-agent https://secscan-broker.example.com --allow-private --once
+
+# Run continuous outbound polling loop (5s poll interval)
+SECSCAN_RUNNER_ID="vpc-runner-1" SECSCAN_RUNNER_SECRET="shared-runner-secret" \
+secscan --runner-agent https://secscan-broker.example.com --allow-private
+```
+
+---
+
+## 7. EASM Passive CT Discovery & Surface Drift Monitor (`--easm`, `core/easm-monitor.js`)
+
+Continuously track your external attack surface for shadow subdomains, dangling CNAMEs, and newly exposed sensitive ports (`--easm <domain>` or `POST /api/easm/diff`):
+- **Root Domain Validation (`validateRootDomain`)**: Normalizes public domains and rejects IP literals, wildcards, schemes, and internal/reserved TLDs (`localhost`, `.local`, `.internal`, `.lan`, `.corp`, `.intranet`).
+- **Passive CT Discovery (`discoverSubdomainsViaCt`)**: Queries Certificate Transparency logs (bounded to `5 MiB`), sanitizing hostnames strictly within the root domain.
+- **Asset Inventory & Drift Diffing (`buildAssetInventory`, `diffAssetInventories`)**: Tracks live vs. dangling assets, flags sensitive subdomain labels (`staging`, `dev`, `admin`, `vault`, `api`, `graphql`, `db`, `k8s`, `vpn`, `ssh`, etc.) and sensitive exposed ports (`21`, `22`, `23`, `25`, `445`, `1433`, `1521`, `2375`, `2376`, `3306`, `3389`, `5432`, `5900`, `6379`, `9200`, `9300`, `11211`, `27017`), and persists snapshots for drift comparison.
+
+```bash
+# Run passive CT subdomain discovery, inventory & drift diff
+secscan --easm example.com --json
+```
+
+---
+
+## 8. Multi-Protocol DNS+HTTP / Interactsh / Remote-Relay OAST (`--oast-mode`, `core/oast-server.js`)
+
+`OastProviderManager` + `resolveAutoOastMode` in `core/oast-server.js` power blind SSRF, XXE, and out-of-band verification with a smart **`auto` default** plus 5 explicit modes:
+
+| Mode (`--oast-mode`) | Transport / Listeners | When to Use |
+|---|---|---|
+| `auto` *(default)* | Auto-starts `local-http` on localhost/private targets, `remote-relay` when `--oast-relay` is set, or stays off on public sites | Default zero-config workflow for both local dev/labs and public targets |
+| `off` | Disabled | Fast/minimal-noise scans with zero out-of-band probes |
+| `local-http` | Local HMAC-tokenized HTTP callback listener | Direct HTTP callback testing on reachable networks |
+| `local-dns-http` | Local UDP DNS server + HTTP callback listener | Blind DNS exfiltration & HTTP OAST on lab/direct hosts |
+| `interactsh` | External Interactsh-compatible relay (`--oast-relay <url>`) | Public/internet-facing targets behind NAT/firewalls |
+| `remote-relay` | Custom HTTPS OAST relay server (`--oast-relay <url>`) | Self-hosted enterprise OAST relay infrastructure |
+
+![OAST Blind Callback Mode Walkthrough](media/oast-blind-callback-flow.gif)
+
+> 📖 **Full Interactive Guide & Video Demos:** [📡 OAST Blind Callback Mode Guide](oast-blind-callbacks.md) · [Web UI MP4](media/oast-blind-callback-flow.mp4) · [CLI MP4](media/cli-oast-demo.mp4)
+
+- **Cryptographic Callback Binding**: Probes emit HMAC-signed paths (`/oast/<tokenId>/<hmacSig>`) and DNS hostnames (`<tokenId>.<hmacSig>.<domain>`), verifying callback tokens in constant time so random scanners or crawlers cannot forge OAST hits.
+- **Relay SSRF Protection**: Remote `--oast-relay` URLs are validated with `validateTargetUrl` and `resolveAndValidateTarget`, supporting optional `SECSCAN_OAST_TOKEN` bearer authentication.
+
+```bash
+# Local dual-protocol DNS + HTTP OAST
+secscan https://example.com --oast-mode local-dns-http --html
+
+# Interactsh / remote relay OAST
+SECSCAN_OAST_TOKEN="your-relay-token" \
+secscan https://example.com --oast-mode interactsh --oast-relay https://oast.example.com --html
 ```

@@ -66,9 +66,9 @@ function printUsage() {
     '  --detect, --fingerprint   Detect tech stack and profile recommendation only (no scan)',
     '  --force-all               Run all security checks regardless of detected tech stack',
     '  --pc-local                Run deep local host PC security audit (ports, firewall, AV/EDR, unquoted services)',
-    '  --oast                    Start local HMAC-tokenized OAST callback server for blind SSRF/XXE verification',
-    '  --oast-mode <mode>        OAST provider mode: local-http|local-dns-http|interactsh|remote-relay',
-    '  --oast-relay <url>        Remote OAST relay URL for interactsh/remote-relay mode',
+    '  --oast                    Force local HMAC-tokenized OAST callback server (local-http) for blind SSRF/XXE verification',
+    '  --oast-mode <mode>        OAST provider mode: auto (default)|off|local-http|local-dns-http|interactsh|remote-relay',
+    '  --oast-relay <url>        Remote OAST relay URL for interactsh/remote-relay mode (auto-selects remote-relay in auto mode)',
     '  --spa                     Run headless/fallback SPA crawler & DOM sink discovery',
     '  --templates <path>        Run declarative YAML/JSON CVE templates from file or directory',
     '  --json                    Save JSON report (or stdout JSON in --cve-audit / --doctor mode)',
@@ -124,11 +124,13 @@ function printUsage() {
     '  --sync-issues <provider>  Reconcile findings with tracker: jira|linear|github (uses SECSCAN_TRACKER_* env)',
     '  --dry-run                 Preview --sync-issues changes without mutating remote tickets',
     '',
-    'Enterprise EASM, Executive Reporting & VPC Runner:',
+    'Enterprise EASM, Executive Reporting, VPC Runner & Vault:',
     '  --easm <domain>           Run passive CT subdomain discovery, asset inventory & drift snapshot diff',
     '  --executive-report [file] Generate printable /web-standards HTML executive posture & SLA report',
     '  --runner-agent <url>      Start outbound HMAC-signed VPC runner agent polling broker URL (uses SECSCAN_RUNNER_* env)',
     '  --once                    Run a single VPC runner poll/execute cycle and exit',
+    '  --vault-rotate            Re-encrypt persisted vault.enc.json & system-variables.json under SECSCAN_VAULT_KEY',
+    '  --history-dir <dir>       History & encrypted vault storage directory (default: ./.secscan-history)',
     '',
     'Examples:',
     '  secscan --ui',
@@ -202,6 +204,8 @@ const cli = {
   executiveReport  : null,
   runnerAgent      : null,
   once             : false,
+  vaultRotate      : false,
+  historyDir       : null,
   detect           : false,
   forceAll         : false,
   agent            : false,
@@ -340,6 +344,8 @@ for (let i = 0; i < args.length; i++) {
   else if (a === '--executive-report') cli.executiveReport = isOptionalFileArg(args[i + 1]) ? args[++i] : true;
   else if (a === '--runner-agent') cli.runnerAgent = requireArgValue('--runner-agent');
   else if (a === '--once')        cli.once       = true;
+  else if (a === '--vault-rotate') cli.vaultRotate = true;
+  else if (a === '--history-dir') cli.historyDir = requireArgValue('--history-dir');
   else if (a === '--new-cve-lab') cli.newCveLab  = requireArgValue('--new-cve-lab');
   else if (a === '--list-checks') cli.listChecks = true;
   else if (a === '--cve-lab')     cli.cveLab     = isOptionalFileArg(args[i + 1]) ? args[++i] : 'all';
@@ -533,6 +539,8 @@ const options = {
   executiveReport: cli.executiveReport ?? config.executiveReport ?? null,
   runnerAgent: cli.runnerAgent ?? config.runnerAgent ?? null,
   once: Boolean(cli.once),
+  vaultRotate: Boolean(cli.vaultRotate),
+  historyDir: cli.historyDir ?? config.historyDir ?? null,
   cveLab: cli.cveLab ?? config.cveLab ?? null,
   cveLabMode: cli.cveLabMode ?? config.cveLabMode ?? 'emulated',
   cveAudit: Boolean(cli.cveAudit || (cli.cveDb && cli.targets.length === 0)),
@@ -583,16 +591,20 @@ if (options.loginType !== null && options.loginType !== undefined) {
   options.loginType = normLoginType;
 }
 
-const VALID_OAST_MODES = new Set(['local-http', 'local-dns-http', 'interactsh', 'remote-relay']);
+const VALID_OAST_MODES = new Set(['auto', 'off', 'local-http', 'local-dns-http', 'interactsh', 'remote-relay']);
 if (options.oastMode !== null && options.oastMode !== undefined) {
   const normOastMode = String(options.oastMode).trim().toLowerCase();
   if (!VALID_OAST_MODES.has(normOastMode)) {
-    console.error(`❌  Invalid --oast-mode "${options.oastMode}". Expected: local-http, local-dns-http, interactsh, or remote-relay`);
+    console.error(`❌  Invalid --oast-mode "${options.oastMode}". Expected: auto, off, local-http, local-dns-http, interactsh, or remote-relay`);
     process.exit(1);
   }
   options.oastMode = normOastMode;
 } else if (options.oastRelay) {
   options.oastMode = 'remote-relay';
+} else if (cli.oast || config.oast) {
+  options.oastMode = 'local-http';
+} else {
+  options.oastMode = 'auto';
 }
 
 const VALID_FAIL_ON_NEW = new Set(['critical', 'high', 'medium', 'low', 'any', 'none']);
@@ -1027,7 +1039,8 @@ function loadScanRecordsFromHistory(historyDir, baselinePath = null, extraRecord
     'auth-sequences.json',
     'system-variables.json',
     'target-systems.json',
-    'cve-db-sync.json'
+    'cve-db-sync.json',
+    'vault.enc.json'
   ]);
   const records = [];
   if (historyDir && fs.existsSync(historyDir)) {
@@ -1291,6 +1304,111 @@ if (options.runnerAgent) {
     process.exit(0);
   } catch (err) {
     console.error(`❌  VPC Runner Agent failed: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+// ── Vault Key Rotation (--vault-rotate [--history-dir <dir>] [--json]) ─────
+if (options.vaultRotate) {
+  const masterKey = process.env.SECSCAN_VAULT_KEY;
+  if (!masterKey || String(masterKey).trim().length === 0) {
+    const msg = 'SECSCAN_VAULT_KEY environment variable is required for --vault-rotate.';
+    if (options.json) {
+      console.error(JSON.stringify({
+        ok: false,
+        error: msg,
+        instructions: [
+          '1. Set SECSCAN_VAULT_KEY to the active/new vault master key.',
+          '2. Set SECSCAN_VAULT_PREVIOUS_KEYS to previous key(s) (comma/newline-separated) if rotating from an older key.',
+          '3. Re-run: node bin/cli.js --vault-rotate'
+        ]
+      }, null, 2));
+    } else {
+      console.error(`❌  ${msg}`);
+      console.error('    Set SECSCAN_VAULT_KEY=<new-or-active-key> (and SECSCAN_VAULT_PREVIOUS_KEYS=<old-key> when rotating)');
+      console.error('    then re-run: node bin/cli.js --vault-rotate [--history-dir <dir>]');
+    }
+    process.exit(1);
+  }
+
+  try {
+    const {
+      SecretVault,
+      parseVaultPreviousKeys,
+      reencryptPersistedSystemVariablesFile
+    } = await import('../core/auth-rbac.js');
+
+    const historyDir = path.resolve(
+      options.historyDir ? String(options.historyDir) : path.join(process.cwd(), '.secscan-history')
+    );
+    const vaultPath = path.join(historyDir, 'vault.enc.json');
+    const systemVarsPath = path.join(historyDir, 'system-variables.json');
+    const previousKeys = parseVaultPreviousKeys(process.env.SECSCAN_VAULT_PREVIOUS_KEYS);
+
+    const vault = new SecretVault({
+      masterKey,
+      previousKeys,
+      strict: true,
+      storagePath: vaultPath
+    });
+
+    const vaultSummary = vault.reencryptAll();
+    const sysVarSummary = reencryptPersistedSystemVariablesFile(systemVarsPath, vault);
+    const totalFailedCount = vaultSummary.failedCount + sysVarSummary.failedCount;
+    const canRetirePreviousKeys =
+      Boolean(vaultSummary.status?.canRetirePreviousKeys) && sysVarSummary.failedCount === 0;
+
+    const payload = {
+      ok: totalFailedCount === 0,
+      activeKeyId: vault.activeKeyId,
+      previousKeysCount: vault.previousKeysCount,
+      historyDir,
+      vaultPath,
+      systemVariablesPath: systemVarsPath,
+      vault: vaultSummary,
+      systemVariables: sysVarSummary,
+      failedCount: totalFailedCount,
+      canRetirePreviousKeys
+    };
+
+    if (options.json) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      const bar = '─'.repeat(60);
+      console.log('\n🔐  Secret Vault & System Variables Key Rotation');
+      console.log(bar);
+      console.log(`  Active Key ID     : ${vault.activeKeyId}`);
+      console.log(`  Previous Keys     : ${vault.previousKeysCount} loaded`);
+      console.log(`  History Directory : ${historyDir}`);
+      console.log(`  Vault Secrets     : ${vaultSummary.rotatedCount} rotated, ${vaultSummary.alreadyCurrentCount} current, ${vaultSummary.failedCount} failed (${vaultSummary.status.totalSecrets} total)`);
+      console.log(`  System Variables  : ${sysVarSummary.rotatedCount} rotated, ${sysVarSummary.alreadyCurrentCount} current, ${sysVarSummary.failedCount} failed (${sysVarSummary.totalVariables} total)`);
+      if (vaultSummary.failedRecords.length > 0) {
+        console.log('  Failed Vault Records:');
+        for (const r of vaultSummary.failedRecords) {
+          console.log(`    - ${r.tenantId}:${r.name}`);
+        }
+      }
+      if (sysVarSummary.failedVariables.length > 0) {
+        console.log('  Failed System Variables:');
+        for (const v of sysVarSummary.failedVariables) {
+          console.log(`    - ${v.tenantId}:${v.name}`);
+        }
+      }
+      console.log(
+        canRetirePreviousKeys
+          ? '  Retirement Status : ✅ Safe to remove SECSCAN_VAULT_PREVIOUS_KEYS after service restart.'
+          : '  Retirement Status : ⚠️  DO NOT remove SECSCAN_VAULT_PREVIOUS_KEYS — failed/stale records remain.'
+      );
+      console.log(`${bar}\n`);
+    }
+
+    process.exit(totalFailedCount > 0 ? 1 : 0);
+  } catch (err) {
+    if (options.json) {
+      console.error(JSON.stringify({ ok: false, error: err.message }, null, 2));
+    } else {
+      console.error(`❌  Vault rotation failed: ${err.message}`);
+    }
     process.exit(1);
   }
 }
@@ -2053,15 +2171,25 @@ if (options.ui) {
     ]);
 
     let managedOast = null;
-    if (options.oastMode || options.oastRelay) {
-      const { OastProviderManager } = await import('../core/oast-server.js');
+    const { OastProviderManager, resolveAutoOastMode } = await import('../core/oast-server.js');
+    const cliOastResolution = resolveAutoOastMode({
+      requestedMode: options.oastMode || 'auto',
+      targets: validation.targets,
+      relayUrl: options.oastRelay
+    });
+    if (cliOastResolution.enabled && cliOastResolution.effectiveMode) {
       managedOast = new OastProviderManager({
-        mode: options.oastMode || 'remote-relay',
+        mode: cliOastResolution.effectiveMode,
         ...(options.oastRelay ? { relayUrl: options.oastRelay } : {}),
         ...(process.env.SECSCAN_OAST_TOKEN ? { bearerToken: process.env.SECSCAN_OAST_TOKEN } : {}),
         allowPrivate
       });
-      await managedOast.start();
+      const oastStatus = await managedOast.start();
+      if (!options.json) {
+        const endpointHint = oastStatus?.baseUrl || options.oastRelay || cliOastResolution.effectiveMode;
+        const autoTag = cliOastResolution.autoResolved ? ' (auto)' : '';
+        console.log(`📡  OAST Callback     → ${cliOastResolution.effectiveMode}${autoTag} (${endpointHint})`);
+      }
     }
 
     const needsFullScanOutput = Boolean(
@@ -2103,7 +2231,7 @@ if (options.ui) {
         allowPrivate,
         deviceMode,
         deviceCategory: options.deviceCategory,
-        oast: Boolean(options.oast || managedOast),
+        oast: Boolean(managedOast),
         ...(managedOast ? { oastServer: managedOast } : {}),
         ...(options.templates ? { templates: options.templates } : {}),
         ...(authMgr ? { authSession: authMgr } : {}),

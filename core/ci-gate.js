@@ -6,6 +6,12 @@ import { closeUnbalancedFences } from './report.js';
 import { extractFindingCveIds } from './html-report.js';
 import { getCheckMeta } from './catalog.js';
 import { redactSecretsInText } from './ai-advisor.js';
+import {
+  SUPPRESSING_STATUSES,
+  isSuppressionActive,
+  normalizeTriageLookupMap,
+  matchFindingTriage
+} from './findings-triage.js';
 
 const MAX_BASELINE_BYTES = 10 * 1024 * 1024; // 10 MiB
 
@@ -370,6 +376,61 @@ function countBySeverity(findings) {
   return counts;
 }
 
+function resolveGateTriageContext(options = {}) {
+  const hasTriage = Boolean(options && options.triageRecords);
+  const hasExplicitNow = options && options.nowMs !== undefined && options.nowMs !== null;
+  const nowMs = hasExplicitNow && Number.isFinite(Number(options.nowMs))
+    ? Number(options.nowMs)
+    : Date.now();
+  const triageMap = hasTriage
+    ? normalizeTriageLookupMap(options.triageRecords, {
+        ...(options.tenantId !== undefined && options.tenantId !== null ? { tenantId: options.tenantId } : {}),
+        ...(hasExplicitNow ? { nowMs } : {})
+      })
+    : new Map();
+  return { hasTriage, triageMap, nowMs };
+}
+
+function isTriageExpiredAt(expiresAt, nowMs) {
+  if (!expiresAt) return false;
+  const expMs = Date.parse(expiresAt);
+  return Number.isFinite(expMs) && expMs <= nowMs;
+}
+
+function evaluateFindingTriage(finding, fp, triageMap, nowMs, { preserveExisting = false } = {}) {
+  if (triageMap instanceof Map && triageMap.size > 0) {
+    const matched = matchFindingTriage(finding, triageMap, {
+      nowMs,
+      extraFingerprints: fp ? [fp] : []
+    });
+    if (!matched) {
+      return { matched: null, activeSuppressed: false, expiredException: false };
+    }
+    const activeSuppressed = isSuppressionActive(matched, nowMs);
+    const expiredException = SUPPRESSING_STATUSES.includes(matched.status) && !activeSuppressed;
+    return { matched, activeSuppressed, expiredException };
+  }
+
+  if (preserveExisting && finding && typeof finding.triage === 'object' && finding.triage !== null) {
+    const matched = { ...finding.triage };
+    const activeSuppressed = isSuppressionActive(matched, nowMs);
+    const expired = isTriageExpiredAt(matched.expiresAt, nowMs);
+    const expiredException = Boolean(finding.expiredException) ||
+      (SUPPRESSING_STATUSES.includes(matched.status) && !activeSuppressed);
+    return {
+      matched: {
+        ...matched,
+        activeSuppression: activeSuppressed,
+        expired
+      },
+      activeSuppressed,
+      expiredException
+    };
+  }
+
+  return { matched: null, activeSuppressed: false, expiredException: false };
+}
+
 /**
  * Diffs current scan findings against a baseline (file path, report object, or array).
  *
@@ -380,12 +441,14 @@ function countBySeverity(findings) {
  *   newFindings: object[],
  *   persistedFindings: object[],
  *   fixedFindings: object[],
+ *   suppressedFindings?: object[],
  *   stats: {
  *     totalCurrent: number,
  *     totalBaseline: number,
  *     newCount: number,
  *     persistedCount: number,
  *     fixedCount: number,
+ *     suppressedCount?: number,
  *     newBySeverity: { CRITICAL: number, HIGH: number, MEDIUM: number, LOW: number }
  *   }
  * }}
@@ -433,17 +496,63 @@ export function diffScanAgainstBaseline(currentFindings, baselineFindings, optio
   const sortedPersisted = sortBySeverityDesc(persistedFindings);
   const sortedFixed = sortBySeverityDesc(fixedFindings);
 
+  const { hasTriage, triageMap, nowMs } = resolveGateTriageContext(options);
+  if (!hasTriage) {
+    return {
+      newFindings: sortedNew,
+      persistedFindings: sortedPersisted,
+      fixedFindings: sortedFixed,
+      stats: {
+        totalCurrent: currentMap.size,
+        totalBaseline: baselineMap.size,
+        newCount: sortedNew.length,
+        persistedCount: sortedPersisted.length,
+        fixedCount: sortedFixed.length,
+        newBySeverity: countBySeverity(sortedNew)
+      }
+    };
+  }
+
+  const activeNew = [];
+  const activePersisted = [];
+  const suppressedFindings = [];
+
+  const partitionList = (items, activeDest) => {
+    for (const item of items) {
+      const fp = item.fingerprint || fingerprintFinding(item, fingerprintOptions);
+      const { matched, activeSuppressed, expiredException } = evaluateFindingTriage(item, fp, triageMap, nowMs);
+      if (activeSuppressed) {
+        suppressedFindings.push({ ...item, fingerprint: fp, triage: matched });
+      } else if (matched) {
+        activeDest.push({
+          ...item,
+          fingerprint: fp,
+          triage: matched,
+          ...(expiredException ? { expiredException: true } : {})
+        });
+      } else {
+        activeDest.push(item);
+      }
+    }
+  };
+
+  partitionList(sortedNew, activeNew);
+  partitionList(sortedPersisted, activePersisted);
+  const sortedSuppressed = sortBySeverityDesc(suppressedFindings);
+
   return {
-    newFindings: sortedNew,
-    persistedFindings: sortedPersisted,
+    newFindings: activeNew,
+    persistedFindings: activePersisted,
     fixedFindings: sortedFixed,
+    suppressedFindings: sortedSuppressed,
     stats: {
       totalCurrent: currentMap.size,
       totalBaseline: baselineMap.size,
-      newCount: sortedNew.length,
-      persistedCount: sortedPersisted.length,
+      newCount: activeNew.length,
+      persistedCount: activePersisted.length,
       fixedCount: sortedFixed.length,
-      newBySeverity: countBySeverity(sortedNew)
+      suppressedCount: sortedSuppressed.length,
+      newBySeverity: countBySeverity(activeNew)
     }
   };
 }
@@ -466,6 +575,8 @@ function normalizeThreshold(raw, optionName, { allowNumber = false } = {}) {
 /**
  * Evaluates a differential scan result against CI policy thresholds.
  * Only `VULNERABLE` findings block CI by default (`includeSuspicious: false`).
+ * Active `accepted_risk` / `false_positive` triage records suppress blocking findings
+ * into `suppressed`; expired triage exceptions remain blocking (`expiredException: true`).
  *
  * @param {object} diffResult
  * @param {object} [options={}]
@@ -477,6 +588,8 @@ function normalizeThreshold(raw, optionName, { allowNumber = false } = {}) {
  *   failOnTotal: string | number,
  *   includeSuspicious: boolean,
  *   blockingFindings: object[],
+ *   suppressed: object[],
+ *   suppressedCount: number,
  *   reason: string,
  *   summary: object
  * }}
@@ -489,69 +602,172 @@ export function evaluateCiGate(diffResult, options = {}) {
   const failOnNew = normalizeThreshold(options.failOnNew ?? 'high', 'failOnNew');
   const failOnTotal = normalizeThreshold(options.failOnTotal ?? 'none', 'failOnTotal', { allowNumber: true });
   const includeSuspicious = Boolean(options.includeSuspicious);
+  const { hasTriage, triageMap, nowMs } = resolveGateTriageContext(options);
 
-  const newFindings = Array.isArray(diffResult.newFindings) ? diffResult.newFindings : [];
-  const persistedFindings = Array.isArray(diffResult.persistedFindings) ? diffResult.persistedFindings : [];
+  const rawNewFindings = Array.isArray(diffResult.newFindings) ? diffResult.newFindings : [];
+  const rawPersistedFindings = Array.isArray(diffResult.persistedFindings) ? diffResult.persistedFindings : [];
   const fixedFindings = Array.isArray(diffResult.fixedFindings) ? diffResult.fixedFindings : [];
+  const priorSuppressed = Array.isArray(diffResult.suppressedFindings) ? diffResult.suppressedFindings : [];
 
   const minNewRank = THRESHOLD_MIN_RANK[failOnNew];
   const blockingMap = new Map();
+  const suppressedMap = new Map();
+  const effectiveNew = [...rawNewFindings];
+  const effectivePersisted = [...rawPersistedFindings];
 
-  for (const finding of newFindings) {
+  const newFpSet = new Set();
+  for (const f of rawNewFindings) {
+    if (f && typeof f === 'object') {
+      newFpSet.add(f.fingerprint || fingerprintFinding(f));
+    }
+  }
+  const persistedFpSet = new Set();
+  for (const f of rawPersistedFindings) {
+    if (f && typeof f === 'object') {
+      persistedFpSet.add(f.fingerprint || fingerprintFinding(f));
+    }
+  }
+
+  // Handle findings previously partitioned into diffResult.suppressedFindings:
+  // Always re-verify whether those suppressions are still active (both with and without
+  // triageRecords); expired or missing suppressions reactivate for gate evaluation.
+  for (const f of priorSuppressed) {
+    if (!f || typeof f !== 'object') continue;
+    const status = normalizeStatus(f.status);
+    const severity = normalizeSeverity(f.severity);
+    const fp = f.fingerprint || fingerprintFinding(f);
+
+    const evalRes = hasTriage
+      ? evaluateFindingTriage(f, fp, triageMap, nowMs)
+      : evaluateFindingTriage(f, fp, null, nowMs, { preserveExisting: true });
+    const { matched, activeSuppressed } = evalRes;
+    const expiredException = evalRes.expiredException || (!hasTriage && !matched);
+
+    if (activeSuppressed) {
+      if (isActionableStatus(status, includeSuspicious)) {
+        suppressedMap.set(fp, { ...f, status, severity, fingerprint: fp, triage: matched });
+      }
+    } else {
+      const reactivated = {
+        ...f,
+        status,
+        severity,
+        fingerprint: fp,
+        ...(matched ? { triage: matched } : {}),
+        ...(expiredException ? { expiredException: true } : {})
+      };
+      if (!newFpSet.has(fp) && !persistedFpSet.has(fp)) {
+        effectiveNew.push(reactivated);
+        newFpSet.add(fp);
+      }
+    }
+  }
+
+  const annotateAndCheckSuppression = (finding) => {
+    const status = normalizeStatus(finding.status);
+    const severity = normalizeSeverity(finding.severity);
+    const fp = finding.fingerprint || fingerprintFinding(finding);
+    const { matched, activeSuppressed, expiredException } = evaluateFindingTriage(
+      finding,
+      fp,
+      triageMap,
+      nowMs,
+      { preserveExisting: !hasTriage }
+    );
+    const annotated = {
+      ...finding,
+      status,
+      severity,
+      fingerprint: fp,
+      ...(matched ? { triage: matched } : {}),
+      ...(expiredException ? { expiredException: true } : {})
+    };
+    return { annotated, activeSuppressed, status, severity, fp };
+  };
+
+  const unsuppressedActionableTotal = [];
+
+  for (const finding of effectiveNew) {
     if (!finding || typeof finding !== 'object') continue;
     const status = normalizeStatus(finding.status);
     if (!isActionableStatus(status, includeSuspicious)) continue;
 
-    const severity = normalizeSeverity(finding.severity);
+    const { annotated, activeSuppressed, severity, fp } = annotateAndCheckSuppression(finding);
+    if (activeSuppressed) {
+      suppressedMap.set(fp, annotated);
+      continue;
+    }
+
+    unsuppressedActionableTotal.push(annotated);
     const sevRank = SEVERITY_RANK[severity] || 0;
     if (sevRank >= minNewRank) {
-      const fp = finding.fingerprint || fingerprintFinding(finding);
-      blockingMap.set(fp, { ...finding, status, severity, fingerprint: fp });
+      blockingMap.set(fp, annotated);
     }
   }
 
-  const allActive = [...newFindings, ...persistedFindings];
+  for (const finding of effectivePersisted) {
+    if (!finding || typeof finding !== 'object') continue;
+    const status = normalizeStatus(finding.status);
+    if (!isActionableStatus(status, includeSuspicious)) continue;
+
+    const { annotated, activeSuppressed, severity, fp } = annotateAndCheckSuppression(finding);
+    if (activeSuppressed) {
+      if (!suppressedMap.has(fp)) {
+        suppressedMap.set(fp, annotated);
+      }
+      continue;
+    }
+
+    unsuppressedActionableTotal.push(annotated);
+    const sevRank = SEVERITY_RANK[severity] || 0;
+    if (
+      isActionableStatus(annotated.status, includeSuspicious) &&
+      annotated.expiredException === true &&
+      sevRank >= minNewRank &&
+      !blockingMap.has(fp)
+    ) {
+      blockingMap.set(fp, annotated);
+    }
+  }
+
   if (typeof failOnTotal === 'number') {
-    const actionableTotal = allActive.filter(f =>
-      f && typeof f === 'object' && isActionableStatus(normalizeStatus(f.status), includeSuspicious)
-    );
-    const exceeded = failOnTotal === 0 ? actionableTotal.length > 0 : actionableTotal.length >= failOnTotal;
+    const exceeded = failOnTotal === 0
+      ? unsuppressedActionableTotal.length > 0
+      : unsuppressedActionableTotal.length >= failOnTotal;
     if (exceeded) {
-      for (const finding of actionableTotal) {
-        const status = normalizeStatus(finding.status);
-        const severity = normalizeSeverity(finding.severity);
-        const fp = finding.fingerprint || fingerprintFinding(finding);
-        if (!blockingMap.has(fp)) {
-          blockingMap.set(fp, { ...finding, status, severity, fingerprint: fp });
+      for (const annotated of unsuppressedActionableTotal) {
+        if (!blockingMap.has(annotated.fingerprint)) {
+          blockingMap.set(annotated.fingerprint, annotated);
         }
       }
     }
   } else if (failOnTotal !== 'none') {
     const minTotalRank = THRESHOLD_MIN_RANK[failOnTotal];
-    for (const finding of allActive) {
-      if (!finding || typeof finding !== 'object') continue;
-      const status = normalizeStatus(finding.status);
-      if (!isActionableStatus(status, includeSuspicious)) continue;
-
-      const severity = normalizeSeverity(finding.severity);
-      const sevRank = SEVERITY_RANK[severity] || 0;
-      if (sevRank >= minTotalRank) {
-        const fp = finding.fingerprint || fingerprintFinding(finding);
-        if (!blockingMap.has(fp)) {
-          blockingMap.set(fp, { ...finding, status, severity, fingerprint: fp });
-        }
+    for (const annotated of unsuppressedActionableTotal) {
+      const sevRank = SEVERITY_RANK[annotated.severity] || 0;
+      if (sevRank >= minTotalRank && !blockingMap.has(annotated.fingerprint)) {
+        blockingMap.set(annotated.fingerprint, annotated);
       }
     }
   }
 
   const blockingFindings = sortBySeverityDesc(Array.from(blockingMap.values()));
+  const suppressed = sortBySeverityDesc(Array.from(suppressedMap.values()));
+  const expiredExceptionCount = blockingFindings.filter(f => f.expiredException === true).length;
   const passed = blockingFindings.length === 0;
   const exitCode = passed ? 0 : 1;
 
   const policyDesc = `failOnNew=${failOnNew}${failOnTotal !== 'none' ? `, failOnTotal=${failOnTotal}` : ''}, includeSuspicious=${includeSuspicious}`;
-  const reason = passed
-    ? `Passed: no blocking findings exceed CI threshold (${policyDesc}).`
-    : `Failed: ${blockingFindings.length} blocking finding(s) exceed CI threshold (${policyDesc}).`;
+  let reason;
+  if (passed) {
+    reason = suppressed.length > 0
+      ? `Passed: no blocking findings exceed CI threshold (${policyDesc}); ${suppressed.length} finding(s) suppressed by active triage.`
+      : `Passed: no blocking findings exceed CI threshold (${policyDesc}).`;
+  } else {
+    reason = expiredExceptionCount > 0
+      ? `Failed: ${blockingFindings.length} blocking finding(s) exceed CI threshold (${policyDesc}), including ${expiredExceptionCount} expired triage exception(s).`
+      : `Failed: ${blockingFindings.length} blocking finding(s) exceed CI threshold (${policyDesc}).`;
+  }
 
   return {
     passed,
@@ -561,13 +777,17 @@ export function evaluateCiGate(diffResult, options = {}) {
     failOnTotal,
     includeSuspicious,
     blockingFindings,
+    suppressed,
+    suppressedCount: suppressed.length,
     reason,
     summary: {
       passed,
       exitCode,
       blockingCount: blockingFindings.length,
-      newCount: newFindings.length,
-      persistedCount: persistedFindings.length,
+      suppressedCount: suppressed.length,
+      expiredExceptionCount,
+      newCount: effectiveNew.length,
+      persistedCount: effectivePersisted.length,
       fixedCount: fixedFindings.length,
       failOnNew,
       failOnTotal,
@@ -649,6 +869,24 @@ function extractFixGuidance(finding) {
   return meta?.defaultFix || meta?.remediation || '';
 }
 
+function formatCheckCell(f) {
+  const checkRaw = f.checkId || f.name || 'unknown';
+  const cves = extractFindingCveIds(f);
+  const baseLabel = cves.length > 0
+    ? `<code>${sanitizeMdTableCell(checkRaw, 80)}</code> (${cves.map(c => sanitizeMdTableCell(c, 32)).join(', ')})`
+    : `<code>${sanitizeMdTableCell(checkRaw, 80)}</code>`;
+  return f.expiredException
+    ? `${baseLabel} <strong>(EXPIRED EXCEPTION)</strong>`
+    : baseLabel;
+}
+
+function formatTargetCell(f) {
+  const rawTarget = f.path
+    ? `${f.target || f.url || ''} ${f.path}`.trim()
+    : (f.url || f.target || 'N/A');
+  return sanitizeMdTableCell(rawTarget, 140) || 'N/A';
+}
+
 /**
  * Formats a GitHub/GitLab PR review Markdown comment summarizing the CI differential gate.
  * Neutralizes control characters, Markdown table pipes, HTML tags, and unbalanced code fences.
@@ -660,19 +898,76 @@ function extractFixGuidance(finding) {
  */
 export function formatPrCommentMarkdown(diffResult, gateResult, options = {}) {
   const diff = diffResult && typeof diffResult === 'object' ? diffResult : {};
-  const gate = gateResult && typeof gateResult === 'object'
-    ? gateResult
-    : evaluateCiGate(diff, options);
+  let gate;
+  if (gateResult && typeof gateResult === 'object') {
+    if (options.triageRecords && !Array.isArray(gateResult.suppressed)) {
+      gate = evaluateCiGate(diff, {
+        failOnNew: gateResult.failOnNew ?? options.failOnNew ?? 'high',
+        failOnTotal: gateResult.failOnTotal ?? options.failOnTotal ?? 'none',
+        includeSuspicious: gateResult.includeSuspicious ?? options.includeSuspicious ?? false,
+        ...options
+      });
+    } else {
+      gate = gateResult;
+    }
+  } else {
+    gate = evaluateCiGate(diff, options);
+  }
 
-  const newFindings = Array.isArray(diff.newFindings) ? diff.newFindings : [];
-  const persistedFindings = Array.isArray(diff.persistedFindings) ? diff.persistedFindings : [];
+  const suppressed = Array.isArray(gate.suppressed) ? gate.suppressed : [];
+  const suppressedFpSet = new Set(
+    suppressed.map(f => f.fingerprint || fingerprintFinding(f))
+  );
+
+  const blockingByFp = new Map();
+  for (const b of (Array.isArray(gate.blockingFindings) ? gate.blockingFindings : [])) {
+    if (b && typeof b === 'object') {
+      blockingByFp.set(b.fingerprint || fingerprintFinding(b), b);
+    }
+  }
+
+  const rawNewFindings = Array.isArray(diff.newFindings) ? diff.newFindings : [];
+  const rawPersistedFindings = Array.isArray(diff.persistedFindings) ? diff.persistedFindings : [];
   const fixedFindings = Array.isArray(diff.fixedFindings) ? diff.fixedFindings : [];
+
+  const enrichFinding = (f) => {
+    const fp = f.fingerprint || fingerprintFinding(f);
+    const blockingMatch = blockingByFp.get(fp);
+    if (!blockingMatch) return f;
+    return {
+      ...f,
+      ...(blockingMatch.triage && !f.triage ? { triage: blockingMatch.triage } : {}),
+      ...(blockingMatch.expiredException ? { expiredException: true } : {})
+    };
+  };
+
+  const newFindings = rawNewFindings
+    .filter(f => f && typeof f === 'object' && !suppressedFpSet.has(f.fingerprint || fingerprintFinding(f)))
+    .map(enrichFinding);
+  const persistedFindings = rawPersistedFindings
+    .filter(f => f && typeof f === 'object' && !suppressedFpSet.has(f.fingerprint || fingerprintFinding(f)))
+    .map(enrichFinding);
+
+  const knownFpSet = new Set([
+    ...newFindings.map(f => f.fingerprint || fingerprintFinding(f)),
+    ...persistedFindings.map(f => f.fingerprint || fingerprintFinding(f))
+  ]);
+  for (const [fp, b] of blockingByFp.entries()) {
+    if (!suppressedFpSet.has(fp) && !knownFpSet.has(fp)) {
+      newFindings.push(b);
+      knownFpSet.add(fp);
+    }
+  }
+
   const activeAll = [...newFindings, ...persistedFindings];
 
-  const newBySev = diff.stats?.newBySeverity || countBySeverity(newFindings);
+  const newBySev = suppressed.length > 0
+    ? countBySeverity(newFindings)
+    : (diff.stats?.newBySeverity || countBySeverity(newFindings));
   const persistedBySev = countBySeverity(persistedFindings);
   const fixedBySev = countBySeverity(fixedFindings);
   const activeBySev = countBySeverity(activeAll);
+  const suppressedBySev = countBySeverity(suppressed);
 
   const header = gate.passed
     ? '## ✅ SecScan CI Gate: PASSED'
@@ -689,9 +984,18 @@ export function formatPrCommentMarkdown(diffResult, gateResult, options = {}) {
     '| :--- | :---: | :---: | :---: | :---: | :---: |',
     `| **New** | ${newFindings.length} | ${newBySev.CRITICAL ?? 0} | ${newBySev.HIGH ?? 0} | ${newBySev.MEDIUM ?? 0} | ${newBySev.LOW ?? 0} |`,
     `| **Persisted** | ${persistedFindings.length} | ${persistedBySev.CRITICAL} | ${persistedBySev.HIGH} | ${persistedBySev.MEDIUM} | ${persistedBySev.LOW} |`,
-    `| **Fixed** | ${fixedFindings.length} | ${fixedBySev.CRITICAL} | ${fixedBySev.HIGH} | ${fixedBySev.MEDIUM} | ${fixedBySev.LOW} |`,
-    `| **Active Total** | ${activeAll.length} | ${activeBySev.CRITICAL} | ${activeBySev.HIGH} | ${activeBySev.MEDIUM} | ${activeBySev.LOW} |`
+    `| **Fixed** | ${fixedFindings.length} | ${fixedBySev.CRITICAL} | ${fixedBySev.HIGH} | ${fixedBySev.MEDIUM} | ${fixedBySev.LOW} |`
   ];
+
+  if (suppressed.length > 0) {
+    lines.push(
+      `| **Suppressed (Triage)** | ${suppressed.length} | ${suppressedBySev.CRITICAL} | ${suppressedBySev.HIGH} | ${suppressedBySev.MEDIUM} | ${suppressedBySev.LOW} |`
+    );
+  }
+
+  lines.push(
+    `| **Active Total** | ${activeAll.length} | ${activeBySev.CRITICAL} | ${activeBySev.HIGH} | ${activeBySev.MEDIUM} | ${activeBySev.LOW} |`
+  );
 
   if (newFindings.length > 0) {
     lines.push(
@@ -705,16 +1009,8 @@ export function formatPrCommentMarkdown(diffResult, gateResult, options = {}) {
 
     const maxRows = Number.isInteger(options.maxNewRows) && options.maxNewRows > 0 ? options.maxNewRows : 50;
     for (const f of newFindings.slice(0, maxRows)) {
-      const checkRaw = f.checkId || f.name || 'unknown';
-      const cves = extractFindingCveIds(f);
-      const checkLabel = cves.length > 0
-        ? `<code>${sanitizeMdTableCell(checkRaw, 80)}</code> (${cves.map(c => sanitizeMdTableCell(c, 32)).join(', ')})`
-        : `<code>${sanitizeMdTableCell(checkRaw, 80)}</code>`;
-
-      const rawTarget = f.path
-        ? `${f.target || f.url || ''} ${f.path}`.trim()
-        : (f.url || f.target || 'N/A');
-      const pathCell = sanitizeMdTableCell(rawTarget, 140) || 'N/A';
+      const checkLabel = formatCheckCell(f);
+      const pathCell = formatTargetCell(f);
 
       const s1Raw = extractS1ProofSnippet(f);
       const s1Cell = s1Raw ? sanitizeMdTableCell(s1Raw, 160) : '—';
@@ -737,6 +1033,38 @@ export function formatPrCommentMarkdown(diffResult, gateResult, options = {}) {
     lines.push('', '</details>');
   } else {
     lines.push('', 'No new actionable findings were introduced in this change.');
+  }
+
+  if (suppressed.length > 0) {
+    lines.push(
+      '',
+      '<details>',
+      `<summary><strong>Suppressed by Active Triage / Risk Acceptance (${suppressed.length})</strong></summary>`,
+      '',
+      '| Severity | Check / CVE | Path / Target | Triage Status | Reason | Expires At |',
+      '| :--- | :--- | :--- | :--- | :--- | :--- |'
+    );
+
+    const maxSuppressedRows = Number.isInteger(options.maxSuppressedRows) && options.maxSuppressedRows > 0
+      ? options.maxSuppressedRows
+      : 50;
+    for (const f of suppressed.slice(0, maxSuppressedRows)) {
+      const checkLabel = formatCheckCell({ ...f, expiredException: false });
+      const pathCell = formatTargetCell(f);
+      const triageStatus = sanitizeMdTableCell(f.triage?.status || 'suppressed', 32) || 'suppressed';
+      const triageReason = sanitizeMdTableCell(f.triage?.reason || '—', 180) || '—';
+      const triageExpires = sanitizeMdTableCell(f.triage?.expiresAt || 'No expiration', 48) || 'No expiration';
+
+      lines.push(
+        `| ${formatSeverityBadge(f.severity)} | ${checkLabel} | ${pathCell} | <code>${triageStatus}</code> | ${triageReason} | ${triageExpires} |`
+      );
+    }
+
+    if (suppressed.length > maxSuppressedRows) {
+      lines.push('', `_Showing first ${maxSuppressedRows} of ${suppressed.length} suppressed findings._`);
+    }
+
+    lines.push('', '</details>');
   }
 
   if (fixedFindings.length > 0) {
@@ -965,3 +1293,8 @@ export function buildVerifyFixPlan(findings, options = {}) {
     findingFingerprints
   };
 }
+
+export {
+  diffScanAgainstBaseline as diffFindings,
+  formatPrCommentMarkdown as renderPrCommentMarkdown
+};

@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Security Scanner 2.2 · Autonomous Security Verification Platform</title>
+  <title>Security Scanner 2.8 · Autonomous Security Verification Platform</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/enterprise-suite.css">
 </head>
 <body>
   <div class="app-layout">
@@ -13,7 +14,7 @@
       <div class="nav-brand">
         <span class="brand-icon">🛡️</span>
         <div class="brand-info">
-          <span class="brand-title">Security Scanner <span class="version-tag">v2.2</span></span>
+          <span class="brand-title">Security Scanner <span class="version-tag">v2.8</span></span>
           <span class="brand-subtitle">Autonomous Web Security &amp; Verification Platform</span>
         </div>
       </div>
@@ -57,6 +58,10 @@
           <span class="tab-icon">🛠️</span>
           <span>Checks &amp; System Guardrails</span>
           <span class="tab-badge" id="catalog-badge">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="enterprise-suite" role="tab" aria-selected="false" aria-controls="tab-enterprise-suite" tabindex="-1" id="tab-btn-enterprise-suite">
+          <span class="tab-icon">🏢</span>
+          <span>DevSecOps &amp; Enterprise</span>
         </button>
       </nav>
 
@@ -498,6 +503,44 @@
                       rows="3"
                       placeholder="X-Api-Key: your-token&#10;X-Custom-Header: value"
                     ></textarea>
+                  </div>
+
+                  <div class="form-group">
+                    <label for="opt-oast-mode" class="form-label">
+                      OAST Blind Callback Mode
+                      <span class="form-hint">(Out-of-Band SSRF / Blind XXE — auto enables local-http on local/private targets)</span>
+                    </label>
+                    <select id="opt-oast-mode" class="form-select">
+                      <option value="auto" selected>auto (smart: local-http on local targets)</option>
+                      <option value="off">off</option>
+                      <option value="local-http">local-http</option>
+                      <option value="local-dns-http">local-dns-http</option>
+                      <option value="interactsh">interactsh</option>
+                      <option value="remote-relay">remote-relay</option>
+                    </select>
+                  </div>
+
+                  <div class="form-group">
+                    <label for="opt-oast-relay" class="form-label">
+                      OAST Relay URL
+                      <span class="form-hint">(for interactsh / remote-relay mode)</span>
+                    </label>
+                    <input
+                      type="url"
+                      id="opt-oast-relay"
+                      class="form-input"
+                      inputmode="url"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="https://oast-relay.example.com"
+                    >
+                  </div>
+
+                  <div class="form-group full-width checkbox-group">
+                    <label class="checkbox-label" for="opt-spa-crawl">
+                      <input type="checkbox" id="opt-spa-crawl">
+                      <span>Enable SPA Headless/Static Crawler (<code>--spa</code>)</span>
+                    </label>
                   </div>
 
                   <div class="form-group full-width checkbox-group">
@@ -1767,12 +1810,19 @@
           </div>
         </div>
       </section>
+
+      <!-- ================================================================= -->
+      <!-- TAB 10: DEVSECOPS & ENTERPRISE                                    -->
+      <!-- ================================================================= -->
+      <section id="tab-enterprise-suite" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-enterprise-suite">
+        <div id="enterprise-suite-root"></div>
+      </section>
     </main>
 
     <!-- Footer -->
     <footer class="app-footer">
       <div class="footer-content">
-        <span>Security Scanner 2.3 • Zero External Dependencies • Local Host Hardened</span>
+        <span>Security Scanner 2.8 • Zero External Dependencies • Local Host Hardened</span>
         <span class="footer-links">
           <span>Bound to 127.0.0.1</span>
         </span>

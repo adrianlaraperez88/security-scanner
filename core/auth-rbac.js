@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { URL } from 'node:url';
 
 /**
@@ -8,14 +10,18 @@ export class AuthRbacError extends Error {
   /**
    * @param {string} message
    * @param {number} [statusCode=403]
+   * @param {string|null} [code=null]
    */
-  constructor(message, statusCode = 403) {
+  constructor(message, statusCode = 403, code = null) {
     super(String(message ?? 'Authorization error'));
     this.name = 'AuthRbacError';
     this.statusCode =
       Number.isInteger(statusCode) && statusCode >= 400 && statusCode < 600
         ? statusCode
         : 403;
+    if (code) {
+      this.code = String(code);
+    }
   }
 }
 
@@ -48,7 +54,15 @@ const SCRYPT_SALT_BYTES = 16;
 const VAULT_KEY_BYTES = 32;
 const VAULT_IV_BYTES = 12;
 const VAULT_TAG_BYTES = 16;
+const VAULT_KEY_ID_DOMAIN = 'secscan-vault-key-id:v1:';
+const VAULT_FILE_FORMAT = 'secscan-vault';
+const VAULT_FILE_VERSION = 2;
+const MAX_DERIVED_KEY_CACHE = 1024;
+const KDF_SALT_HEX_RE = /^[0-9a-f]{32,}$/i;
+const SECRET_VAR_CATEGORIES = new Set(['password', 'token', 'otp_seed']);
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_PASSWORD_LENGTH = 1024;
+const MAX_STORAGE_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
 const GENESIS_HASH = '0'.repeat(64);
 
 // Disallow ':' in tenantId so `${tenantId}:${secretName}` AAD cannot collide across boundaries.
@@ -72,7 +86,7 @@ function validateIdentifier(value, pattern, label) {
     throw new AuthRbacError(`${label} must be a non-empty string`, 400);
   }
   const trimmed = value.trim();
-  if (!trimmed || !pattern.test(trimmed) || trimmed === '.' || trimmed === '..') {
+  if (!trimmed || !pattern.test(trimmed) || trimmed === '.' || trimmed === '..' || FORBIDDEN_OBJECT_KEYS.has(trimmed)) {
     throw new AuthRbacError(`Invalid ${label}`, 400);
   }
   return trimmed;
@@ -187,16 +201,240 @@ export function verifyPassword(password, storedHash) {
   }
 }
 
+function computeVaultKeyId(keyMaterialBuffer, kind = 'passphrase') {
+  const normalizedKind = kind === 'raw' ? 'raw' : 'passphrase';
+  return crypto
+    .createHash('sha256')
+    .update(`${VAULT_KEY_ID_DOMAIN}${normalizedKind}:`)
+    .update(keyMaterialBuffer)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function parseVaultSaltBuffer(rawSalt) {
+  if (Buffer.isBuffer(rawSalt)) {
+    const copy = Buffer.from(rawSalt);
+    if (copy.length < SCRYPT_SALT_BYTES) {
+      throw new AuthRbacError('Vault derivation salt must be at least 16 bytes', 500);
+    }
+    return copy;
+  }
+  const saltStr = String(rawSalt ?? '').trim();
+  if (!/^[0-9a-f]+$/i.test(saltStr) || saltStr.length % 2 !== 0) {
+    throw new AuthRbacError('Vault derivation salt must be at least 16 bytes', 500);
+  }
+  const saltBuf = Buffer.from(saltStr, 'hex');
+  if (saltBuf.length < SCRYPT_SALT_BYTES) {
+    throw new AuthRbacError('Vault derivation salt must be at least 16 bytes', 500);
+  }
+  return saltBuf;
+}
+
+function buildVaultKeySpec(rawKey, { salt = null, label = 'Master key' } = {}) {
+  if (Buffer.isBuffer(rawKey)) {
+    if (rawKey.length !== VAULT_KEY_BYTES) {
+      throw new AuthRbacError(`${label} Buffer must be exactly 32 bytes`, 500);
+    }
+    const keyCopy = Buffer.from(rawKey);
+    return {
+      kind: 'raw',
+      keyId: computeVaultKeyId(keyCopy, 'raw'),
+      rawKey: keyCopy,
+      passphrase: null,
+      legacySaltHex: null
+    };
+  }
+
+  if (typeof rawKey === 'string') {
+    if (rawKey.trim().length === 0 || rawKey.includes('\u0000')) {
+      throw new AuthRbacError(`${label} required`, 500);
+    }
+    const saltBuf = salt !== undefined && salt !== null
+      ? parseVaultSaltBuffer(salt)
+      : crypto.randomBytes(SCRYPT_SALT_BYTES);
+    const keyMaterialBuf = Buffer.from(rawKey, 'utf8');
+    return {
+      kind: 'passphrase',
+      keyId: computeVaultKeyId(keyMaterialBuf, 'passphrase'),
+      rawKey: null,
+      passphrase: rawKey,
+      legacySaltHex: saltBuf.toString('hex')
+    };
+  }
+
+  throw new AuthRbacError(`${label} must be a 32-byte Buffer or passphrase string`, 500);
+}
+
+function assertSafeRegularStorageFile(filePath, { maxBytes = MAX_STORAGE_FILE_BYTES, allowMissing = true } = {}) {
+  const resolvedPath = path.resolve(filePath);
+  const dir = path.dirname(resolvedPath);
+
+  let dirStat = null;
+  try {
+    dirStat = fs.lstatSync(dir);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      throw new AuthRbacError(`Unable to inspect storage directory ${dir}: ${err.message}`, 500);
+    }
+  }
+
+  if (dirStat) {
+    if (dirStat.isSymbolicLink()) {
+      throw new AuthRbacError('Symlink storage directory blocked', 403, 'SYMLINK_BLOCKED');
+    }
+    if (!dirStat.isDirectory()) {
+      throw new AuthRbacError(`Storage parent path is not a directory: ${dir}`, 400);
+    }
+  } else if (!allowMissing) {
+    throw new AuthRbacError(`Storage directory not found: ${dir}`, 404);
+  }
+
+  let fileStat = null;
+  try {
+    fileStat = fs.lstatSync(resolvedPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      if (!allowMissing) {
+        throw new AuthRbacError(`Storage file not found: ${resolvedPath}`, 404);
+      }
+      return { exists: false, resolvedPath, stat: null };
+    }
+    throw new AuthRbacError(`Unable to inspect storage file ${resolvedPath}: ${err.message}`, 500);
+  }
+
+  if (fileStat.isSymbolicLink()) {
+    throw new AuthRbacError('Symlink storage file blocked', 403, 'SYMLINK_BLOCKED');
+  }
+  if (!fileStat.isFile()) {
+    throw new AuthRbacError(`Storage path is not a regular file: ${resolvedPath}`, 400);
+  }
+  if (typeof fileStat.size === 'number' && fileStat.size > maxBytes) {
+    throw new AuthRbacError(
+      `Storage file ${resolvedPath} exceeds maximum size of ${maxBytes} bytes`,
+      413
+    );
+  }
+
+  return { exists: true, resolvedPath, stat: fileStat };
+}
+
+function writeJsonFileAtomically(filePath, data) {
+  const resolvedPath = path.resolve(filePath);
+  const dir = path.dirname(resolvedPath);
+  assertSafeRegularStorageFile(resolvedPath, { maxBytes: MAX_STORAGE_FILE_BYTES, allowMissing: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertSafeRegularStorageFile(resolvedPath, { maxBytes: MAX_STORAGE_FILE_BYTES, allowMissing: true });
+
+  const tmpPath = `${resolvedPath}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  const payload = JSON.stringify(data, null, 2);
+  if (Buffer.byteLength(payload, 'utf8') > MAX_STORAGE_FILE_BYTES) {
+    throw new AuthRbacError(
+      `Storage payload for ${resolvedPath} exceeds maximum size of ${MAX_STORAGE_FILE_BYTES} bytes`,
+      413
+    );
+  }
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Best-effort on Windows
+    }
+    const tmpStat = fs.lstatSync(tmpPath);
+    if (tmpStat.isSymbolicLink()) {
+      throw new AuthRbacError('Symlink temporary storage file blocked', 403, 'SYMLINK_BLOCKED');
+    }
+    fs.renameSync(tmpPath, resolvedPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {}
+    if (err instanceof AuthRbacError) {
+      throw err;
+    }
+    throw new AuthRbacError(`Failed to persist encrypted file ${resolvedPath}: ${err.message}`, 500);
+  }
+}
+
+function cloneSafeObject(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 /**
- * Multi-tenant AES-256-GCM secret vault with per-record AAD binding.
+ * Parses previous vault master keys from an array of strings/Buffers or a
+ * comma/newline-separated string, trimming entries, ignoring null/undefined,
+ * filtering empties, and deduplicating.
+ *
+ * @param {string|Buffer|Array<string|Buffer|null|undefined>|null|undefined} raw
+ * @returns {Array<string|Buffer>}
+ */
+export function parseVaultPreviousKeys(raw) {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+
+  let candidates;
+  if (Array.isArray(raw)) {
+    candidates = raw;
+  } else if (typeof raw === 'string') {
+    candidates = raw.split(/[\r\n,]+/);
+  } else if (Buffer.isBuffer(raw)) {
+    candidates = [raw];
+  } else {
+    return [];
+  }
+
+  const out = [];
+  const seen = new Set();
+
+  for (const item of candidates) {
+    if (item === undefined || item === null) {
+      continue;
+    }
+    if (Buffer.isBuffer(item)) {
+      if (item.length === 0) continue;
+      const copy = Buffer.from(item);
+      const dedupeKey = `buf:${copy.toString('hex')}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push(copy);
+      continue;
+    }
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const dedupeKey = `str:${trimmed}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push(trimmed);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Multi-tenant AES-256-GCM secret vault with keyring rotation, per-record
+ * scrypt kdfSalt derivation, atomic disk persistence, and AAD binding.
  */
 export class SecretVault {
-  #key;
+  #primaryKeySpec;
+  #previousKeySpecs = [];
   #saltHex;
+  #explicitSaltHex = null;
+  #storagePath = null;
   #secrets = new Map();
+  #derivedKeyCache = new Map();
 
   /**
-   * @param {Buffer|string|{ masterKey?: Buffer|string, strict?: boolean, salt?: Buffer|string }} [optionsOrKey={}]
+   * @param {Buffer|string|{ masterKey?: Buffer|string, previousKeys?: string|Array<string|Buffer>, strict?: boolean, salt?: Buffer|string|null, storagePath?: string|null }} [optionsOrKey={}]
    */
   constructor(optionsOrKey = {}) {
     const isDirectKey = Buffer.isBuffer(optionsOrKey) || typeof optionsOrKey === 'string';
@@ -208,46 +446,195 @@ export class SecretVault {
     const strict = isProduction ? true : (opts.strict !== undefined ? Boolean(opts.strict) : true);
     const masterKey = opts.masterKey;
 
+    if (opts.storagePath !== undefined && opts.storagePath !== null) {
+      if (typeof opts.storagePath !== 'string' || opts.storagePath.includes('\u0000')) {
+        throw new AuthRbacError('Vault storagePath must be a valid string', 500);
+      }
+      const trimmedPath = opts.storagePath.trim();
+      this.#storagePath = trimmedPath ? path.resolve(trimmedPath) : null;
+    }
+
+    const legacySaltOpt = opts.salt !== undefined && opts.salt !== null ? opts.salt : null;
+
     if (masterKey === undefined || masterKey === null || masterKey === '') {
       if (strict) {
         throw new AuthRbacError('Master key required', 500);
       }
       // Non-strict ephemeral development vault still uses CSPRNG key, never a hardcoded secret.
-      this.#key = crypto.randomBytes(VAULT_KEY_BYTES);
+      this.#primaryKeySpec = buildVaultKeySpec(crypto.randomBytes(VAULT_KEY_BYTES));
+      this.#explicitSaltHex = null;
       this.#saltHex = crypto.randomBytes(SCRYPT_SALT_BYTES).toString('hex');
-      return;
-    }
-
-    if (Buffer.isBuffer(masterKey)) {
-      if (masterKey.length !== VAULT_KEY_BYTES) {
-        throw new AuthRbacError('Master key Buffer must be exactly 32 bytes', 500);
-      }
-      this.#key = Buffer.from(masterKey);
+    } else if (Buffer.isBuffer(masterKey)) {
+      this.#primaryKeySpec = buildVaultKeySpec(masterKey, { label: 'Master key' });
+      this.#explicitSaltHex = null;
       this.#saltHex = null;
+    } else if (typeof masterKey === 'string') {
+      this.#primaryKeySpec = buildVaultKeySpec(masterKey, { salt: legacySaltOpt, label: 'Master key' });
+      this.#explicitSaltHex = legacySaltOpt !== null
+        ? this.#primaryKeySpec.legacySaltHex
+        : null;
+      this.#saltHex = this.#primaryKeySpec.legacySaltHex;
+    } else {
+      throw new AuthRbacError('Master key must be a 32-byte Buffer or passphrase string', 500);
+    }
+
+    this.#setPreviousKeySpecs(parseVaultPreviousKeys(opts.previousKeys), legacySaltOpt);
+    this.#loadFromDisk();
+  }
+
+  #setPreviousKeySpecs(rawPreviousKeys, legacySalt = null) {
+    const specs = [];
+    const seenIds = new Set([this.#primaryKeySpec.keyId]);
+    for (const rawKey of rawPreviousKeys) {
+      const spec = buildVaultKeySpec(rawKey, { salt: legacySalt, label: 'Previous vault key' });
+      if (seenIds.has(spec.keyId)) continue;
+      seenIds.add(spec.keyId);
+      specs.push(spec);
+    }
+    this.#previousKeySpecs = specs;
+  }
+
+  #deriveKey(spec, kdfSaltHex) {
+    if (spec.kind === 'raw') {
+      return spec.rawKey;
+    }
+    if (typeof kdfSaltHex !== 'string' || !KDF_SALT_HEX_RE.test(kdfSaltHex) || kdfSaltHex.length % 2 !== 0) {
+      throw new AuthRbacError('Vault decryption failed', 403);
+    }
+    const normalizedSaltHex = kdfSaltHex.toLowerCase();
+    const cacheKey = `${spec.keyId}:${normalizedSaltHex}`;
+    if (this.#derivedKeyCache.has(cacheKey)) {
+      const cached = this.#derivedKeyCache.get(cacheKey);
+      this.#derivedKeyCache.delete(cacheKey);
+      this.#derivedKeyCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    const saltBuf = Buffer.from(normalizedSaltHex, 'hex');
+    if (saltBuf.length < SCRYPT_SALT_BYTES) {
+      throw new AuthRbacError('Vault decryption failed', 403);
+    }
+    const derived = crypto.scryptSync(spec.passphrase, saltBuf, VAULT_KEY_BYTES, SCRYPT_PARAMS);
+    if (this.#derivedKeyCache.size >= MAX_DERIVED_KEY_CACHE) {
+      const oldestKey = this.#derivedKeyCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.#derivedKeyCache.delete(oldestKey);
+      }
+    }
+    this.#derivedKeyCache.set(cacheKey, derived);
+    return derived;
+  }
+
+  #tryDecryptAesGcm(keyBuf, iv, tag, ct, aadBuf) {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', keyBuf, iv, {
+      authTagLength: VAULT_TAG_BYTES
+    });
+    decipher.setAAD(aadBuf);
+    decipher.setAuthTag(tag);
+    const plaintextBuf = Buffer.concat([decipher.update(ct), decipher.final()]);
+    return plaintextBuf.toString('utf8');
+  }
+
+  #loadFromDisk() {
+    if (!this.#storagePath) {
+      return;
+    }
+    const check = assertSafeRegularStorageFile(this.#storagePath, {
+      maxBytes: MAX_STORAGE_FILE_BYTES,
+      allowMissing: true
+    });
+    if (!check.exists) {
+      return;
+    }
+    const rawText = fs.readFileSync(this.#storagePath, 'utf8');
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_STORAGE_FILE_BYTES) {
+      throw new AuthRbacError(
+        `Storage file ${this.#storagePath} exceeds maximum size of ${MAX_STORAGE_FILE_BYTES} bytes`,
+        413
+      );
+    }
+    if (rawText.trim() === '') {
       return;
     }
 
-    if (typeof masterKey === 'string') {
-      if (masterKey.trim().length === 0 || masterKey.includes('\u0000')) {
-        throw new AuthRbacError('Master key required', 500);
-      }
-      let saltBuf;
-      if (opts.salt !== undefined && opts.salt !== null) {
-        saltBuf = Buffer.isBuffer(opts.salt)
-          ? Buffer.from(opts.salt)
-          : Buffer.from(String(opts.salt), 'hex');
-        if (saltBuf.length < SCRYPT_SALT_BYTES) {
-          throw new AuthRbacError('Vault derivation salt must be at least 16 bytes', 500);
-        }
-      } else {
-        saltBuf = crypto.randomBytes(SCRYPT_SALT_BYTES);
-      }
-      this.#saltHex = saltBuf.toString('hex');
-      this.#key = crypto.scryptSync(masterKey, saltBuf, VAULT_KEY_BYTES, SCRYPT_PARAMS);
-      return;
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      throw new AuthRbacError(`Malformed vault storage JSON at ${this.#storagePath}: ${err.message}`, 500);
     }
 
-    throw new AuthRbacError('Master key must be a 32-byte Buffer or passphrase string', 500);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new AuthRbacError('Malformed vault storage format: expected JSON object', 500);
+    }
+    if (parsed.format !== undefined && parsed.format !== VAULT_FILE_FORMAT) {
+      throw new AuthRbacError(`Unsupported vault storage format "${String(parsed.format)}"`, 500);
+    }
+    if (parsed.format !== VAULT_FILE_FORMAT && !Array.isArray(parsed.records)) {
+      throw new AuthRbacError('Malformed vault storage format: missing format or records', 500);
+    }
+    if (parsed.records !== undefined && !Array.isArray(parsed.records)) {
+      throw new AuthRbacError('Malformed vault storage format: records must be an array', 500);
+    }
+
+    const records = Array.isArray(parsed.records) ? parsed.records : [];
+    for (const item of records) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new AuthRbacError('Malformed vault storage record', 500);
+      }
+      const cleanTenant = validateIdentifier(item.tenantId, TENANT_ID_RE, 'tenantId');
+      const cleanName = validateIdentifier(item.name, SECRET_NAME_RE, 'secret name');
+      if (!item.envelope || typeof item.envelope !== 'object' || Array.isArray(item.envelope)) {
+        throw new AuthRbacError(`Malformed vault envelope for ${cleanTenant}:${cleanName}`, 500);
+      }
+      const rawEnv = item.envelope;
+      const envelope = {
+        v: rawEnv.v,
+        alg: rawEnv.alg,
+        ...(rawEnv.keyId !== undefined ? { keyId: rawEnv.keyId } : {}),
+        ...(rawEnv.kdfSalt !== undefined ? { kdfSalt: rawEnv.kdfSalt } : {}),
+        iv: rawEnv.iv,
+        tag: rawEnv.tag,
+        ct: rawEnv.ct
+      };
+      const updatedAt = typeof item.updatedAt === 'string' && item.updatedAt.trim()
+        ? item.updatedAt
+        : new Date().toISOString();
+      const maskedPreview = typeof item.maskedPreview === 'string' && item.maskedPreview.trim()
+        ? item.maskedPreview
+        : '****';
+
+      this.#secrets.set(`${cleanTenant}\u0000${cleanName}`, {
+        tenantId: cleanTenant,
+        name: cleanName,
+        envelope,
+        updatedAt,
+        maskedPreview
+      });
+    }
+  }
+
+  #persistSecretsMap(secretsMap = this.#secrets) {
+    if (!this.#storagePath) {
+      return;
+    }
+    const records = [];
+    for (const record of secretsMap.values()) {
+      records.push({
+        tenantId: record.tenantId,
+        name: record.name,
+        envelope: { ...record.envelope },
+        updatedAt: record.updatedAt,
+        maskedPreview: record.maskedPreview
+      });
+    }
+    writeJsonFileAtomically(this.#storagePath, {
+      format: VAULT_FILE_FORMAT,
+      version: VAULT_FILE_VERSION,
+      activeKeyId: this.activeKeyId,
+      updatedAt: new Date().toISOString(),
+      records
+    });
   }
 
   /**
@@ -260,13 +647,51 @@ export class SecretVault {
   }
 
   /**
-   * Encrypts a secret using AES-256-GCM with a fresh random 96-bit IV and optional AAD.
+   * Returns the non-secret 16-hex key identifier of the active primary key.
+   *
+   * @returns {string}
+   */
+  get activeKeyId() {
+    return this.#primaryKeySpec.keyId;
+  }
+
+  /**
+   * Returns the number of previous keys currently loaded in the keyring.
+   *
+   * @returns {number}
+   */
+  get previousKeysCount() {
+    return this.#previousKeySpecs.length;
+  }
+
+  /**
+   * Returns the resolved disk persistence path, or null if in-memory only.
+   *
+   * @returns {string|null}
+   */
+  get storagePath() {
+    return this.#storagePath;
+  }
+
+  /**
+   * Returns true if an envelope is missing, legacy v1, or encrypted under a non-active keyId.
+   *
+   * @param {object|null|undefined} envelope
+   * @returns {boolean}
+   */
+  needsReencryption(envelope) {
+    return !envelope || typeof envelope !== 'object' || envelope.v !== 2 || envelope.keyId !== this.activeKeyId;
+  }
+
+  /**
+   * Encrypts a secret using the active primary key and AES-256-GCM with fresh 96-bit IV and optional AAD.
    *
    * @param {string} plaintext
-   * @param {string} [aad='']
-   * @returns {{ v: number, alg: string, iv: string, tag: string, ct: string }}
+   * @param {string|Buffer} [aad='']
+   * @param {{ salt?: Buffer|string|null }} [options={}]
+   * @returns {{ v: number, alg: string, keyId: string, kdfSalt: string|null, iv: string, tag: string, ct: string }}
    */
-  encryptSecret(plaintext, aad = '') {
+  encryptSecret(plaintext, aad = '', options = {}) {
     if (typeof plaintext !== 'string') {
       throw new AuthRbacError('Secret plaintext must be a string', 400);
     }
@@ -274,8 +699,25 @@ export class SecretVault {
       throw new AuthRbacError('Vault AAD must be a string or Buffer', 400);
     }
 
+    const spec = this.#primaryKeySpec;
+    let kdfSaltHex = null;
+    let encryptionKey;
+
+    if (spec.kind === 'raw') {
+      encryptionKey = spec.rawKey;
+    } else {
+      if (options && options.salt !== undefined && options.salt !== null) {
+        kdfSaltHex = parseVaultSaltBuffer(options.salt).toString('hex');
+      } else if (this.#explicitSaltHex) {
+        kdfSaltHex = this.#explicitSaltHex;
+      } else {
+        kdfSaltHex = crypto.randomBytes(SCRYPT_SALT_BYTES).toString('hex');
+      }
+      encryptionKey = this.#deriveKey(spec, kdfSaltHex);
+    }
+
     const iv = crypto.randomBytes(VAULT_IV_BYTES);
-    const cipher = crypto.createCipheriv('aes-256-gcm', this.#key, iv, {
+    const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey, iv, {
       authTagLength: VAULT_TAG_BYTES
     });
     const aadBuf = Buffer.isBuffer(aad) ? aad : Buffer.from(String(aad ?? ''), 'utf8');
@@ -285,8 +727,10 @@ export class SecretVault {
     const tag = cipher.getAuthTag();
 
     return {
-      v: 1,
+      v: 2,
       alg: 'aes-256-gcm',
+      keyId: spec.keyId,
+      kdfSalt: kdfSaltHex,
       iv: iv.toString('base64'),
       tag: tag.toString('base64'),
       ct: encrypted.toString('base64')
@@ -294,17 +738,18 @@ export class SecretVault {
   }
 
   /**
-   * Decrypts and authenticates an AES-256-GCM envelope, enforcing matching AAD.
+   * Decrypts and authenticates an AES-256-GCM envelope (v1 or v2) across the keyring, enforcing matching AAD.
    *
-   * @param {{ v: number, alg: string, iv: string, tag: string, ct: string }} envelope
-   * @param {string} [aad='']
+   * @param {{ v: number, alg: string, keyId?: string, kdfSalt?: string|null, iv: string, tag: string, ct: string }} envelope
+   * @param {string|Buffer} [aad='']
    * @returns {string}
    */
   decryptSecret(envelope, aad = '') {
     if (
       !envelope ||
       typeof envelope !== 'object' ||
-      envelope.v !== 1 ||
+      Array.isArray(envelope) ||
+      (envelope.v !== 1 && envelope.v !== 2) ||
       envelope.alg !== 'aes-256-gcm' ||
       typeof envelope.iv !== 'string' ||
       typeof envelope.tag !== 'string' ||
@@ -336,18 +781,59 @@ export class SecretVault {
       throw new AuthRbacError('Vault decryption failed', 403);
     }
 
-    try {
-      const decipher = crypto.createDecipheriv('aes-256-gcm', this.#key, iv, {
-        authTagLength: VAULT_TAG_BYTES
-      });
-      const aadBuf = Buffer.isBuffer(aad) ? aad : Buffer.from(String(aad ?? ''), 'utf8');
-      decipher.setAAD(aadBuf);
-      decipher.setAuthTag(tag);
-      const plaintextBuf = Buffer.concat([decipher.update(ct), decipher.final()]);
-      return plaintextBuf.toString('utf8');
-    } catch {
+    const aadBuf = Buffer.isBuffer(aad) ? aad : Buffer.from(String(aad ?? ''), 'utf8');
+    const allSpecs = [this.#primaryKeySpec, ...this.#previousKeySpecs];
+
+    if (envelope.v === 1) {
+      for (const spec of allSpecs) {
+        try {
+          const keyBuf = spec.kind === 'raw' ? spec.rawKey : this.#deriveKey(spec, spec.legacySaltHex);
+          return this.#tryDecryptAesGcm(keyBuf, iv, tag, ct, aadBuf);
+        } catch {
+          // Try next key in keyring
+        }
+      }
       throw new AuthRbacError('Vault decryption failed', 403);
     }
+
+    // v: 2 envelope validation
+    if (envelope.keyId !== undefined && envelope.keyId !== null && typeof envelope.keyId !== 'string') {
+      throw new AuthRbacError('Vault decryption failed', 403);
+    }
+
+    let normalizedKdfSalt = null;
+    if (envelope.kdfSalt !== undefined && envelope.kdfSalt !== null) {
+      if (
+        typeof envelope.kdfSalt !== 'string' ||
+        !KDF_SALT_HEX_RE.test(envelope.kdfSalt) ||
+        envelope.kdfSalt.length % 2 !== 0
+      ) {
+        throw new AuthRbacError('Vault decryption failed', 403);
+      }
+      normalizedKdfSalt = envelope.kdfSalt.toLowerCase();
+    }
+
+    const targetKeyId = typeof envelope.keyId === 'string' && envelope.keyId ? envelope.keyId : null;
+    const matchedSpecs = targetKeyId ? allSpecs.filter(s => s.keyId === targetKeyId) : [];
+    const fallbackSpecs = targetKeyId ? allSpecs.filter(s => s.keyId !== targetKeyId) : allSpecs;
+    const orderedSpecs = [...matchedSpecs, ...fallbackSpecs];
+
+    for (const spec of orderedSpecs) {
+      if (spec.kind === 'raw' && normalizedKdfSalt !== null) {
+        continue;
+      }
+      if (spec.kind === 'passphrase' && normalizedKdfSalt === null) {
+        continue;
+      }
+      try {
+        const keyBuf = spec.kind === 'raw' ? spec.rawKey : this.#deriveKey(spec, normalizedKdfSalt);
+        return this.#tryDecryptAesGcm(keyBuf, iv, tag, ct, aadBuf);
+      } catch {
+        // Try next key in keyring
+      }
+    }
+
+    throw new AuthRbacError('Vault decryption failed', 403);
   }
 
   #recordKey(tenantId, name) {
@@ -367,7 +853,7 @@ export class SecretVault {
    * @param {string} tenantId
    * @param {string} name
    * @param {string} value
-   * @returns {{ tenantId: string, name: string, updatedAt: string, maskedPreview: string }}
+   * @returns {{ tenantId: string, name: string, updatedAt: string, maskedPreview: string, keyId: string }}
    */
   set(tenantId, name, value) {
     if (typeof value !== 'string' || value.length === 0) {
@@ -377,6 +863,7 @@ export class SecretVault {
     const envelope = this.encryptSecret(value, aad);
     const updatedAt = new Date().toISOString();
     const maskedPreview = maskVaultPreview(value);
+    const prevRecord = this.#secrets.get(mapKey);
 
     this.#secrets.set(mapKey, {
       tenantId: cleanTenant,
@@ -386,7 +873,18 @@ export class SecretVault {
       maskedPreview
     });
 
-    return { tenantId: cleanTenant, name: cleanName, updatedAt, maskedPreview };
+    try {
+      this.#persistSecretsMap();
+    } catch (err) {
+      if (prevRecord) {
+        this.#secrets.set(mapKey, prevRecord);
+      } else {
+        this.#secrets.delete(mapKey);
+      }
+      throw err;
+    }
+
+    return { tenantId: cleanTenant, name: cleanName, updatedAt, maskedPreview, keyId: envelope.keyId };
   }
 
   /**
@@ -417,14 +915,25 @@ export class SecretVault {
    */
   delete(tenantId, name) {
     const { mapKey } = this.#recordKey(tenantId, name);
-    return this.#secrets.delete(mapKey);
+    const prevRecord = this.#secrets.get(mapKey);
+    if (!prevRecord) {
+      return false;
+    }
+    this.#secrets.delete(mapKey);
+    try {
+      this.#persistSecretsMap();
+    } catch (err) {
+      this.#secrets.set(mapKey, prevRecord);
+      throw err;
+    }
+    return true;
   }
 
   /**
-   * Lists metadata only (`name`, `updatedAt`, `maskedPreview`) for a tenant.
+   * Lists metadata only (`name`, `updatedAt`, `maskedPreview`, `keyId`, `needsRotation`) for a tenant.
    *
    * @param {string} tenantId
-   * @returns {Array<{ name: string, updatedAt: string, maskedPreview: string }>}
+   * @returns {Array<{ name: string, updatedAt: string, maskedPreview: string, keyId: string|null, needsRotation: boolean }>}
    */
   listMetadata(tenantId) {
     const cleanTenant = validateIdentifier(tenantId, TENANT_ID_RE, 'tenantId');
@@ -434,12 +943,353 @@ export class SecretVault {
         items.push({
           name: record.name,
           updatedAt: record.updatedAt,
-          maskedPreview: record.maskedPreview
+          maskedPreview: record.maskedPreview,
+          keyId: record.envelope?.keyId || null,
+          needsRotation: this.needsReencryption(record.envelope)
         });
       }
     }
     return items;
   }
+
+  /**
+   * Returns rotation readiness and stale secret counts across all tenants or a specific tenant.
+   *
+   * @param {string|null} [tenantId=null]
+   * @returns {{ activeKeyId: string, previousKeysCount: number, persisted: boolean, totalSecrets: number, currentKeyCount: number, staleKeyCount: number, canRetirePreviousKeys: boolean }}
+   */
+  getRotationStatus(tenantId = null) {
+    const cleanTenant = tenantId !== null && tenantId !== undefined
+      ? validateIdentifier(tenantId, TENANT_ID_RE, 'tenantId')
+      : null;
+
+    let totalSecrets = 0;
+    let staleKeyCount = 0;
+
+    for (const record of this.#secrets.values()) {
+      if (cleanTenant !== null && record.tenantId !== cleanTenant) {
+        continue;
+      }
+      totalSecrets += 1;
+      if (this.needsReencryption(record.envelope)) {
+        staleKeyCount += 1;
+      }
+    }
+
+    return {
+      activeKeyId: this.activeKeyId,
+      previousKeysCount: this.previousKeysCount,
+      persisted: Boolean(this.#storagePath),
+      totalSecrets,
+      currentKeyCount: totalSecrets - staleKeyCount,
+      staleKeyCount,
+      canRetirePreviousKeys: staleKeyCount === 0
+    };
+  }
+
+  /**
+   * Stages and atomically re-encrypts stale secrets under the active primary key,
+   * preserving undecryptable records intact.
+   *
+   * @param {{ tenantId?: string|null }} [options={}]
+   * @returns {{ activeKeyId: string, rotatedCount: number, alreadyCurrentCount: number, failedCount: number, failedRecords: Array<{ tenantId: string, name: string }>, status: object }}
+   */
+  reencryptAll({ tenantId = null } = {}) {
+    const cleanTenant = tenantId !== null && tenantId !== undefined
+      ? validateIdentifier(tenantId, TENANT_ID_RE, 'tenantId')
+      : null;
+
+    const stagedSecrets = new Map();
+    let rotatedCount = 0;
+    let alreadyCurrentCount = 0;
+    let failedCount = 0;
+    const failedRecords = [];
+
+    for (const [mapKey, record] of this.#secrets.entries()) {
+      if (cleanTenant !== null && record.tenantId !== cleanTenant) {
+        stagedSecrets.set(mapKey, record);
+        continue;
+      }
+
+      if (!this.needsReencryption(record.envelope)) {
+        alreadyCurrentCount += 1;
+        stagedSecrets.set(mapKey, record);
+        continue;
+      }
+
+      const aad = `${record.tenantId}:${record.name}`;
+      try {
+        const plaintext = this.decryptSecret(record.envelope, aad);
+        const newEnvelope = this.encryptSecret(plaintext, aad);
+        stagedSecrets.set(mapKey, {
+          tenantId: record.tenantId,
+          name: record.name,
+          envelope: newEnvelope,
+          updatedAt: new Date().toISOString(),
+          maskedPreview: record.maskedPreview || maskVaultPreview(plaintext)
+        });
+        rotatedCount += 1;
+      } catch {
+        // Never delete or corrupt undecryptable records when an older key is missing.
+        stagedSecrets.set(mapKey, record);
+        failedCount += 1;
+        failedRecords.push({ tenantId: record.tenantId, name: record.name });
+      }
+    }
+
+    this.#persistSecretsMap(stagedSecrets);
+    this.#secrets = stagedSecrets;
+
+    return {
+      activeKeyId: this.activeKeyId,
+      rotatedCount,
+      alreadyCurrentCount,
+      failedCount,
+      failedRecords,
+      status: this.getRotationStatus(cleanTenant)
+    };
+  }
+
+  /**
+   * Validates a new master key, promotes the current primary key into previousKeys,
+   * and atomically re-encrypts all records under the new active key.
+   *
+   * @param {Buffer|string} newMasterKey
+   * @returns {{ activeKeyId: string, rotatedCount: number, alreadyCurrentCount: number, failedCount: number, failedRecords: Array<{ tenantId: string, name: string }>, status: object }}
+   */
+  rotateMasterKey(newMasterKey) {
+    if (newMasterKey === undefined || newMasterKey === null || newMasterKey === '') {
+      throw new AuthRbacError('Master key required', 500);
+    }
+
+    const newPrimarySpec = buildVaultKeySpec(newMasterKey, { label: 'Master key' });
+    const oldPrimarySpec = this.#primaryKeySpec;
+    const oldPreviousSpecs = [...this.#previousKeySpecs];
+    const oldSaltHex = this.#saltHex;
+    const oldExplicitSaltHex = this.#explicitSaltHex;
+
+    const nextPrevious = [];
+    const seenIds = new Set([newPrimarySpec.keyId]);
+    for (const candidate of [oldPrimarySpec, ...oldPreviousSpecs]) {
+      if (seenIds.has(candidate.keyId)) continue;
+      seenIds.add(candidate.keyId);
+      nextPrevious.push(candidate);
+    }
+
+    this.#primaryKeySpec = newPrimarySpec;
+    this.#previousKeySpecs = nextPrevious;
+    this.#explicitSaltHex = null;
+    this.#saltHex = newPrimarySpec.kind === 'raw' ? null : newPrimarySpec.legacySaltHex;
+
+    try {
+      return this.reencryptAll();
+    } catch (err) {
+      this.#primaryKeySpec = oldPrimarySpec;
+      this.#previousKeySpecs = oldPreviousSpecs;
+      this.#saltHex = oldSaltHex;
+      this.#explicitSaltHex = oldExplicitSaltHex;
+      throw err;
+    }
+  }
+}
+
+/**
+ * Loads `system-variables.json`, encrypts plaintext secret variables
+ * (`isSecret: true` or category in `password|token|otp_seed`), re-encrypts stale
+ * `encryptedValue` entries under `vault.activeKeyId` (with AAD `sysvar:<tenantId>:<name>`),
+ * preserves undecryptable entries intact, and atomically writes updates (`0o600`).
+ *
+ * When `tenantId` is provided (non-null), skips mutating or counting entries whose
+ * normalized `tenantId` does not match, leaving other tenants' entries untouched.
+ *
+ * @param {string} filePath
+ * @param {SecretVault} vault
+ * @param {{ tenantId?: string|null }} [options={}]
+ * @returns {{ totalVariables: number, rotatedCount: number, alreadyCurrentCount: number, failedCount: number, failedVariables: Array<{ tenantId: string, name: string }> }}
+ */
+export function reencryptPersistedSystemVariablesFile(filePath, vault, options = {}) {
+  if (!(vault instanceof SecretVault)) {
+    throw new AuthRbacError('SecretVault instance required', 500);
+  }
+  if (typeof filePath !== 'string' || !filePath.trim() || filePath.includes('\u0000')) {
+    throw new AuthRbacError('System variables file path must be a non-empty string', 400);
+  }
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const scopedTenantId = opts.tenantId !== undefined && opts.tenantId !== null
+    ? validateIdentifier(opts.tenantId, TENANT_ID_RE, 'tenantId')
+    : null;
+
+  const resolvedPath = path.resolve(filePath.trim());
+  const check = assertSafeRegularStorageFile(resolvedPath, {
+    maxBytes: MAX_STORAGE_FILE_BYTES,
+    allowMissing: true
+  });
+  if (!check.exists) {
+    return {
+      totalVariables: 0,
+      rotatedCount: 0,
+      alreadyCurrentCount: 0,
+      failedCount: 0,
+      failedVariables: []
+    };
+  }
+
+  const rawText = fs.readFileSync(resolvedPath, 'utf8');
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_STORAGE_FILE_BYTES) {
+    throw new AuthRbacError(
+      `Storage file ${resolvedPath} exceeds maximum size of ${MAX_STORAGE_FILE_BYTES} bytes`,
+      413
+    );
+  }
+  if (rawText.trim() === '') {
+    return {
+      totalVariables: 0,
+      rotatedCount: 0,
+      alreadyCurrentCount: 0,
+      failedCount: 0,
+      failedVariables: []
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new AuthRbacError(`Malformed system variables JSON at ${resolvedPath}: ${err.message}`, 500);
+  }
+
+  const isArrayRoot = Array.isArray(parsed);
+  const isWrappedArray = !isArrayRoot && parsed && typeof parsed === 'object' && Array.isArray(parsed.variables);
+  const isObjectMap = !isArrayRoot && !isWrappedArray && parsed && typeof parsed === 'object';
+
+  if (!isArrayRoot && !isWrappedArray && !isObjectMap) {
+    throw new AuthRbacError('Malformed system variables format: expected array or object', 500);
+  }
+
+  let totalVariables = 0;
+  let rotatedCount = 0;
+  let alreadyCurrentCount = 0;
+  let failedCount = 0;
+  const failedVariables = [];
+  let dirty = false;
+
+  const processVariableEntry = (entry, fallbackName = null) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return entry;
+    }
+    const entryTenantId = typeof entry.tenantId === 'string' && entry.tenantId.trim()
+      ? entry.tenantId.trim()
+      : 'default';
+    if (scopedTenantId !== null && entryTenantId !== scopedTenantId) {
+      return entry;
+    }
+
+    const safeEntry = cloneSafeObject(entry);
+    const rawName = typeof safeEntry.name === 'string' && safeEntry.name.trim()
+      ? safeEntry.name.trim()
+      : (typeof fallbackName === 'string' && fallbackName.trim() ? fallbackName.trim() : '');
+    if (!rawName || FORBIDDEN_OBJECT_KEYS.has(rawName)) {
+      return safeEntry;
+    }
+
+    totalVariables += 1;
+    const tenantId = entryTenantId;
+    const aad = `sysvar:${tenantId}:${rawName}`;
+    const category = String(safeEntry.category || 'custom').trim().toLowerCase();
+    const isSecretEntry = Boolean(safeEntry.isSecret) || SECRET_VAR_CATEGORIES.has(category);
+    const hasEncrypted = safeEntry.encryptedValue !== undefined && safeEntry.encryptedValue !== null;
+
+    if (hasEncrypted) {
+      if (!vault.needsReencryption(safeEntry.encryptedValue)) {
+        alreadyCurrentCount += 1;
+        if (
+          typeof safeEntry.value === 'string' &&
+          safeEntry.value.length > 0 &&
+          safeEntry.value !== '[SECRET]' &&
+          safeEntry.value !== '[REDACTED]'
+        ) {
+          safeEntry.value = '[SECRET]';
+          safeEntry.isSecret = true;
+          safeEntry.hasValue = true;
+          dirty = true;
+        }
+        return safeEntry;
+      }
+
+      try {
+        const plaintext = vault.decryptSecret(safeEntry.encryptedValue, aad);
+        const newEnvelope = vault.encryptSecret(plaintext, aad);
+        safeEntry.name = rawName;
+        safeEntry.tenantId = tenantId;
+        safeEntry.isSecret = true;
+        safeEntry.value = '[SECRET]';
+        safeEntry.encryptedValue = newEnvelope;
+        safeEntry.hasValue = true;
+        safeEntry.updatedAt = new Date().toISOString();
+        rotatedCount += 1;
+        dirty = true;
+        return safeEntry;
+      } catch {
+        // Never delete or overwrite undecryptable variables.
+        failedCount += 1;
+        failedVariables.push({ tenantId, name: rawName });
+        return safeEntry;
+      }
+    }
+
+    if (isSecretEntry) {
+      const rawVal = typeof safeEntry.value === 'string' ? safeEntry.value : '';
+      if (rawVal.length > 0 && rawVal !== '[SECRET]' && rawVal !== '[REDACTED]') {
+        const newEnvelope = vault.encryptSecret(rawVal, aad);
+        safeEntry.name = rawName;
+        safeEntry.tenantId = tenantId;
+        safeEntry.isSecret = true;
+        safeEntry.value = '[SECRET]';
+        safeEntry.encryptedValue = newEnvelope;
+        safeEntry.hasValue = true;
+        safeEntry.updatedAt = new Date().toISOString();
+        rotatedCount += 1;
+        dirty = true;
+        return safeEntry;
+      }
+    }
+
+    alreadyCurrentCount += 1;
+    return safeEntry;
+  };
+
+  let outputData;
+  if (isArrayRoot) {
+    outputData = parsed.map(item => processVariableEntry(item));
+  } else if (isWrappedArray) {
+    const safeRoot = cloneSafeObject(parsed);
+    safeRoot.variables = parsed.variables.map(item => processVariableEntry(item));
+    outputData = safeRoot;
+  } else {
+    const outMap = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        outMap[k] = processVariableEntry(v, k);
+      } else {
+        outMap[k] = v;
+      }
+    }
+    outputData = outMap;
+  }
+
+  if (dirty) {
+    writeJsonFileAtomically(resolvedPath, outputData);
+  }
+
+  return {
+    totalVariables,
+    rotatedCount,
+    alreadyCurrentCount,
+    failedCount,
+    failedVariables
+  };
 }
 
 /**

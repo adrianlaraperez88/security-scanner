@@ -5,10 +5,13 @@ import http from 'node:http';
 import { describe, test } from 'node:test';
 import {
   DNS_TYPE,
+  OAST_SCAN_MODE_OPTIONS,
   OastDnsServer,
   OastProviderManager,
   buildDnsResponsePacket,
+  isLocalOrPrivateTarget,
   parseDnsQueryPacket,
+  resolveAutoOastMode,
   withOastProvider
 } from '../../core/oast-server.js';
 
@@ -1006,5 +1009,91 @@ describe('OastProviderManager Multi-Protocol Modes & SSRF Hardening', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe('Smart Auto OAST Mode Resolution', () => {
+  test('isLocalOrPrivateTarget classifies loopback/RFC1918/local hosts and rejects public & metadata hosts', () => {
+    assert.equal(isLocalOrPrivateTarget('http://127.0.0.1:3000'), true);
+    assert.equal(isLocalOrPrivateTarget('http://localhost:8080/api'), true);
+    assert.equal(isLocalOrPrivateTarget('http://app.localhost:3000'), true);
+    assert.equal(isLocalOrPrivateTarget('http://[::1]:8080'), true);
+    assert.equal(isLocalOrPrivateTarget('http://192.168.1.50'), true);
+    assert.equal(isLocalOrPrivateTarget('http://10.0.0.12:8443'), true);
+    assert.equal(isLocalOrPrivateTarget('http://172.16.5.10'), true);
+    assert.equal(isLocalOrPrivateTarget('http://lab.local'), true);
+    assert.equal(isLocalOrPrivateTarget('http://host.docker.internal:5000'), true);
+
+    // Public hosts and cloud metadata must NOT be classified as local OAST targets
+    assert.equal(isLocalOrPrivateTarget('https://example.com'), false);
+    assert.equal(isLocalOrPrivateTarget('https://93.184.216.34'), false);
+    assert.equal(isLocalOrPrivateTarget('http://169.254.169.254/latest/meta-data'), false);
+    assert.equal(isLocalOrPrivateTarget('http://100.100.100.200'), false);
+    assert.equal(isLocalOrPrivateTarget('http://metadata.google.internal'), false);
+    assert.equal(isLocalOrPrivateTarget('http://instance-data.ec2.internal'), false);
+    assert.equal(isLocalOrPrivateTarget(''), false);
+  });
+
+  test('resolveAutoOastMode selects local-http for local/private targets, off for public targets, and remote-relay when relayUrl is set', () => {
+    assert.deepEqual(OAST_SCAN_MODE_OPTIONS, [
+      'auto',
+      'off',
+      'local-http',
+      'local-dns-http',
+      'interactsh',
+      'remote-relay'
+    ]);
+
+    const localAuto = resolveAutoOastMode({
+      requestedMode: 'auto',
+      targets: ['http://127.0.0.1:4000']
+    });
+    assert.equal(localAuto.enabled, true);
+    assert.equal(localAuto.effectiveMode, 'local-http');
+    assert.equal(localAuto.autoResolved, true);
+
+    const lanAuto = resolveAutoOastMode({
+      requestedMode: 'auto',
+      targets: ['http://192.168.10.25:8080']
+    });
+    assert.equal(lanAuto.enabled, true);
+    assert.equal(lanAuto.effectiveMode, 'local-http');
+
+    const publicAuto = resolveAutoOastMode({
+      requestedMode: 'auto',
+      targets: ['https://app.example.com']
+    });
+    assert.equal(publicAuto.enabled, false);
+    assert.equal(publicAuto.effectiveMode, null);
+    assert.equal(publicAuto.autoResolved, true);
+
+    const relayAuto = resolveAutoOastMode({
+      requestedMode: 'auto',
+      targets: ['https://app.example.com'],
+      relayUrl: 'https://oast.example.com'
+    });
+    assert.equal(relayAuto.enabled, true);
+    assert.equal(relayAuto.effectiveMode, 'remote-relay');
+    assert.equal(relayAuto.autoResolved, true);
+
+    const explicitOff = resolveAutoOastMode({
+      requestedMode: 'off',
+      targets: ['http://127.0.0.1:4000']
+    });
+    assert.equal(explicitOff.enabled, false);
+    assert.equal(explicitOff.effectiveMode, null);
+
+    const explicitDns = resolveAutoOastMode({
+      requestedMode: 'local-dns-http',
+      targets: ['https://app.example.com']
+    });
+    assert.equal(explicitDns.enabled, true);
+    assert.equal(explicitDns.effectiveMode, 'local-dns-http');
+    assert.equal(explicitDns.autoResolved, false);
+
+    assert.throws(
+      () => resolveAutoOastMode({ requestedMode: 'invalid-mode', targets: ['http://localhost'] }),
+      /Unsupported OAST mode/
+    );
   });
 });

@@ -1,15 +1,35 @@
-# 📘 Security Scanner v2.7 — User Manual
+# 📘 Security Scanner v2.8 — User Manual
 
-Welcome to the **Security Scanner v2.7** User Manual. This guide covers day-to-day workflows in the Web UI and REST API, with deep coverage of **Saved Target Systems, 1-Click Configuration Cloner, and Scheduled Fix Verification (`Verify Open Issues Only`)**.
+Welcome to the **Security Scanner v2.8** User Manual. This guide covers day-to-day operator workflows across the **10-Tab Web UI**, CLI, and REST API (**86 checks**, **132 curated CVEs**), including **Saved Target Systems, 1-Click Configuration Cloner, Scheduled Fix Verification (`Verify Open Issues Only`)**, and the **P0–P3 Enterprise AppSec & Executive Reporting Suite**.
 
 ---
 
 ## 1. Quick Overview of Core Workflows
 
 1. **Launch Web UI**: `npm run ui` (or `secscan --ui --port 4321`) and open `http://127.0.0.1:4321`.
-2. **Configure Authentication (Optional)**: Use the **Top Auth Token Bar** (`#top-auth-token-bar`) or **🔐 Login & LSR Studio** (`#tab-login-lsr`) to record `.lsr` multi-step/TOTP login sequences, bind **System Variables (`{{VAR:name}}`)**, and harvest Bearer JWTs / session cookies.
-3. **Save, Clone & Schedule Target Systems**: Persist your full target setup (URL, environment, profile, `.lsr` login sequence, headers, and recurring schedule) so you can re-verify fixes in seconds or clone configurations across environments.
-4. **Inspect Results & Verify Fixes**: Review graded findings, discovered menus/forms & RBAC/BFLA matrix, S1 verbatim evidence receipts, and run fast delta fix verification scans.
+2. **Configure Authentication (Optional)**: Use the **Top Auth Token Bar** (`#top-auth-token-bar`) or **Tab 4: `🔐 Login & LSR Studio`** (`#tab-login-lsr`) to record `.lsr` multi-step/TOTP login sequences, bind **System Variables (`{{VAR:name}}`)**, and harvest Bearer JWTs / session cookies.
+3. **Save, Clone & Schedule Target Systems**: Persist your full target setup (URL, environment, profile, `.lsr` login sequence, headers, and recurring schedule) in **Tab 3: `🗓️ Saved Scans`** (`#tab-saved-scans`) so you can re-verify fixes in seconds or clone configurations across environments.
+4. **Inspect Results, Verify Fixes & Generate Board Reports**: Review graded findings, discovered menus/forms & RBAC/BFLA matrix, S1 verbatim evidence receipts, run fast delta fix verification scans, and export **Executive Posture & SLA Reports** from **Tab 10: `🏢 Enterprise & P0–P3 Suite`** (`#tab-enterprise-suite`).
+
+### 🎬 Interactive Visual Walkthroughs (GIFs & Videos)
+
+#### Full 10-Tab Dashboard & Enterprise Suite Tour
+
+![Security Scanner 10-Tab Web UI & Enterprise Suite Tour](media/webui-10-tab-tour.gif)
+
+> 🎥 **HD Video:** [Play `webui-10-tab-tour.mp4`](media/webui-10-tab-tour.mp4)
+
+#### OAST Blind Callback Mode (`auto`, `local-dns-http`, `interactsh`, `remote-relay`)
+
+![OAST Blind Callback Mode Walkthrough](media/oast-blind-callback-flow.gif)
+
+> 🎥 **HD Video:** [Play `oast-blind-callback-flow.mp4`](media/oast-blind-callback-flow.mp4) · 📖 [Read the full OAST Blind Callback Guide](oast-blind-callbacks.md)
+
+#### CLI Live OAST Verification & Anti-Spoofing Demo
+
+![CLI OAST Blind Callback Demo](media/cli-oast-demo.gif)
+
+> 🎥 **HD Video:** [Play `cli-oast-demo.mp4`](media/cli-oast-demo.mp4)
 
 ---
 
@@ -68,7 +88,7 @@ While the Web UI / API server (`npm run ui` or `docker compose up`) is running, 
    - **`custom`** (`schedule.intervalMinutes`, from `1` to `43200` minutes)
 2. **Supported Scheduled Run Modes (`schedule.mode`)**:
    - **`open_issues_only` (*Recommended Default — Fast Delta Fix Check*)**:
-     - Runs **only** the open `unfixedCheckIds` (`VULNERABLE` or `SUSPICIOUS`) from the last scan (or pinned `checks`) to verify whether open issues have been remediated without running all 85 checks.
+     - Runs **only** the open `unfixedCheckIds` (`VULNERABLE` or `SUSPICIOUS`) from the last scan (or pinned `checks`) to verify whether open issues have been remediated without running all 86 checks.
      - If a newly created Target System has never been scanned yet (`unfixedCheckIds` is empty and no pinned `checks` are set), the first scheduled run automatically falls back to `full_profile` (`fallbackToFullProfile: true`) to establish the baseline open findings.
    - **`full_profile` (*Full Profile Scan*)**:
      - Runs the entire configured scan profile (`smart`, `full`, `api`, `cms`, `laravel`, `yii`, etc.) on every scheduled cycle to detect both regressions and newly introduced vulnerabilities.
@@ -116,7 +136,7 @@ curl -s -X POST http://127.0.0.1:4321/api/target-systems/<id>/run \
 
 ## 4. Compare Our CVEs vs. External DB (`Click & Check` or Automated Cron)
 
-In **Tab 7 (`🛠️ Checks & System Guardrails`) → `🎯 CVE vs DB & Coverage Audit`** (`#cve-db-compare-cron-card` in `ui/components/cve-coverage.js`), you can verify at any time whether our built-in CVE catalog (`KNOWN_CVE_ADVISORIES`) and check modules (`checks/*.js`) are missing any advisories from external CVE databases (**OSV.dev**, **CISA KEV**, **NIST NVD 2.0**, or **GitHub GHSA**):
+In **Tab 9 (`🛠️ Checks & System Guardrails`) → `🎯 CVE vs DB & Coverage Audit`** (`#cve-db-compare-cron-card` in `ui/components/cve-coverage.js`), you can verify at any time whether our built-in CVE catalog (`KNOWN_CVE_ADVISORIES`, **132** advisories) and check modules (`checks/*.js`, **86** checks) are missing any advisories from external CVE databases (**OSV.dev**, **CISA KEV**, **NIST NVD 2.0**, or **GitHub GHSA**):
 
 1. **⚡ Click & Check vs DB Now (`#btn-cve-db-check-now` / `POST /api/cves/db-sync/run`)**:
    - Select your External CVE DB (`osv`, `cisa-kev`, `nvd`, `ghsa`, or `custom`) and optional Tech Stack / `package@version` filter, then click **`⚡ Click & Check vs DB Now`**.
@@ -135,8 +155,28 @@ In **Tab 7 (`🛠️ Checks & System Guardrails`) → `🎯 CVE vs DB & Coverage
 
 ---
 
-## 5. Related Guides
+## 5. Enterprise P0–P3 Workflows & Executive HTML/PDF Board Reports
 
-- [🔐 Authentication, Visual `.lsr` Recorder, System Variables & TOTP MFA](authentication-and-lsr.md)
-- [🖥️ 8-Tab Web UI Dashboard, Menus & Workbenches](web-ui-guide.md)
+Open **Tab 10 (`🏢 Enterprise & P0–P3 Suite`, `#tab-enterprise-suite`)** in the Web UI—or invoke the corresponding CLI flags—to run full DevSecOps & Enterprise AppSec workflows:
+
+1. **P0 — SPA Discovery & Multi-Protocol OAST**:
+   - In **Tab 1 → `⚙️ Advanced Options`**, toggle **`#opt-spa-crawl`** (`--spa`) to discover client-side routes, JS bundle endpoints, GraphQL operations, and DOM XSS sinks, and configure **`#opt-oast-mode`** (`auto` default, `off`, `local-http`, `local-dns-http`, `interactsh`, `remote-relay`) + **`#opt-oast-relay`** (`--oast-mode`, `--oast-relay`) for blind SSRF/XXE callbacks. See [📡 OAST Blind Callback Mode Guide](oast-blind-callbacks.md).
+2. **P1 — Code/SBOM Reachability & CI PR Gate**:
+   - Use **`--repo <path> --sbom <file>`** in CLI (or `POST /api/sbom/correlate` in Tab 10) to match package/SBOM CVEs against DAST reachability tiers (`REACHABLE_CONFIRMED` through `POTENTIAL_RANGE`).
+   - Use **`--baseline <file> --fail-on-new <severity> --pr-comment <file>`** in CI pipelines (or `POST /api/ci/diff` in Tab 10) to gate pull requests only on newly introduced regressions.
+3. **P2 — Safe Nuclei-v3 YAML Templates, Advisory Sync & Issue Tracker Reconciliation**:
+   - Run declarative HTTP YAML templates (`--templates ./templates`, or `POST /api/templates/run` in Tab 10), keep `.secscan-history/advisory-cache.json` fresh with `--sync-advisories osv,cisa-kev`, and reconcile findings to Jira, Linear, or GitHub Issues (`--sync-issues <provider> --dry-run` or Tab 10 Dry-Run Sync).
+4. **P3 — Multi-Tenant RBAC, Secret Vault, VPC Runners, EASM Drift & Executive Board Report**:
+   - Enable `SECSCAN_AUTH_ENABLED=1` and `SECSCAN_VAULT_KEY` for `admin`/`analyst`/`viewer`/`runner` RBAC and AES-256-GCM encrypted secrets (`/api/vault/secrets`).
+   - Deploy outbound `--runner-agent <brokerUrl>` workers inside private VPCs without opening inbound firewall ports, monitor external CT surface drift via `--easm <domain>`, and generate printable `/web-standards` **Executive Security Posture & SLA Reports** (`--executive-report report.html` or `GET /api/reports/executive?format=html` in Tab 10—print to PDF directly from the browser).
+
+---
+
+## 6. Related Guides
+
+- [📡 OAST Blind Callback Mode — Interactive Guide (GIFs, Videos & Recipes)](oast-blind-callbacks.md)
+- [🔐 Authentication, Visual `.lsr` Recorder, System Variables, RBAC & Secret Vault](authentication-and-lsr.md)
+- [🖥️ 10-Tab Web UI Dashboard, Menus & Workbenches](web-ui-guide.md)
+- [📦 Runtime SCA, CycloneDX SBOM, 86-Check Catalog, 132 CVEs & 11 Tri-State Labs](runtime-sca-and-cve-audits.md)
+- [🌐 Origin IP Discovery, Pinned `--source-ip`, VPC Runners, EASM & OAST](network-origin-ip-and-devices.md)
 - [🧰 CLI Flags, `.secscanrc` & Complete REST API Reference](cli-and-api-reference.md)

@@ -11,6 +11,8 @@ COPY bin ./bin
 COPY checks ./checks
 COPY core ./core
 COPY ui ./ui
+COPY templates ./templates
+COPY cve-labs ./cve-labs
 COPY scan.js ./scan.js
 
 # Prepare persistent directories for scan reports & SQLite history with non-root ownership

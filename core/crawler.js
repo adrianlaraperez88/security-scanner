@@ -6,12 +6,14 @@ import {
   isSafeReadOnlyApiRoute,
   stripSensitiveQueryParamsForProbe
 } from './api-discovery.js';
+import { redactSecretsInText } from './ai-advisor.js';
 import { TaskQueue, LOGOUT_URL_RE } from './queue.js';
 import { isCsrfFieldName, buildAuthenticatedSeedUrls } from './auth-session.js';
 import { ACTIVE_FUZZING_CHECKS } from './profiles.js';
 
 const FORBIDDEN_FIELD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const IGNORED_INPUT_TYPES = new Set(['submit', 'button', 'reset', 'image', 'file']);
+const SENSITIVE_PARAM_NAME_RE = /^(?:.*(?:token|secret|key|password|passwd|pwd|credential|signature|auth|bearer|session(?:_?id)?|jwt|cookie|hmac|csrf|xsrf|verifier)|sig|pass|sas|sid|code|pin|otp|se|sp|sv|sr|st)$/i;
 const DEFAULT_MAX_SCRIPT_BYTES = 512 * 1024;
 const DESTRUCTIVE_ENDPOINT_RE = /(?:^|[\/?&_=-])(?:delete|remove|destroy|drop|truncate|purge|reset|logout|sign[-_]?out|log[-_]?off|kill)(?:[\/?&#_=-]|(?=[A-Z])|$)/i;
 const AJAX_CONFIG_KEYS = new Set([
@@ -64,7 +66,53 @@ function parseHtmlAttributes(attrText = '') {
   return attrs;
 }
 
+function isSensitiveParamName(rawName = '') {
+  const clean = String(rawName || '').trim();
+  if (!clean) return false;
+  if (SENSITIVE_PARAM_NAME_RE.test(clean)) return true;
+  const segments = clean.split(/[\[\].]+/).filter(Boolean);
+  return segments.some(seg => SENSITIVE_PARAM_NAME_RE.test(seg));
+}
+
+function isSensitiveField(field) {
+  const type = String(field?.type || '').trim().toLowerCase();
+  if (type === 'password') return true;
+  return isSensitiveParamName(field?.name || '');
+}
+
+function redactFieldValue(name, type, rawValue, { preserveCsrf = false } = {}) {
+  const str = typeof rawValue === 'string' ? rawValue : String(rawValue ?? '');
+  if (!str) return '';
+  if (preserveCsrf && isCsrfFieldName(name)) {
+    return str;
+  }
+  if (String(type || '').trim().toLowerCase() === 'password' || isSensitiveParamName(name)) {
+    return '[REDACTED]';
+  }
+  return redactSecretsInText(str);
+}
+
+function sanitizeMenuTrigger(rawTrigger = '') {
+  const raw = String(rawTrigger || '').trim();
+  if (!raw) return '';
+
+  const prefixMatch = raw.match(/^((?:href|route|Wayfinder\([^)]*\))\s*:\s*|[a-zA-Z0-9_$]+\(\)\s*->\s*)(.+)$/i);
+  if (prefixMatch) {
+    const cleaned = stripSensitiveQueryParamsForProbe(prefixMatch[2].trim());
+    return cleaned ? `${prefixMatch[1]}${cleaned}` : prefixMatch[1].trimEnd();
+  }
+
+  const sanitizedQuotes = raw.replace(/(["'`])([^"'`\r\n]*\?[^"'`\r\n]*)\1/g, (_m, q, inner) => {
+    const cleaned = stripSensitiveQueryParamsForProbe(inner);
+    return `${q}${cleaned}${q}`;
+  });
+  return redactSecretsInText(sanitizedQuotes);
+}
+
 export function getSampleFieldValue(field) {
+  if (isSensitiveField(field)) {
+    return 'test';
+  }
   const existing = typeof field?.value === 'string' ? field.value.trim() : '';
   if (existing) return existing;
   const name = String(field?.name || '');
@@ -220,7 +268,8 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
     const ctrlMatch = cfgBody.match(/\bcontroller\s*:\s*["']([^"']{1,128})["']/);
     const rawTpl = tplMatch?.[1] ? tplMatch[1].trim() : '';
     const controller = ctrlMatch?.[1] ? ctrlMatch[1].trim() : '';
-    const resolvedTpl = rawTpl ? resolveScriptPath(rawTpl) : null;
+    const rawResolvedTpl = rawTpl ? resolveScriptPath(rawTpl) : null;
+    const resolvedTpl = rawResolvedTpl ? (stripSensitiveQueryParamsForProbe(rawResolvedTpl) || null) : null;
 
     if (resolvedTpl) {
       linksSet.add(resolvedTpl);
@@ -246,7 +295,8 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
     const tplMatch = cfgBody.match(/\btemplateUrl\s*:\s*(?:[a-zA-Z0-9_.$]+\s*\+\s*)?["']([^"']{1,256})["']/);
     const ctrlMatch = cfgBody.match(/\bcontroller\s*:\s*["']([^"']{1,128})["']/);
     const rawTpl = tplMatch?.[1] ? tplMatch[1].trim() : '';
-    const resolvedTpl = rawTpl ? resolveScriptPath(rawTpl) : null;
+    const rawResolvedTpl = rawTpl ? resolveScriptPath(rawTpl) : null;
+    const resolvedTpl = rawResolvedTpl ? (stripSensitiveQueryParamsForProbe(rawResolvedTpl) || null) : null;
     if (resolvedTpl) {
       linksSet.add(resolvedTpl);
       const routeKey = (urlMatch?.[1] || stateName).replace(/^\/+/, '');
@@ -273,8 +323,9 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
     const cleaned = candidate.replace(/\/+$/, '');
     if (/index\.php$/i.test(cleaned)) continue;
     const resolved = resolveScriptPath(cleaned);
-    if (resolved) {
-      linksSet.add(resolved);
+    const cleanResolved = resolved ? stripSensitiveQueryParamsForProbe(resolved) : '';
+    if (cleanResolved) {
+      linksSet.add(cleanResolved);
     }
   }
 
@@ -292,22 +343,24 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
 
     const methods = [...methodsRaw.matchAll(/["'`]([a-zA-Z]+)["'`]/g)].map(mm => mm[1].toLowerCase());
     const isLogoutRoute = LOGOUT_URL_RE.test(rawUrl);
-    const resolvedUrl = resolveSameOriginUrl(rawUrl, baseObj, { allowLogout: true, appBasePath: normBase });
+    const rawResolvedUrl = resolveSameOriginUrl(rawUrl, baseObj, { allowLogout: true, appBasePath: normBase });
+    const resolvedUrl = rawResolvedUrl ? (stripSensitiveQueryParamsForProbe(rawResolvedUrl) || null) : null;
     if (!resolvedUrl) continue;
+    const cleanRawUrl = stripSensitiveQueryParamsForProbe(rawUrl) || rawUrl;
 
     wayfinderByIdent.set(ident, {
       ident,
       methods,
-      rawUrl,
+      rawUrl: cleanRawUrl,
       resolvedUrl,
       isLogoutRoute
     });
 
-    const isLoginEndpoint = /^\/(?:login|signin|sign-in)(?:\/|$)/i.test(rawUrl);
-    if (!isLogoutRoute && !isLoginEndpoint && methods.includes('get') && rawUrl !== '/' && !rawUrl.endsWith('.txt')) {
+    const isLoginEndpoint = /^\/(?:login|signin|sign-in)(?:\/|$)/i.test(cleanRawUrl);
+    if (!isLogoutRoute && !isLoginEndpoint && methods.includes('get') && cleanRawUrl !== '/' && !cleanRawUrl.endsWith('.txt')) {
       linksSet.add(resolvedUrl);
-      const routeKey = rawUrl.replace(/^\/+/, '');
-      if (routeKey && !rawUrl.startsWith('/api/')) {
+      const routeKey = cleanRawUrl.replace(/^\/+/, '');
+      if (routeKey && !cleanRawUrl.startsWith('/api/')) {
         const prettyLabel = routeKey
           .split('/')
           .filter(Boolean)
@@ -315,18 +368,18 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
           .join(' / ');
         const entry = {
           routeKey,
-          routePath: rawUrl,
+          routePath: cleanRawUrl,
           templateUrl: resolvedUrl,
           controller: `Wayfinder (${ident})`,
           parentMenu: 'SPA Router (Wayfinder / Inertia)',
           label: prettyLabel || routeKey,
           kind: 'spa_route',
-          trigger: `Wayfinder(${ident}): ${rawUrl}`
+          trigger: sanitizeMenuTrigger(`Wayfinder(${ident}): ${cleanRawUrl}`)
         };
         routeMap.set(routeKey, entry);
         routeMap.set(routeKey.toLowerCase(), entry);
-        routeMap.set(rawUrl, entry);
-        routeMap.set(rawUrl.toLowerCase(), entry);
+        routeMap.set(cleanRawUrl, entry);
+        routeMap.set(cleanRawUrl.toLowerCase(), entry);
       }
     }
   }
@@ -342,15 +395,17 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
     const strMatch = expr.match(/^["'`]([^"'`]+)["'`]$/);
     if (strMatch?.[1]) {
       const lit = strMatch[1].trim();
+      const cleanLit = stripSensitiveQueryParamsForProbe(lit) || lit;
       if (/^https?:\/\//i.test(lit)) {
         try {
           const u = new URL(lit);
           if (u.origin !== baseObj.origin) {
+            const cleanHref = stripSensitiveQueryParamsForProbe(u.href) || u.href;
             return {
-              resolvedUrl: u.href,
+              resolvedUrl: cleanHref,
               routePath: u.pathname,
               controller: null,
-              trigger: `href: ${u.href}`,
+              trigger: sanitizeMenuTrigger(`href: ${cleanHref}`),
               isExternalOrigin: true,
               isLogout: false
             };
@@ -358,12 +413,13 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
         } catch {}
       }
       const resolved = resolveSameOriginUrl(lit, baseObj, { allowLogout: true, appBasePath: normBase });
-      if (!resolved) return null;
+      const cleanResolved = resolved ? stripSensitiveQueryParamsForProbe(resolved) : '';
+      if (!cleanResolved) return null;
       return {
-        resolvedUrl: resolved,
-        routePath: lit,
+        resolvedUrl: cleanResolved,
+        routePath: cleanLit,
         controller: null,
-        trigger: `href: ${lit}`,
+        trigger: sanitizeMenuTrigger(`href: ${cleanLit}`),
         isExternalOrigin: false,
         isLogout: LOGOUT_URL_RE.test(lit)
       };
@@ -377,7 +433,7 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
         resolvedUrl: wf.resolvedUrl,
         routePath: wf.rawUrl,
         controller: `Wayfinder (${wf.ident})`,
-        trigger: `${wf.ident}() -> ${wf.rawUrl}`,
+        trigger: sanitizeMenuTrigger(`${wf.ident}() -> ${wf.rawUrl}`),
         isExternalOrigin: false,
         isLogout: wf.isLogoutRoute
       };
@@ -387,17 +443,25 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
 
   const pushJsMenu = ({ parentMenu, label, kind, hrefInfo }) => {
     if (!label || !hrefInfo?.resolvedUrl) return;
+    const cleanUrl = stripSensitiveQueryParamsForProbe(hrefInfo.resolvedUrl) || null;
+    if (!cleanUrl) return;
+    const cleanTrigger = sanitizeMenuTrigger(hrefInfo.trigger);
+    const cleanPageUrl = stripSensitiveQueryParamsForProbe(baseObj.href) || baseObj.href;
+    const cleanRouteKey = hrefInfo.routePath
+      ? (stripSensitiveQueryParamsForProbe(hrefInfo.routePath).replace(/^\/+/, '') || null)
+      : null;
+
     const effectiveKind = hrefInfo.isLogout
       ? 'logout'
       : hrefInfo.isExternalOrigin
         ? 'external_app'
         : (kind || 'menu');
-    const key = `${(parentMenu || 'App Sidebar').toLowerCase()}::${label.toLowerCase()}::${hrefInfo.resolvedUrl.toLowerCase()}`;
+    const key = `${(parentMenu || 'App Sidebar').toLowerCase()}::${label.toLowerCase()}::${cleanUrl.toLowerCase()}`;
     if (seenJsMenuKeys.has(key)) return;
     seenJsMenuKeys.add(key);
 
     if (effectiveKind !== 'logout' && effectiveKind !== 'external_app') {
-      linksSet.add(hrefInfo.resolvedUrl);
+      linksSet.add(cleanUrl);
     }
 
     // Remove redundant generic SPA Router entry when covered by an explicit sidebar menu or submenu
@@ -415,11 +479,11 @@ export function parseSpaRoutesFromScript(scriptText = '', pageUrl = '', explicit
       parentMenu: parentMenu || 'App Sidebar',
       label,
       kind: effectiveKind,
-      trigger: hrefInfo.trigger,
-      routeKey: hrefInfo.routePath ? hrefInfo.routePath.replace(/^\/+/, '') : null,
+      trigger: cleanTrigger,
+      routeKey: cleanRouteKey,
       controller: hrefInfo.controller || null,
-      url: hrefInfo.resolvedUrl,
-      pageUrl: baseObj.href
+      url: cleanUrl,
+      pageUrl: cleanPageUrl
     });
   };
 
@@ -815,15 +879,19 @@ export function extractAjaxFormsFromScript(scriptText = '', pageUrl = '', explic
     }
 
     if (!candidatePath) return { resolvedUrl: null, queryFields };
-    const resolvedUrl = resolveScriptPath(candidatePath);
-    if (!resolvedUrl) return { resolvedUrl: null, queryFields };
+    const rawResolvedUrl = resolveScriptPath(candidatePath);
+    if (!rawResolvedUrl) return { resolvedUrl: null, queryFields };
 
+    let resolvedUrl = null;
     try {
-      const parsed = new URL(resolvedUrl);
-      const pathAndQuery = `${parsed.pathname || ''}${parsed.search || ''}`;
+      const rawParsed = new URL(rawResolvedUrl);
+      const pathAndQuery = `${rawParsed.pathname || ''}${rawParsed.search || ''}`;
       if (DESTRUCTIVE_ENDPOINT_RE.test(pathAndQuery) || LOGOUT_URL_RE.test(pathAndQuery)) {
         return { resolvedUrl: null, queryFields };
       }
+      resolvedUrl = stripSensitiveQueryParamsForProbe(rawResolvedUrl);
+      if (!resolvedUrl) return { resolvedUrl: null, queryFields };
+      const parsed = new URL(resolvedUrl);
       for (const key of parsed.searchParams.keys()) {
         if (key && !isForbiddenFieldName(key) && !seenQ.has(key)) {
           seenQ.add(key);
@@ -841,7 +909,8 @@ export function extractAjaxFormsFromScript(scriptText = '', pageUrl = '', explic
   const seenForms = new Set();
 
   const addAjaxForm = ({ index = 0, resolvedUrl, method, fields, queryFields = [], contentType = null }) => {
-    if (!resolvedUrl) return;
+    const cleanResolvedUrl = stripSensitiveQueryParamsForProbe(resolvedUrl);
+    if (!cleanResolvedUrl) return;
     const upperMethod = String(method || 'GET').trim().toUpperCase();
     if (!['GET', 'POST', 'PUT', 'PATCH'].includes(upperMethod)) return;
 
@@ -867,13 +936,13 @@ export function extractAjaxFormsFromScript(scriptText = '', pageUrl = '', explic
 
     let shortPath = '/';
     try {
-      const u = new URL(resolvedUrl);
+      const u = new URL(cleanResolvedUrl);
       const segs = (u.pathname || '/').split('/').filter(Boolean);
       shortPath = segs.slice(-2).join('/') || '/';
     } catch {}
 
     const effectiveContentType = contentType || (upperMethod === 'GET' ? 'query' : 'json');
-    const dedupKey = `${upperMethod}::${resolvedUrl}::${mergedFields.map(f => f.name).join(',')}`;
+    const dedupKey = `${upperMethod}::${cleanResolvedUrl}::${mergedFields.map(f => f.name).join(',')}`;
     if (seenForms.has(dedupKey)) return;
     seenForms.add(dedupKey);
 
@@ -883,8 +952,8 @@ export function extractAjaxFormsFromScript(scriptText = '', pageUrl = '', explic
       formId: '',
       formType: 'ajax_endpoint',
       contentType: effectiveContentType,
-      pageUrl: baseObj.href,
-      actionUrl: resolvedUrl,
+      pageUrl: stripSensitiveQueryParamsForProbe(baseObj.href) || baseObj.href,
+      actionUrl: cleanResolvedUrl,
       method: upperMethod,
       fields: mergedFields,
       hiddenFields: {},
@@ -1151,7 +1220,8 @@ export function synthesizeFormsFromOpenApi(openApiSpec, baseUrl) {
     const fullRelPath = apiBasePrefix && !concretePath.startsWith(apiBasePrefix)
       ? `${apiBasePrefix}${concretePath.startsWith('/') ? '' : '/'}${concretePath}`
       : concretePath;
-    const resolvedActionUrl = resolveSameOriginUrl(fullRelPath, baseObj);
+    const rawResolvedActionUrl = resolveSameOriginUrl(fullRelPath, baseObj);
+    const resolvedActionUrl = rawResolvedActionUrl ? stripSensitiveQueryParamsForProbe(rawResolvedActionUrl) : null;
     if (!resolvedActionUrl) continue;
 
     const pathLevelParams = Array.isArray(pathItem.parameters) ? pathItem.parameters : [];
@@ -1187,9 +1257,10 @@ export function synthesizeFormsFromOpenApi(openApiSpec, baseUrl) {
           schemaOrParam?.schema?.example ??
           (Array.isArray(schemaOrParam?.enum) ? schemaOrParam.enum[0] : undefined) ??
           (Array.isArray(schemaOrParam?.schema?.enum) ? schemaOrParam.schema.enum[0] : undefined);
-        const value = (typeof rawDefault === 'string' || typeof rawDefault === 'number' || typeof rawDefault === 'boolean')
+        const rawValue = (typeof rawDefault === 'string' || typeof rawDefault === 'number' || typeof rawDefault === 'boolean')
           ? String(rawDefault)
           : '';
+        const value = redactFieldValue(name, type, rawValue);
 
         fields.push({ name, type, value });
       };
@@ -1258,7 +1329,7 @@ export function synthesizeFormsFromOpenApi(openApiSpec, baseUrl) {
         formId: String(op.operationId || '').trim(),
         formType: 'openapi_operation',
         contentType,
-        pageUrl: baseObj.href,
+        pageUrl: stripSensitiveQueryParamsForProbe(baseObj.href) || baseObj.href,
         actionUrl: resolvedActionUrl,
         method: upperMethod,
         fields,
@@ -1328,6 +1399,8 @@ export function extractMenusFromHtml(html = '', pageUrl = '', options = {}) {
   const seenTargetKeys = new Set();
   const matchedRouteKeys = new Set();
 
+  const cleanPageUrl = stripSensitiveQueryParamsForProbe(baseObj.href) || baseObj.href;
+
   const resolveMenuTarget = (attrs) => {
     const rawHref = (attrs.href || attrs['ng-href'] || attrs['data-href'] || attrs['data-url'] || '').trim();
     const ngClick = (attrs['ng-click'] || attrs.onclick || '').trim();
@@ -1339,7 +1412,7 @@ export function extractMenusFromHtml(html = '', pageUrl = '', options = {}) {
     let controller = null;
 
     if (routeKey) {
-      trigger = ngClick ? `ng-click: ${ngClick.replace(/\s+/g, ' ')}` : `route: ${routeKey}`;
+      trigger = sanitizeMenuTrigger(ngClick ? `ng-click: ${ngClick.replace(/\s+/g, ' ')}` : `route: ${routeKey}`);
       const cleanKey = routeKey.replace(/^\/+/, '');
       const mapped =
         routeMap.get(cleanKey) ||
@@ -1357,8 +1430,9 @@ export function extractMenusFromHtml(html = '', pageUrl = '', options = {}) {
       } else {
         resolvedUrl = `${baseObj.origin}/${cleanKey}`;
       }
+      routeKey = stripSensitiveQueryParamsForProbe(routeKey) || null;
     } else if (rawHref && rawHref !== '#' && !/^javascript:/i.test(rawHref)) {
-      trigger = `href: ${rawHref}`;
+      trigger = sanitizeMenuTrigger(`href: ${rawHref}`);
       const cleanHrefKey = rawHref.replace(/^\/+/, '');
       const mapped =
         routeMap.get(rawHref) ||
@@ -1368,19 +1442,21 @@ export function extractMenusFromHtml(html = '', pageUrl = '', options = {}) {
       if (mapped) {
         resolvedUrl = mapped.templateUrl;
         controller = mapped.controller || null;
-        routeKey = mapped.routeKey;
+        routeKey = stripSensitiveQueryParamsForProbe(mapped.routeKey) || null;
         matchedRouteKeys.add(mapped.routeKey.toLowerCase());
       } else {
         resolvedUrl = resolveSameOriginUrl(rawHref, baseObj, { allowLogout: true, appBasePath: normBase });
       }
     }
 
+    const cleanResolvedUrl = resolvedUrl ? (stripSensitiveQueryParamsForProbe(resolvedUrl) || null) : null;
+
     return {
       rawHref,
       ngClick,
       routeKey,
       trigger,
-      resolvedUrl,
+      resolvedUrl: cleanResolvedUrl,
       controller
     };
   };
@@ -1388,21 +1464,29 @@ export function extractMenusFromHtml(html = '', pageUrl = '', options = {}) {
   const addMenuItem = ({ parentMenu, label, kind, trigger, routeKey, controller, url }) => {
     const cleanLabel = String(label || '').trim();
     if (!cleanLabel || cleanLabel.length > 120) return;
-    if (!url && !routeKey && !trigger) return;
+
+    const cleanUrl = url ? (stripSensitiveQueryParamsForProbe(url) || null) : null;
+    const cleanRouteKey = routeKey ? (stripSensitiveQueryParamsForProbe(routeKey) || null) : null;
+    const cleanTrigger = sanitizeMenuTrigger(trigger || (cleanUrl ? `href: ${cleanUrl}` : ''));
+    if (!cleanUrl && !cleanRouteKey && !cleanTrigger) return;
 
     let effectiveKind = kind || 'menu';
-    if (LOGOUT_URL_RE.test(url || '') || LOGOUT_URL_RE.test(trigger || '') || /^log\s*out|sign\s*out$/i.test(cleanLabel)) {
+    if (
+      LOGOUT_URL_RE.test(cleanUrl || url || '') ||
+      LOGOUT_URL_RE.test(cleanTrigger || trigger || '') ||
+      /^log\s*out|sign\s*out$/i.test(cleanLabel)
+    ) {
       effectiveKind = 'logout';
-    } else if (url && normBase !== '/') {
+    } else if (cleanUrl && normBase !== '/') {
       try {
-        const uObj = new URL(url);
+        const uObj = new URL(cleanUrl);
         if (!uObj.pathname.toLowerCase().startsWith(normBase.toLowerCase())) {
           effectiveKind = 'external_app';
         }
       } catch {}
     }
 
-    const targetKey = `${cleanLabel.toLowerCase()}::${(url || routeKey || trigger).toLowerCase()}`;
+    const targetKey = `${cleanLabel.toLowerCase()}::${(cleanUrl || cleanRouteKey || cleanTrigger).toLowerCase()}`;
     const dedupKey = `${(parentMenu || 'Main Menu').toLowerCase()}::${targetKey}`;
     if (seenKeys.has(dedupKey) || (parentMenu === 'Page Actions' && seenTargetKeys.has(targetKey))) return;
     seenKeys.add(dedupKey);
@@ -1412,11 +1496,11 @@ export function extractMenusFromHtml(html = '', pageUrl = '', options = {}) {
       parentMenu: parentMenu || 'Main Menu',
       label: cleanLabel,
       kind: effectiveKind,
-      trigger: trigger || (url ? `href: ${url}` : ''),
-      routeKey: routeKey || null,
+      trigger: cleanTrigger,
+      routeKey: cleanRouteKey,
       controller: controller || null,
-      url: url || null,
-      pageUrl: baseObj.href
+      url: cleanUrl,
+      pageUrl: cleanPageUrl
     });
   };
 
@@ -1634,11 +1718,14 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
     if (match[1]) {
       const decoded = decodeBasicHtmlEntities(match[1]).trim();
       if (decoded && !/^(?:data|mailto|javascript|tel):/i.test(decoded)) {
-        if (!rawSeen.has(decoded)) {
-          rawSeen.add(decoded);
-          rawLinks.push(decoded);
+        const cleanRawLink = stripSensitiveQueryParamsForProbe(decoded);
+        if (cleanRawLink && !rawSeen.has(cleanRawLink)) {
+          rawSeen.add(cleanRawLink);
+          rawLinks.push(cleanRawLink);
         }
-        rawCandidates.push(decoded);
+        if (cleanRawLink) {
+          rawCandidates.push(cleanRawLink);
+        }
       }
     }
   }
@@ -1646,12 +1733,18 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
   // 2. Extract quoted front-controller routes in HTML or inline scripts
   const fcAbsRegex = /["']((?:\/[a-zA-Z0-9_.-]+)*\/index\.php(?:\/[a-zA-Z0-9_\/-]+|\?r=[a-zA-Z0-9_\/-]+)[^"'<>\\\s#]*)["']/gi;
   while ((match = fcAbsRegex.exec(html)) !== null) {
-    if (match[1]) rawCandidates.push(match[1]);
+    if (match[1]) {
+      const cleanFc = stripSensitiveQueryParamsForProbe(match[1]);
+      if (cleanFc) rawCandidates.push(cleanFc);
+    }
   }
 
   const fcRelRegex = /["'](index\.php(?:\/[a-zA-Z0-9_\/-]+|\?r=[a-zA-Z0-9_\/-]+)[^"'<>\\\s#]*)["']/gi;
   while ((match = fcRelRegex.exec(html)) !== null) {
-    if (match[1]) rawCandidates.push(match[1]);
+    if (match[1]) {
+      const cleanFc = stripSensitiveQueryParamsForProbe(match[1]);
+      if (cleanFc) rawCandidates.push(cleanFc);
+    }
   }
 
   // 3. Extract structured menus & submenus (and resolve their ng-click / $routeProvider targets)
@@ -1675,7 +1768,8 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
       mergedRouteMap.get(cleanRaw.replace(/^\/+/, '')) ||
       mergedRouteMap.get(cleanRaw.replace(/^\/+/, '').toLowerCase());
     if (mappedRoute?.templateUrl) {
-      cleanLinksSet.add(mappedRoute.templateUrl);
+      const cleanTpl = stripSensitiveQueryParamsForProbe(mappedRoute.templateUrl);
+      if (cleanTpl) cleanLinksSet.add(cleanTpl);
       continue;
     }
 
@@ -1689,7 +1783,8 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
           }
         } catch {}
       }
-      cleanLinksSet.add(resolved);
+      const cleanResolved = stripSensitiveQueryParamsForProbe(resolved);
+      if (cleanResolved) cleanLinksSet.add(cleanResolved);
     }
   }
 
@@ -1714,10 +1809,11 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
       const pageClean = new URL(baseObj.href);
       pageClean.hash = '';
       if (!LOGOUT_URL_RE.test((pageClean.pathname || '') + (pageClean.search || ''))) {
-        actionUrl = pageClean.href;
+        actionUrl = stripSensitiveQueryParamsForProbe(pageClean.href) || null;
       }
     } else {
-      actionUrl = resolveSameOriginUrl(rawAction, baseObj, { appBasePath });
+      const resolvedAction = resolveSameOriginUrl(rawAction, baseObj, { appBasePath });
+      actionUrl = resolvedAction ? (stripSensitiveQueryParamsForProbe(resolvedAction) || null) : null;
     }
     if (!actionUrl) continue;
 
@@ -1743,26 +1839,29 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
       if (tag === 'input') {
         const type = (attrs.type || 'text').trim().toLowerCase();
         if (IGNORED_INPUT_TYPES.has(type)) continue;
-        const value = attrs.value ?? '';
+        const rawValue = attrs.value ?? '';
         if (type === 'hidden') {
-          hiddenFields[name] = value;
-        } else if (!fieldIndexByName.has(name)) {
-          fieldIndexByName.set(name, fields.length);
-          fields.push({ name, type, value, ...(ngModel ? { ngModel } : {}) });
+          hiddenFields[name] = redactFieldValue(name, 'hidden', rawValue, { preserveCsrf: true });
         } else {
-          const existingIdx = fieldIndexByName.get(name);
-          if (!fields[existingIdx].value && value) {
-            fields[existingIdx].value = value;
+          const value = redactFieldValue(name, type, rawValue);
+          if (!fieldIndexByName.has(name)) {
+            fieldIndexByName.set(name, fields.length);
+            fields.push({ name, type, value, ...(ngModel ? { ngModel } : {}) });
+          } else {
+            const existingIdx = fieldIndexByName.get(name);
+            if (!fields[existingIdx].value && value) {
+              fields[existingIdx].value = value;
+            }
           }
         }
       } else if (tag === 'textarea') {
-        const value = decodeBasicHtmlEntities(innerHtml.trim());
+        const value = redactFieldValue(name, 'textarea', decodeBasicHtmlEntities(innerHtml.trim()));
         if (!fieldIndexByName.has(name)) {
           fieldIndexByName.set(name, fields.length);
           fields.push({ name, type: 'textarea', value, ...(ngModel ? { ngModel } : {}) });
         }
       } else if (tag === 'select') {
-        const value = extractSelectDefaultValue(innerHtml);
+        const value = redactFieldValue(name, 'select', extractSelectDefaultValue(innerHtml));
         if (!fieldIndexByName.has(name)) {
           fieldIndexByName.set(name, fields.length);
           fields.push({ name, type: 'select', value, ...(ngModel ? { ngModel } : {}) });
@@ -1772,26 +1871,35 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
 
     if (fields.length > 0) {
       cleanLinksSet.add(actionUrl);
-      try {
-        const synthUrlObj = new URL(actionUrl);
-        for (const field of fields.slice(0, 12)) {
-          synthUrlObj.searchParams.set(field.name, getSampleFieldValue(field));
+      if (method !== 'POST') {
+        try {
+          const synthUrlObj = new URL(actionUrl);
+          let addedParam = false;
+          for (const field of fields.slice(0, 12)) {
+            if (isSensitiveField(field)) continue;
+            synthUrlObj.searchParams.set(field.name, getSampleFieldValue(field));
+            addedParam = true;
+          }
+          if (addedParam) {
+            const cleanSynth = stripSensitiveQueryParamsForProbe(synthUrlObj.toString());
+            if (cleanSynth) cleanLinksSet.add(cleanSynth);
+          }
+        } catch {
+          // Ignore synthesis failure
         }
-        cleanLinksSet.add(synthUrlObj.toString());
-      } catch {
-        // Ignore synthesis failure
       }
 
       const csrfField = Object.keys(hiddenFields).find(k => isCsrfFieldName(k)) || null;
       const formId = (formAttrs.id || formAttrs.name || '').trim();
       const precedingHtml = cleanHtmlForForms.slice(Math.max(0, formMatch.index - 300), formMatch.index);
-      const formName = deriveFormDisplayName(formAttrs, formBody, actionUrl, baseObj.href, forms.length, precedingHtml);
+      const cleanPageUrl = stripSensitiveQueryParamsForProbe(baseObj.href) || baseObj.href;
+      const formName = deriveFormDisplayName(formAttrs, formBody, actionUrl, cleanPageUrl, forms.length, precedingHtml);
 
       forms.push({
         formName,
         formId,
         formType: 'html_form',
-        pageUrl: baseObj.href,
+        pageUrl: cleanPageUrl,
         actionUrl,
         method,
         fields,
@@ -1824,22 +1932,30 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
     standaloneSeen.add(name);
     const ngModel = (attrs['ng-model'] || attrs['v-model'] || '').trim() || undefined;
     const type = tag === 'input' ? (attrs.type || 'text').trim().toLowerCase() : tag;
-    const value = tag === 'select'
+    const rawValue = tag === 'select'
       ? extractSelectDefaultValue(innerHtml)
       : tag === 'textarea'
         ? decodeBasicHtmlEntities(innerHtml.trim())
         : (attrs.value ?? '');
+    const value = redactFieldValue(name, type, rawValue);
     standaloneFields.push({ name, type, value, ...(ngModel ? { ngModel } : {}) });
   }
 
   if (standaloneFields.length > 0 && !LOGOUT_URL_RE.test((baseObj.pathname || '') + (baseObj.search || ''))) {
+    const cleanPageUrl = stripSensitiveQueryParamsForProbe(baseObj.href) || baseObj.href;
     try {
-      const synthUrlObj = new URL(baseObj.href);
+      const synthUrlObj = new URL(cleanPageUrl);
       synthUrlObj.hash = '';
+      let addedParam = false;
       for (const field of standaloneFields.slice(0, 10)) {
+        if (isSensitiveField(field)) continue;
         synthUrlObj.searchParams.set(field.name, getSampleFieldValue(field));
+        addedParam = true;
       }
-      cleanLinksSet.add(synthUrlObj.toString());
+      if (addedParam) {
+        const cleanSynth = stripSensitiveQueryParamsForProbe(synthUrlObj.toString());
+        if (cleanSynth) cleanLinksSet.add(cleanSynth);
+      }
     } catch {}
 
     const headingMatch = cleanHtmlForForms.match(/<h[1-4]\b[^>]*>([\s\S]*?)<\/h[1-4]>/i);
@@ -1850,8 +1966,8 @@ export function extractLinksAndFormsFromHtml(html, pageUrl, options = {}) {
       formName: viewTitle ? `${viewTitle} (${pathTail})` : `View Controls (${pathTail})`,
       formId: '',
       formType: 'spa_view_controls',
-      pageUrl: baseObj.href,
-      actionUrl: baseObj.href,
+      pageUrl: cleanPageUrl,
+      actionUrl: cleanPageUrl,
       method: 'GET',
       fields: standaloneFields,
       hiddenFields: {},
@@ -2151,20 +2267,31 @@ export async function runTargetCrawlPipeline(initialTarget, fetchWithRetry, opti
       !(authManager && typeof authManager.isRestrictedUrl === 'function' && authManager.isRestrictedUrl(candidateUrl))
   });
   const sharedRouteMap = new Map();
-  const seenAppScriptUrls = new Set();
+  const seenAppScriptUrls = new Set(seenBundleUrls instanceof Set ? seenBundleUrls : []);
 
+  const cleanTarget = stripSensitiveQueryParamsForProbe(initialTarget) || initialTarget;
   const discoveredMenus = [];
   const seenMenuKeys = new Set();
   const recordDiscoveredMenus = (menusList) => {
     if (!Array.isArray(menusList)) return;
     for (const m of menusList) {
       if (!m || !m.label) continue;
-      const key = `${(m.parentMenu || 'Main Menu').toLowerCase()}::${m.label.toLowerCase()}::${(m.url || m.routeKey || m.trigger || '').toLowerCase()}`;
+      const cleanUrl = m.url ? (stripSensitiveQueryParamsForProbe(m.url) || null) : null;
+      const cleanTrigger = m.trigger ? sanitizeMenuTrigger(m.trigger) : '';
+      const cleanRouteKey = m.routeKey ? (stripSensitiveQueryParamsForProbe(m.routeKey) || null) : null;
+      const cleanPageUrl = m.pageUrl
+        ? (stripSensitiveQueryParamsForProbe(m.pageUrl) || cleanTarget)
+        : cleanTarget;
+      const key = `${(m.parentMenu || 'Main Menu').toLowerCase()}::${m.label.toLowerCase()}::${(cleanUrl || cleanRouteKey || cleanTrigger || '').toLowerCase()}`;
       if (seenMenuKeys.has(key)) continue;
       seenMenuKeys.add(key);
       discoveredMenus.push({
-        target: initialTarget,
-        ...m
+        ...m,
+        target: cleanTarget,
+        url: cleanUrl,
+        trigger: cleanTrigger,
+        routeKey: cleanRouteKey,
+        pageUrl: cleanPageUrl
       });
     }
   };
@@ -2175,12 +2302,34 @@ export async function runTargetCrawlPipeline(initialTarget, fetchWithRetry, opti
     if (!Array.isArray(formsList)) return;
     for (const form of formsList) {
       if (!form || !form.actionUrl) continue;
-      const key = `${form.method || 'GET'}::${form.actionUrl}::${(form.fields || []).map(f => f.name).join(',')}`;
+      const cleanActionUrl = stripSensitiveQueryParamsForProbe(form.actionUrl);
+      if (!cleanActionUrl) continue;
+      const cleanPageUrl = form.pageUrl
+        ? (stripSensitiveQueryParamsForProbe(form.pageUrl) || cleanTarget)
+        : cleanTarget;
+      const cleanFields = Array.isArray(form.fields)
+        ? form.fields.map(f => ({
+            ...f,
+            value: redactFieldValue(f?.name, f?.type, f?.value ?? '')
+          }))
+        : [];
+      const cleanHiddenFields = Object.create(null);
+      if (form.hiddenFields && typeof form.hiddenFields === 'object') {
+        for (const [k, v] of Object.entries(form.hiddenFields)) {
+          if (!k || FORBIDDEN_FIELD_KEYS.has(k)) continue;
+          cleanHiddenFields[k] = redactFieldValue(k, 'hidden', v, { preserveCsrf: true });
+        }
+      }
+      const key = `${form.method || 'GET'}::${cleanActionUrl}::${cleanFields.map(f => f.name).join(',')}`;
       if (seenFormKeys.has(key)) continue;
       seenFormKeys.add(key);
       discoveredForms.push({
-        target: initialTarget,
-        ...form
+        ...form,
+        target: cleanTarget,
+        pageUrl: cleanPageUrl,
+        actionUrl: cleanActionUrl,
+        fields: cleanFields,
+        hiddenFields: { ...cleanHiddenFields }
       });
     }
   };

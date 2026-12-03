@@ -49,6 +49,12 @@ import {
   parseScopeRulesText,
   getProviderModelHint
 } from '../../ui/components/system-guardrails.js';
+import {
+  renderEnterpriseSuitePanel,
+  escapeHtml as escapeEnterpriseHtml,
+  isSafeExternalOrApiUrl,
+  MAX_SBOM_CLIENT_BYTES
+} from '../../ui/components/enterprise-suite.js';
 import { evaluateAssetGate } from '../../core/guard.js';
 import { normalizeTargetInput } from '../../core/validator.js';
 
@@ -1449,6 +1455,803 @@ describe('UI Components, Accessibility, CSP Hygiene & CVE Coverage (M5)', () => 
       await roles['cve-file-input'].dispatchEvent('change');
       assert.equal(roles['cve-custom-json'].value, '[{"cveId":"CVE-2025-29927"}]');
     } finally {
+      globalThis.document = prevDocument;
+    }
+  });
+
+  test('Tab 10 DevSecOps & Enterprise: WAI-ARIA attributes, P0 scan controls & app.js wiring', () => {
+    const html = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
+    const appJs = fs.readFileSync(path.join(UI_DIR, 'app.js'), 'utf8');
+
+    assert.match(html, /<link\s+rel="stylesheet"\s+href="\/enterprise-suite\.css">/);
+    assert.match(html, /class="version-tag">v2\.8<\/span>/);
+
+    // Tab 10 button WAI-ARIA attributes
+    assert.match(html, /id="tab-btn-enterprise-suite"/);
+    assert.match(html, /data-tab="enterprise-suite"/);
+    assert.match(html, /aria-controls="tab-enterprise-suite"/);
+    assert.match(html, /id="tab-btn-enterprise-suite"[^>]*tabindex="-1"|tabindex="-1"[^>]*id="tab-btn-enterprise-suite"/);
+    assert.match(html, /DevSecOps &amp; Enterprise/);
+    assert.equal(/Enterprise &amp; P0–P3 Suite/.test(html), false);
+
+    // Tab 10 panel WAI-ARIA attributes
+    assert.match(html, /id="tab-enterprise-suite"[^>]*role="tabpanel"|role="tabpanel"[^>]*id="tab-enterprise-suite"/);
+    assert.match(html, /aria-labelledby="tab-btn-enterprise-suite"/);
+    assert.match(html, /<div id="enterprise-suite-root"><\/div>/);
+
+    // Tab 1 P0 Advanced Options controls
+    assert.match(html, /id="opt-spa-crawl"/);
+    assert.match(html, /id="opt-oast-mode"/);
+    for (const mode of ['off', 'local-http', 'local-dns-http', 'interactsh', 'remote-relay']) {
+      assert.match(html, new RegExp(`<option\\s+value="${mode}"`), `Missing OAST mode option ${mode}`);
+    }
+    assert.match(html, /id="opt-oast-relay"/);
+
+    // app.js wiring
+    assert.match(appJs, /import\s*\{\s*renderEnterpriseSuitePanel\s*\}\s*from\s*'\.\/components\/enterprise-suite\.js'/);
+    assert.match(appJs, /tabId === 'enterprise-suite'/);
+    assert.match(appJs, /renderEnterpriseSuitePanel\(/);
+    assert.match(appJs, /onConfigureNewScan/);
+    assert.match(appJs, /opt-spa-crawl/);
+    assert.match(appJs, /opt-oast-mode/);
+    assert.match(appJs, /opt-oast-relay/);
+    assert.match(appJs, /\boastMode\b/);
+    assert.match(appJs, /\boastRelay\b/);
+  });
+
+  test('ui/enterprise-suite.css matches Security Scanner dark theme (mobile-first, zero !important, zero max-width media queries)', () => {
+    const css = fs.readFileSync(path.join(UI_DIR, 'enterprise-suite.css'), 'utf8');
+
+    assert.match(css, /#tab-enterprise-suite\s*\{/);
+    assert.match(css, /color-scheme:\s*dark\s*;/);
+
+    for (const token of [
+      '--es-bg:\\s*var\\(--bg-card',
+      '--es-surface:\\s*var\\(--bg-nav',
+      '--es-surface-2:\\s*var\\(--bg-subtle',
+      '--es-text:\\s*var\\(--text-main',
+      '--es-text-muted:\\s*var\\(--text-muted',
+      '--es-border:\\s*var\\(--border-default',
+      '--es-accent:\\s*var\\(--blue',
+      '--es-danger:\\s*var\\(--red',
+      '--es-success:\\s*var\\(--green',
+      '--es-warning:\\s*var\\(--yellow'
+    ]) {
+      assert.match(css, new RegExp(token, 'i'), `Missing dark-theme CSS token ${token}`);
+    }
+
+    assert.match(css, /\.es-quickstart\s*\{/);
+    assert.match(css, /\.es-howto\s*\{/);
+    assert.match(css, /\.es-rotation-bar\s*\{/);
+    assert.match(css, /@media\s*\(\s*min-width:\s*640px\s*\)/);
+    assert.match(css, /@media\s*\(\s*min-width:\s*1024px\s*\)/);
+    assert.match(css, /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)/);
+    assert.match(css, /:focus-visible/);
+    assert.match(css, /2px solid var\(--es-accent\)/);
+    assert.match(css, /\.es-table-wrap\s*\{[^}]*overflow-x:\s*auto/s);
+    assert.match(css, /min-height:\s*2\.75rem/);
+    assert.match(css, /clamp\(/);
+
+    assert.equal(/@media[^{]*max-width/i.test(css), false, 'Must have ZERO max-width media queries');
+    assert.equal(/!important/i.test(css), false, 'Must have ZERO !important declarations');
+  });
+
+  test('Tab 10 includes Quick Guide, How-to-Use guides (including Key Rotation & Findings Triage), and Docker env vars match', () => {
+    const js = fs.readFileSync(path.join(UI_COMPONENTS_DIR, 'enterprise-suite.js'), 'utf8');
+    const composeYml = fs.readFileSync(path.join(UI_DIR, '..', 'docker-compose.yml'), 'utf8');
+    const howToMatches = js.match(/class="es-howto"/g) || [];
+    assert.ok(howToMatches.length >= 10, `Expected >= 10 How-to-Use tool guides, found ${howToMatches.length}`);
+    assert.match(js, /class="es-quickstart"/);
+    assert.match(js, /SECSCAN_VAULT_KEY/);
+    assert.match(js, /SECSCAN_VAULT_PREVIOUS_KEYS/);
+    assert.match(js, /SECSCAN_AUTH_ENABLED/);
+    assert.match(composeYml, /SECSCAN_VAULT_KEY=/);
+    assert.match(composeYml, /SECSCAN_VAULT_PREVIOUS_KEYS=/);
+    assert.match(composeYml, /SECSCAN_AUTH_ENABLED=/);
+    assert.match(composeYml, /\.\/templates:\/app\/templates/);
+    assert.match(composeYml, /\.\/cve-labs:\/app\/cve-labs/);
+  });
+
+  test('ui/components/enterprise-suite.js removes competitor matrix, enforces CSP/XSS/secret hygiene, and wires Key Rotation, Triage & Load Latest Scan', async () => {
+    const js = fs.readFileSync(path.join(UI_COMPONENTS_DIR, 'enterprise-suite.js'), 'utf8');
+
+    // Competitor comparison table & marketing comparisons must be completely absent
+    assert.equal(/\bPROFESSIONAL_TOOLS_MATRIX\b/.test(js), false, 'PROFESSIONAL_TOOLS_MATRIX must be removed');
+    assert.equal(/\bCAPABILITY_DIMENSIONS\b/.test(js), false, 'CAPABILITY_DIMENSIONS must be removed');
+    assert.equal(/\bmergeBenchmarkTools\b/.test(js), false, 'mergeBenchmarkTools must be removed');
+    assert.equal(/\brenderComparisonMatrix\b/.test(js), false, 'renderComparisonMatrix must be removed');
+    assert.equal(/SecScan v2\.8 vs\. 10 Professional Security Tools/i.test(js), false, 'Competitor table heading must be removed');
+    assert.equal(/Invicti \/ Acunetix|Burp Suite Pro|Qualys WAS|Rapid7 InsightAppSec|Checkmarx DAST|Veracode DAST|StackHawk|OWASP ZAP/i.test(js), false, 'Competitor tool names must be removed from product UI');
+
+    assert.equal(/\sstyle\s*=/i.test(js), false, 'Must have zero inline style= attributes');
+    assert.equal(/\.style\b/.test(js), false, 'Must have zero element.style.* mutations');
+    assert.equal(/\s+on(?:click|change|input|submit|load|error|keydown|keyup|mouseover)\s*=/i.test(js), false, 'Must have zero inline on* handlers');
+    assert.equal(/\balert\s*\(/.test(js), false, 'Must not contain alert()');
+    assert.equal(/\bconfirm\s*\(/.test(js), false, 'Must not contain confirm()');
+    assert.equal(/\bprompt\s*\(/.test(js), false, 'Must not contain prompt()');
+    assert.equal(/\beval\s*\(/.test(js), false, 'Must not contain eval()');
+    assert.equal(/\bnew\s+Function\s*\(/.test(js), false, 'Must not contain new Function()');
+    assert.equal(/localStorage|sessionStorage/i.test(js), false, 'Must NEVER store tokens/secrets in localStorage or sessionStorage');
+
+    assert.equal(MAX_SBOM_CLIENT_BYTES, 2 * 1024 * 1024);
+    assert.equal(escapeEnterpriseHtml(null), '');
+    assert.equal(
+      escapeEnterpriseHtml('<img src=x onerror="alert(\'xss\' & 1)">'),
+      '&lt;img src=x onerror=&quot;alert(&#39;xss&#39; &amp; 1)&quot;&gt;'
+    );
+
+    assert.equal(isSafeExternalOrApiUrl('/api/reports/executive?format=html'), true);
+    assert.equal(isSafeExternalOrApiUrl('https://example.com/report'), true);
+    assert.equal(isSafeExternalOrApiUrl('javascript:alert(1)'), false);
+    assert.equal(isSafeExternalOrApiUrl('data:text/html,<script>alert(1)</script>'), false);
+    assert.equal(isSafeExternalOrApiUrl('file:///etc/passwd'), false);
+    assert.equal(isSafeExternalOrApiUrl('//evil.example.com'), false);
+
+    // Graceful null rootEl handling
+    await renderEnterpriseSuitePanel(null);
+
+    const prevFetch = globalThis.fetch;
+    const dispatchedRequests = [];
+    const makeMockEl = () => {
+      const listeners = new Map();
+      const attrs = new Map();
+      return {
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        checked: false,
+        disabled: false,
+        files: [],
+        className: '',
+        classList: {
+          add() {},
+          remove() {},
+          toggle() {}
+        },
+        setAttribute(k, v) { attrs.set(k, v); },
+        removeAttribute(k) { attrs.delete(k); },
+        getAttribute(k) { return attrs.get(k) || ''; },
+        addEventListener(evt, fn) {
+          if (!listeners.has(evt)) listeners.set(evt, []);
+          listeners.get(evt).push(fn);
+        },
+        async dispatchEvent(evt, extra = {}) {
+          const handlers = listeners.get(evt) || [];
+          for (const fn of handlers) {
+            await fn({ target: this, currentTarget: this, preventDefault() {}, ...extra });
+          }
+        },
+        querySelector() { return null; },
+        querySelectorAll() { return []; }
+      };
+    };
+
+    const roleMap = {
+      'labs-list-tbody': makeMockEl(),
+      'labs-loaded-pill': makeMockEl(),
+      'kpi-labs-count': makeMockEl(),
+      'header-auth-pill': makeMockEl(),
+      'auth-status-box': makeMockEl(),
+      'sbom-error': makeMockEl(),
+      'ci-error': makeMockEl(),
+      'issue-error': makeMockEl(),
+      'issue-results': makeMockEl(),
+      'vault-rotation-status': makeMockEl(),
+      'vault-feedback': makeMockEl(),
+      'vault-tbody': makeMockEl(),
+      'triage-feedback': makeMockEl(),
+      'triage-tbody': makeMockEl(),
+      'exec-results': makeMockEl()
+    };
+    const idMap = {
+      'es-sbom-file': makeMockEl(),
+      'es-sbom-json': makeMockEl(),
+      'es-ci-baseline': makeMockEl(),
+      'es-ci-current': makeMockEl(),
+      'es-issue-provider': Object.assign(makeMockEl(), { value: 'github' }),
+      'es-issue-project': Object.assign(makeMockEl(), { value: 'acme/web' }),
+      'es-issue-endpoint': makeMockEl(),
+      'es-issue-email': makeMockEl(),
+      'es-issue-token': Object.assign(makeMockEl(), { value: 'ghp_secret_token_value' }),
+      'es-issue-min-sev': Object.assign(makeMockEl(), { value: 'MEDIUM' }),
+      'es-issue-dry-run': Object.assign(makeMockEl(), { checked: true }),
+      'es-issue-findings': Object.assign(makeMockEl(), { value: '[]' }),
+      'es-triage-fingerprint': makeMockEl(),
+      'es-triage-check': Object.assign(makeMockEl(), { value: 'cors' }),
+      'es-triage-target': Object.assign(makeMockEl(), { value: 'https://app.example.com/api' }),
+      'es-triage-status': Object.assign(makeMockEl(), { value: 'accepted_risk' }),
+      'es-triage-reason': Object.assign(makeMockEl(), { value: 'Mitigated behind WAF' }),
+      'es-triage-expires': Object.assign(makeMockEl(), { value: '2027-01-15T12:30' })
+    };
+    const formMap = {
+      'issue-sync': makeMockEl(),
+      'findings-triage': makeMockEl()
+    };
+    const actionMap = {
+      'configure-p0-scan': makeMockEl(),
+      'ci-load-latest-scan': makeMockEl(),
+      'issues-load-latest-scan': makeMockEl(),
+      'vault-reencrypt': makeMockEl(),
+      'refresh-p3': makeMockEl()
+    };
+
+    const mockRoot = {
+      innerHTML: '',
+      querySelector(sel) {
+        const roleMatch = sel.match(/^\[data-es-role="([^"]+)"\]$/);
+        if (roleMatch && roleMap[roleMatch[1]]) return roleMap[roleMatch[1]];
+        const idMatch = sel.match(/^#([A-Za-z0-9_-]+)$/);
+        if (idMatch && idMap[idMatch[1]]) return idMap[idMatch[1]];
+        const formMatch = sel.match(/^\[data-es-form="([^"]+)"\]$/);
+        if (formMatch && formMap[formMatch[1]]) return formMap[formMatch[1]];
+        const actMatch = sel.match(/^\[data-es-action="([^"]+)"\]$/);
+        if (actMatch && actionMap[actMatch[1]]) return actionMap[actMatch[1]];
+        return makeMockEl();
+      },
+      querySelectorAll() {
+        return [];
+      }
+    };
+
+    let vaultRotated = false;
+    let triageRecords = [
+      {
+        tenantId: 'default',
+        fingerprint: 'trg_existing123456',
+        checkId: 'xss',
+        target: 'https://app.example.com/<script>alert(1)</script>',
+        status: 'false_positive',
+        reason: 'Encoded in JSON response <img src=x>',
+        expiresAt: null,
+        activeSuppression: true,
+        expired: false
+      }
+    ];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      dispatchedRequests.push({ url: urlStr, method: init.method || 'GET', body: init.body || null });
+
+      if (urlStr.includes('/api/cves/labs')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              labs: [
+                {
+                  cveId: 'CVE-2026-124827',
+                  ecosystem: 'django',
+                  checkId: 'cve-django-2026',
+                  cvssScore: 8.8,
+                  cwe: 'CWE-73',
+                  title: 'Django <script>alert(1)</script> Lab',
+                  loopbackBound: true,
+                  capDropAll: true,
+                  nonRootUser: true
+                }
+              ]
+            };
+          }
+        };
+      }
+      if (urlStr === '/api/history') {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              history: [
+                { id: 'scan-latest.json', targets: ['https://app.example.com'], timestamp: '2026-12-03T12:00:00Z' },
+                { id: 'scan-prev.json', targets: ['https://app.example.com'], timestamp: '2026-12-02T12:00:00Z' }
+              ]
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/history/scan-latest.json')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              record: {
+                results: [
+                  { checkId: 'cors', status: 'VULNERABLE', severity: 'HIGH', target: 'https://app.example.com/api' },
+                  { checkId: 'security-headers', status: 'SAFE', severity: 'INFO', target: 'https://app.example.com/' }
+                ]
+              }
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/history/scan-prev.json')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              record: {
+                results: [
+                  { checkId: 'exposed-env', status: 'VULNERABLE', severity: 'CRITICAL', target: 'https://app.example.com/.env' }
+                ]
+              }
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/issues/sync')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              provider: 'github',
+              dryRun: true,
+              created: [],
+              updated: [],
+              closed: [],
+              unchanged: [],
+              summary: { createdCount: 0, updatedCount: 0, closedCount: 0, unchangedCount: 0, errorCount: 0 }
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/vault/status')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              activeKeyId: 'abcd1234ef567890',
+              previousKeysCount: 1,
+              vault: {
+                currentKeyCount: vaultRotated ? 2 : 1,
+                staleKeyCount: vaultRotated ? 0 : 1,
+                totalSecrets: 2,
+                canRetirePreviousKeys: vaultRotated
+              },
+              systemVariables: {
+                currentKeyCount: vaultRotated ? 3 : 2,
+                staleKeyCount: vaultRotated ? 0 : 1,
+                totalVariables: 3
+              },
+              canRetirePreviousKeys: vaultRotated
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/vault/reencrypt')) {
+        vaultRotated = true;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              activeKeyId: 'abcd1234ef567890',
+              vault: { rotatedCount: 1, alreadyCurrentCount: 1, failedCount: 0 },
+              systemVariables: { rotatedCount: 1, alreadyCurrentCount: 2, failedCount: 0 },
+              failedCount: 0,
+              canRetirePreviousKeys: true
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/vault/secrets')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              tenantId: 'default',
+              secrets: [
+                {
+                  name: 'legacy_token',
+                  maskedPreview: 'gh****99',
+                  keyId: vaultRotated ? 'abcd1234ef567890' : '0000oldkey111111',
+                  needsRotation: !vaultRotated,
+                  updatedAt: '2026-12-03T10:00:00Z'
+                }
+              ]
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/findings/triage') && init.method === 'DELETE') {
+        const fpParam = new URL(urlStr, 'http://127.0.0.1').searchParams.get('fingerprint');
+        triageRecords = triageRecords.filter(r => r.fingerprint !== fpParam);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { deleted: true, fingerprint: fpParam };
+          }
+        };
+      }
+      if (urlStr.includes('/api/findings/triage') && init.method === 'POST') {
+        const parsedBody = JSON.parse(init.body || '{}');
+        const created = {
+          tenantId: parsedBody.tenantId || 'default',
+          fingerprint: 'trg_newcreated999999',
+          checkId: parsedBody.checkId || null,
+          target: parsedBody.target || null,
+          status: parsedBody.status,
+          reason: parsedBody.reason,
+          expiresAt: parsedBody.expiresAt || null,
+          activeSuppression: parsedBody.status === 'accepted_risk' || parsedBody.status === 'false_positive',
+          expired: false
+        };
+        triageRecords = [created, ...triageRecords];
+        return {
+          ok: true,
+          status: 201,
+          async json() {
+            return { record: created };
+          }
+        };
+      }
+      if (urlStr.includes('/api/findings/triage')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { tenantId: 'default', records: triageRecords };
+          }
+        };
+      }
+      if (urlStr.includes('/api/reports/executive')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              latestGrade: 'B',
+              latestRiskScore: 18,
+              riskTrend: 'IMPROVING',
+              totalScans: 4,
+              uniqueTargets: 1,
+              slaCompliancePct: 100,
+              slaBreaches: [],
+              overallMttrHours: 4.5,
+              resolvedCount: 2,
+              openFindingsCount: 1,
+              acceptedRiskCount: 1,
+              falsePositiveSuppressedCount: 2,
+              complianceReadiness: { overallReadinessPct: 92, frameworks: [] }
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/runners')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { runners: [], jobs: [] };
+          }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { authenticated: false, mode: 'local-single-user' };
+        }
+      };
+    };
+
+    // Wire triage-tbody querySelectorAll to parse rendered [data-es-triage-delete] buttons
+    roleMap['triage-tbody'].querySelectorAll = sel => {
+      if (sel !== '[data-es-triage-delete]') return [];
+      const btns = [];
+      const re = /data-es-triage-delete="([^"]+)"/g;
+      let m;
+      while ((m = re.exec(roleMap['triage-tbody'].innerHTML)) !== null) {
+        const b = makeMockEl();
+        b.setAttribute('data-es-triage-delete', m[1]);
+        btns.push(b);
+      }
+      roleMap['triage-tbody']._deleteButtons = btns;
+      return btns;
+    };
+
+    let configureCalled = false;
+    try {
+      await renderEnterpriseSuitePanel(mockRoot, {
+        onConfigureNewScan: () => { configureCalled = true; }
+      });
+      assert.equal(/\sstyle\s*=/i.test(mockRoot.innerHTML), false);
+      assert.equal(/\s+on[a-z]+\s*=/i.test(mockRoot.innerHTML), false);
+      assert.match(mockRoot.innerHTML, /132 CVEs/);
+      assert.match(mockRoot.innerHTML, /36 Django \/ 33 2026/);
+      assert.match(mockRoot.innerHTML, /11 Tri-State Labs/);
+      assert.match(mockRoot.innerHTML, /86 Checks/);
+      assert.match(mockRoot.innerHTML, /🧪 CVE Verification Labs/);
+      assert.match(mockRoot.innerHTML, /SECSCAN_VAULT_PREVIOUS_KEYS/);
+      assert.match(mockRoot.innerHTML, /data-es-action="vault-reencrypt"/);
+      assert.match(mockRoot.innerHTML, /data-es-form="findings-triage"/);
+      assert.match(mockRoot.innerHTML, /data-es-action="ci-load-latest-scan"/);
+      assert.match(mockRoot.innerHTML, /data-es-action="issues-load-latest-scan"/);
+      assert.match(mockRoot.innerHTML, /id="es-issue-dry-run" checked/);
+      assert.match(mockRoot.innerHTML, /type="password"[^>]*autocomplete="off"/);
+      assert.match(mockRoot.innerHTML, /href="\/api\/reports\/executive\?format=html"[^>]*target="_blank"[^>]*rel="noopener noreferrer"/);
+
+      assert.match(roleMap['labs-list-tbody'].innerHTML, /CVE-2026-124827/);
+      assert.equal(roleMap['labs-list-tbody'].innerHTML.includes('<script>alert(1)</script>'), false);
+      assert.match(roleMap['labs-list-tbody'].innerHTML, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+      // P0 1-click navigation callback
+      await actionMap['configure-p0-scan'].dispatchEvent('click');
+      assert.equal(configureCalled, true);
+
+      // P1 SBOM 2 MiB size guard rejects oversized file before reading .text()
+      let sbomTextCalled = false;
+      idMap['es-sbom-file'].value = 'C:\\fakepath\\huge-sbom.json';
+      idMap['es-sbom-file'].files = [{
+        size: MAX_SBOM_CLIENT_BYTES + 1,
+        async text() {
+          sbomTextCalled = true;
+          return '{}';
+        }
+      }];
+      await idMap['es-sbom-file'].dispatchEvent('change');
+      assert.equal(sbomTextCalled, false);
+      assert.equal(idMap['es-sbom-file'].value, '');
+      assert.match(roleMap['sbom-error'].textContent, /2 MiB/);
+
+      // P1 CI Gate: Load From Latest Scan populates Current & Baseline from /api/history
+      await actionMap['ci-load-latest-scan'].dispatchEvent('click');
+      const loadedCiCurrent = JSON.parse(idMap['es-ci-current'].value);
+      const loadedCiBaseline = JSON.parse(idMap['es-ci-baseline'].value);
+      assert.equal(loadedCiCurrent.length, 2);
+      assert.equal(loadedCiCurrent[0].checkId, 'cors');
+      assert.equal(loadedCiBaseline.length, 1);
+      assert.equal(loadedCiBaseline[0].checkId, 'exposed-env');
+
+      // P2 Issue Sync: Load From Latest Scan filters to actionable findings only
+      await actionMap['issues-load-latest-scan'].dispatchEvent('click');
+      const loadedIssueFindings = JSON.parse(idMap['es-issue-findings'].value);
+      assert.equal(loadedIssueFindings.length, 1);
+      assert.equal(loadedIssueFindings[0].checkId, 'cors');
+
+      // P2 Issue Sync submits dryRun: true by default and immediately clears password field
+      await formMap['issue-sync'].dispatchEvent('submit');
+      assert.equal(idMap['es-issue-token'].value, '', 'Tracker token input must be cleared immediately on submit');
+      const syncCall = dispatchedRequests.find(r => r.url === '/api/issues/sync');
+      assert.ok(syncCall, 'Expected POST /api/issues/sync call');
+      assert.equal(JSON.parse(syncCall.body).dryRun, true);
+
+      // Enterprise Ops: Refresh loads Vault Key Rotation Status, Triage rules, and Exec Report pills
+      await actionMap['refresh-p3'].dispatchEvent('click');
+      assert.match(roleMap['vault-rotation-status'].innerHTML, /abcd1234ef567890/);
+      assert.match(roleMap['vault-rotation-status'].innerHTML, /Stale Keys Need Re-Encryption/);
+      assert.match(roleMap['vault-tbody'].innerHTML, /Needs Rotation/);
+      assert.match(roleMap['triage-tbody'].innerHTML, /trg_existing123456/);
+      assert.equal(roleMap['triage-tbody'].innerHTML.includes('<script>alert(1)</script>'), false);
+      assert.match(roleMap['triage-tbody'].innerHTML, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+      assert.match(roleMap['exec-results'].innerHTML, /Accepted Risk: 1/);
+      assert.match(roleMap['exec-results'].innerHTML, /False Positive Suppressed: 2/);
+
+      // Clicking Re-Encrypt All calls POST /api/vault/reencrypt and transitions to Ready to Retire
+      await actionMap['vault-reencrypt'].dispatchEvent('click');
+      const reencryptCall = dispatchedRequests.find(r => r.url === '/api/vault/reencrypt');
+      assert.ok(reencryptCall, 'Expected POST /api/vault/reencrypt call');
+      assert.match(roleMap['vault-rotation-status'].innerHTML, /Ready to Retire Previous Keys/);
+      assert.match(roleMap['vault-tbody'].innerHTML, /Current/);
+
+      // Triage validation rejects accepted_risk without >= 3 char reason before sending POST
+      const prevReason = idMap['es-triage-reason'].value;
+      idMap['es-triage-reason'].value = 'no';
+      await formMap['findings-triage'].dispatchEvent('submit');
+      assert.equal(dispatchedRequests.some(r => r.url === '/api/findings/triage' && r.method === 'POST'), false);
+      assert.match(roleMap['triage-feedback'].textContent, /min 3 characters/i);
+      idMap['es-triage-reason'].value = prevReason;
+
+      // Submitting Findings Triage form posts ISO-8601 expiry and updates table
+      await formMap['findings-triage'].dispatchEvent('submit');
+      const triagePost = dispatchedRequests.find(r => r.url === '/api/findings/triage' && r.method === 'POST');
+      assert.ok(triagePost, 'Expected POST /api/findings/triage call');
+      const triagePayload = JSON.parse(triagePost.body);
+      assert.equal(triagePayload.status, 'accepted_risk');
+      assert.equal(triagePayload.reason, 'Mitigated behind WAF');
+      assert.match(triagePayload.expiresAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      assert.match(roleMap['triage-tbody'].innerHTML, /trg_newcreated999999/);
+
+      // Clicking Delete on a triage row calls DELETE /api/findings/triage and removes row
+      const delBtns = roleMap['triage-tbody']._deleteButtons || [];
+      assert.ok(delBtns.length >= 1, 'Expected rendered triage delete button');
+      await delBtns[0].dispatchEvent('click');
+      const triageDelete = dispatchedRequests.find(r => r.url.startsWith('/api/findings/triage?') && r.method === 'DELETE');
+      assert.ok(triageDelete, 'Expected DELETE /api/findings/triage call');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  test('FINDING-4: .es-subnav implements WAI-ARIA roving tabindex and ArrowRight/ArrowLeft/Home/End navigation', async () => {
+    const prevFetch = globalThis.fetch;
+    const prevDocument = globalThis.document;
+
+    const mockDocument = { activeElement: null };
+
+    const makeSubtabEl = (initialClasses = [], initialAttrs = {}) => {
+      const classes = new Set(initialClasses);
+      const attrs = new Map(Object.entries(initialAttrs));
+      const listeners = new Map();
+      return {
+        classList: {
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+          contains(c) { return classes.has(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (classes.has(c)) { classes.delete(c); return false; }
+              classes.add(c); return true;
+            }
+            if (force) classes.add(c);
+            else classes.delete(c);
+            return !!force;
+          }
+        },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        removeAttribute(k) { attrs.delete(k); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        focus() { mockDocument.activeElement = this; },
+        addEventListener(evt, fn) {
+          if (!listeners.has(evt)) listeners.set(evt, []);
+          listeners.get(evt).push(fn);
+        },
+        async dispatchEvent(evt, eventObj = {}) {
+          const handlers = listeners.get(evt) || [];
+          for (const fn of handlers) {
+            await fn(eventObj);
+          }
+        },
+        querySelector() { return null; },
+        querySelectorAll() { return []; }
+      };
+    };
+
+    let subNavEl = makeSubtabEl(['es-subnav']);
+    let subTabButtons = [];
+    const subPanels = new Map();
+    const fallbackEl = makeSubtabEl();
+    let renderedHtml = '';
+
+    const mockRoot = {
+      get innerHTML() {
+        return renderedHtml;
+      },
+      set innerHTML(html) {
+        renderedHtml = String(html);
+        subNavEl = makeSubtabEl(['es-subnav']);
+        subTabButtons = [];
+        subPanels.clear();
+
+        const btnRegex = /<button\b([^>]*)>/gi;
+        let btnMatch;
+        while ((btnMatch = btnRegex.exec(renderedHtml)) !== null) {
+          const attrText = btnMatch[1];
+          if (!/es-subnav-btn/.test(attrText)) continue;
+          const attrs = {};
+          const attrRegex = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+          let aMatch;
+          while ((aMatch = attrRegex.exec(attrText)) !== null) {
+            attrs[aMatch[1]] = aMatch[2];
+          }
+          const classes = (attrs.class || '').split(/\s+/).filter(Boolean);
+          subTabButtons.push(makeSubtabEl(classes, attrs));
+        }
+
+        const panelRegex = /<section\b([^>]*)>/gi;
+        let pMatch;
+        while ((pMatch = panelRegex.exec(renderedHtml)) !== null) {
+          const attrText = pMatch[1];
+          const idMatch = attrText.match(/id="(es-subpanel-[^"]+)"/);
+          if (!idMatch) continue;
+          const classMatch = attrText.match(/class="([^"]*)"/);
+          const classes = (classMatch ? classMatch[1] : '').split(/\s+/).filter(Boolean);
+          subPanels.set(idMatch[1], makeSubtabEl(classes, { id: idMatch[1] }));
+        }
+      },
+      querySelector(sel) {
+        if (sel === '.es-subnav') return subNavEl;
+        const idMatch = sel.match(/^#(es-subpanel-[A-Za-z0-9_-]+)$/);
+        if (idMatch && subPanels.has(idMatch[1])) return subPanels.get(idMatch[1]);
+        return fallbackEl;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-es-subtab]') return subTabButtons;
+        return [];
+      }
+    };
+
+    globalThis.document = mockDocument;
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {};
+      }
+    });
+
+    try {
+      await renderEnterpriseSuitePanel(mockRoot);
+
+      assert.equal(subTabButtons.length, 5, 'Expected 5 .es-subnav-btn tabs');
+      assert.equal(subPanels.size, 5, 'Expected 5 #es-subpanel-* panels');
+
+      const expectedIds = [
+        'labs',
+        'p0-discovery',
+        'p1-sbom-ci',
+        'p2-templates-sync',
+        'p3-enterprise'
+      ];
+
+      const assertActiveIndex = activeIdx => {
+        subTabButtons.forEach((btn, idx) => {
+          const id = expectedIds[idx];
+          const isExpected = idx === activeIdx;
+          assert.equal(btn.getAttribute('data-es-subtab'), id);
+          assert.equal(btn.getAttribute('tabindex'), isExpected ? '0' : '-1', `Tab ${id} tabindex mismatch`);
+          assert.equal(btn.getAttribute('aria-selected'), isExpected ? 'true' : 'false', `Tab ${id} aria-selected mismatch`);
+          assert.equal(btn.classList.contains('is-active'), isExpected, `Tab ${id} is-active mismatch`);
+
+          const panel = subPanels.get(`es-subpanel-${id}`);
+          assert.ok(panel, `Missing panel #es-subpanel-${id}`);
+          assert.equal(panel.classList.contains('es-hidden'), !isExpected, `Panel ${id} visibility mismatch`);
+        });
+      };
+
+      // Initial render: first tab tabindex="0", other 4 tabindex="-1"
+      assertActiveIndex(0);
+
+      // Focus first tab and exercise ArrowRight, ArrowLeft (incl. wrap), End, Home
+      subTabButtons[0].focus();
+
+      const pressKey = async key => {
+        let prevented = false;
+        await subNavEl.dispatchEvent('keydown', {
+          key,
+          target: mockDocument.activeElement,
+          preventDefault() { prevented = true; }
+        });
+        assert.equal(prevented, true, `Expected preventDefault() on ${key}`);
+      };
+
+      await pressKey('ArrowRight');
+      assertActiveIndex(1);
+      assert.equal(mockDocument.activeElement, subTabButtons[1]);
+
+      await pressKey('ArrowLeft');
+      assertActiveIndex(0);
+      assert.equal(mockDocument.activeElement, subTabButtons[0]);
+
+      // Wrap-around left from first -> last
+      await pressKey('ArrowLeft');
+      assertActiveIndex(4);
+      assert.equal(mockDocument.activeElement, subTabButtons[4]);
+
+      // Wrap-around right from last -> first
+      await pressKey('ArrowRight');
+      assertActiveIndex(0);
+      assert.equal(mockDocument.activeElement, subTabButtons[0]);
+
+      // End -> last
+      await pressKey('End');
+      assertActiveIndex(4);
+      assert.equal(mockDocument.activeElement, subTabButtons[4]);
+
+      // Home -> first
+      await pressKey('Home');
+      assertActiveIndex(0);
+      assert.equal(mockDocument.activeElement, subTabButtons[0]);
+
+      // Flush fire-and-forget P3 refresh microtasks before restoring globalThis.fetch
+      await new Promise(resolve => setTimeout(resolve, 10));
+    } finally {
+      globalThis.fetch = prevFetch;
       globalThis.document = prevDocument;
     }
   });

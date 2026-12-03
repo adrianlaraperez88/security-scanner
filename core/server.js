@@ -8,7 +8,7 @@ import pLimit from 'p-limit';
 import { getScanners } from './registry.js';
 import { PRESETS, getCheckInfo, getCheckMeta, scaffoldCheck } from './catalog.js';
 import { PROFILES, DEVICE_PROFILE_ALIASES, getProfileChecks, selectScannersForStack, ACTIVE_FUZZING_CHECKS } from './profiles.js';
-import { validateTargets, resolveAndValidateTarget, normalizeTargetInput, resolveBareIpTargets } from './validator.js';
+import { validateTargets, validateTargetUrl, resolveAndValidateTarget, normalizeTargetInput, resolveBareIpTargets } from './validator.js';
 import { listHistory, loadHistoryById, diffScans, saveHistory } from './history.js';
 import { generateHtmlReport, groupFindings, sanitizeApiCommunication } from './html-report.js';
 import { saveAutoReports, generateReport, generateMarkdownReport, generateCsvReport, generateSarifReport, summarizeCveAudit, mergeApiCommunication } from './report.js';
@@ -95,8 +95,17 @@ import {
   AuthRbacStore,
   AuthRbacError,
   SecretVault,
-  createAuthMiddleware
+  createAuthMiddleware,
+  parseVaultPreviousKeys,
+  reencryptPersistedSystemVariablesFile
 } from './auth-rbac.js';
+import {
+  FindingsTriageStore,
+  TriageValidationError,
+  TRIAGE_STATUSES,
+  SUPPRESSING_STATUSES,
+  computeTriageFingerprint
+} from './findings-triage.js';
 import {
   RunnerJobBroker,
   RunnerAgentError,
@@ -130,7 +139,19 @@ import {
   computeExecutiveMetrics,
   renderExecutiveHtmlReport
 } from './executive-report.js';
-import { redactSecretsInText } from './ai-advisor.js';
+import { redactSecretsInText, redactEndpointQuery } from './ai-advisor.js';
+import { OastProviderManager, resolveAutoOastMode } from './oast-server.js';
+import { crawlSpaWithBrowser } from './spa-crawler.js';
+
+export const OAST_SCAN_MODES = Object.freeze([
+  'auto',
+  'off',
+  'local-http',
+  'local-dns-http',
+  'interactsh',
+  'remote-relay'
+]);
+const OAST_SCAN_MODES_SET = new Set(OAST_SCAN_MODES);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -336,17 +357,23 @@ function storeSystemVariables(systemVarsMap, incomingVars, { replaceAll = false 
     let nextVal = item.value;
     let nextCategory = item.category;
     let nextDescription = item.description;
+    let preservedUndecryptableEnvelope = null;
+    let preservedExistingSecret = false;
+    const isSecretPlaceholder = nextVal === '[SECRET]' || nextVal === '[REDACTED]';
     if (prev) {
       const prevHasRealValue = Boolean(
         prev.value && prev.value !== '[SECRET]' && prev.value !== '[REDACTED]'
       );
-      if (
-        prevHasRealValue &&
-        (nextVal === '[SECRET]' ||
-          nextVal === '[REDACTED]' ||
-          (nextVal === '' && (item.isSecret || prev.isSecret) && item.keepExistingSecret !== false))
-      ) {
+      const isKeepingExistingSecret =
+        isSecretPlaceholder ||
+        (nextVal === '' && (item.isSecret || prev.isSecret) && item.keepExistingSecret !== false);
+      if (prevHasRealValue && isKeepingExistingSecret) {
         nextVal = prev.value;
+        preservedExistingSecret = true;
+      } else if (prev._undecryptableEnvelope && isKeepingExistingSecret) {
+        nextVal = '';
+        preservedUndecryptableEnvelope = prev._undecryptableEnvelope;
+        preservedExistingSecret = true;
       }
       if (!nextDescription && prev.description) {
         nextDescription = prev.description;
@@ -355,11 +382,18 @@ function storeSystemVariables(systemVarsMap, incomingVars, { replaceAll = false 
         nextCategory = prev.category;
       }
     }
+    const nextIsSecret = Boolean(
+      item.isSecret ||
+      SECRET_SYSTEM_VAR_CATEGORIES.has(nextCategory) ||
+      (prev && prev.isSecret === true && (preservedExistingSecret || isSecretPlaceholder || nextVal === ''))
+    );
     const mergedItem = {
       ...item,
       value: nextVal,
+      isSecret: nextIsSecret,
       category: nextCategory,
-      description: nextDescription
+      description: nextDescription,
+      ...(preservedUndecryptableEnvelope ? { _undecryptableEnvelope: preservedUndecryptableEnvelope } : {})
     };
     if (systemVarsMap.has(mergedItem.name)) {
       systemVarsMap.delete(mergedItem.name);
@@ -374,25 +408,106 @@ function storeSystemVariables(systemVarsMap, incomingVars, { replaceAll = false 
   return Array.from(systemVarsMap.values());
 }
 
-function writeJsonFileSecure(filePath, data) {
+const MAX_JSON_STORAGE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Validates that a JSON storage file (and its parent directory) is not a symlink,
+ * is a regular file when present, and does not exceed `maxBytes`.
+ */
+export function assertSafeJsonStorageFile(filePath, { maxBytes = MAX_JSON_STORAGE_BYTES, allowMissing = true } = {}) {
+  if (typeof filePath !== 'string' || !filePath.trim() || filePath.includes('\u0000')) {
+    const err = new Error('Invalid JSON storage file path');
+    err.code = 'INVALID_STORAGE_PATH';
+    err.statusCode = 400;
+    throw err;
+  }
+  const resolvedPath = path.resolve(filePath);
+  const parentDir = path.dirname(resolvedPath);
+
+  let dirStat = null;
   try {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    dirStat = fs.lstatSync(parentDir);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      throw err;
     }
-    const payload = JSON.stringify(data, null, 2);
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  }
+  if (dirStat) {
+    if (typeof dirStat.isSymbolicLink === 'function' && dirStat.isSymbolicLink()) {
+      const err = new Error(`Storage directory must not be a symbolic link: ${parentDir}`);
+      err.code = 'SYMLINK_BLOCKED';
+      err.statusCode = 403;
+      throw err;
+    }
+    if (typeof dirStat.isDirectory === 'function' && !dirStat.isDirectory()) {
+      const err = new Error(`Storage parent path is not a directory: ${parentDir}`);
+      err.code = 'INVALID_STORAGE_PATH';
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  let fileStat = null;
+  try {
+    fileStat = fs.lstatSync(resolvedPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' && allowMissing) {
+      return null;
+    }
+    if (err?.code === 'ENOENT') {
+      err.statusCode = 404;
+    }
+    throw err;
+  }
+
+  if (typeof fileStat.isSymbolicLink === 'function' && fileStat.isSymbolicLink()) {
+    const err = new Error(`Storage file must not be a symbolic link: ${resolvedPath}`);
+    err.code = 'SYMLINK_BLOCKED';
+    err.statusCode = 403;
+    throw err;
+  }
+  if (typeof fileStat.isFile === 'function' && !fileStat.isFile()) {
+    const err = new Error(`Storage path is not a regular file: ${resolvedPath}`);
+    err.code = 'INVALID_STORAGE_PATH';
+    err.statusCode = 400;
+    throw err;
+  }
+  if (Number.isFinite(maxBytes) && Number(fileStat.size) > maxBytes) {
+    const err = new Error(`Storage file exceeds maximum size of ${maxBytes} bytes: ${resolvedPath}`);
+    err.code = 'STORAGE_TOO_LARGE';
+    err.statusCode = 413;
+    throw err;
+  }
+
+  return fileStat;
+}
+
+/**
+ * Atomically writes JSON to `filePath` with `0o600` permissions after verifying
+ * neither parent directory nor target path is a symlink.
+ */
+export function writeJsonFileSecure(filePath, data) {
+  assertSafeJsonStorageFile(filePath, { allowMissing: true });
+  const resolvedPath = path.resolve(filePath);
+  const dir = path.dirname(resolvedPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const payload = JSON.stringify(data, null, 2);
+  const tmpPath = `${resolvedPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     try {
-      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmpPath, filePath);
-    } catch {
-      try {
-        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      } catch {}
-      fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
-    }
-  } catch {
-    // Non-fatal persistence error
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {}
+    fs.renameSync(tmpPath, resolvedPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {}
+    throw err;
   }
 }
 
@@ -430,54 +545,274 @@ function savePersistedSequences(historyDir, sequenceMap) {
   writeJsonFileSecure(filePath, list);
 }
 
-function loadPersistedSystemVariables(historyDir, systemVarsMap = null) {
+const SECRET_SYSTEM_VAR_CATEGORIES = new Set(['password', 'token', 'otp_seed']);
+const FORBIDDEN_SYSTEM_VAR_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function extractSystemVarEntriesFromParsed(raw) {
+  if (Array.isArray(raw)) {
+    return raw;
+  }
+  if (raw && typeof raw === 'object' && Array.isArray(raw.variables)) {
+    return raw.variables;
+  }
+  if (raw && typeof raw === 'object') {
+    const entries = [];
+    for (const [k, v] of Object.entries(raw)) {
+      if (FORBIDDEN_SYSTEM_VAR_KEYS.has(k)) continue;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        entries.push({ name: v.name || k, ...v });
+      } else {
+        entries.push({ name: k, value: v });
+      }
+    }
+    return entries;
+  }
+  return [];
+}
+
+export function loadPersistedSystemVariables(historyDir, systemVarsMap = null, { secretVault = null } = {}) {
+  const filePath = path.join(historyDir, 'system-variables.json');
+  const fileStat = assertSafeJsonStorageFile(filePath, { allowMissing: true });
+  if (!fileStat) return [];
+
   try {
-    const filePath = path.join(historyDir, 'system-variables.json');
-    if (!fs.existsSync(filePath)) return [];
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    const list = Array.isArray(raw)
-      ? raw
-      : (raw && Array.isArray(raw.variables) ? raw.variables : raw);
+    const rawText = fs.readFileSync(filePath, 'utf8');
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_JSON_STORAGE_BYTES) {
+      const err = new Error(`Storage file exceeds maximum size of ${MAX_JSON_STORAGE_BYTES} bytes: ${filePath}`);
+      err.code = 'STORAGE_TOO_LARGE';
+      err.statusCode = 413;
+      throw err;
+    }
+    if (!rawText.trim()) return [];
+    const raw = JSON.parse(rawText);
+    const list = extractSystemVarEntriesFromParsed(raw);
     const normalizedAll = [];
-    if (Array.isArray(list)) {
-      for (const item of list) {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-        const tid = normalizeTenantId(item.tenantId);
-        const normList = normalizeSystemVariables([item]);
-        for (const nv of normList) {
-          normalizedAll.push({ ...nv, tenantId: tid });
-        }
-        if (systemVarsMap && normList.length > 0) {
-          storeTenantSystemVariables(systemVarsMap, tid, [item]);
+    for (const item of list) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const varName = typeof item.name === 'string' ? item.name.trim() : '';
+      if (!varName || FORBIDDEN_SYSTEM_VAR_KEYS.has(varName)) continue;
+      const tid = normalizeTenantId(item.tenantId);
+
+      let workingItem = { ...item, name: varName };
+      let undecryptableEnvelope = null;
+
+      if (item.encryptedValue && typeof item.encryptedValue === 'object' && !Array.isArray(item.encryptedValue)) {
+        if (secretVault) {
+          try {
+            const decrypted = secretVault.decryptSecret(item.encryptedValue, `sysvar:${tid}:${varName}`);
+            workingItem = {
+              ...workingItem,
+              value: decrypted,
+              isSecret: true
+            };
+          } catch {
+            // Preserve entry metadata + ciphertext envelope without crashing server startup
+            undecryptableEnvelope = item.encryptedValue;
+            workingItem = {
+              ...workingItem,
+              value: '',
+              isSecret: true
+            };
+          }
+        } else {
+          undecryptableEnvelope = item.encryptedValue;
+          workingItem = {
+            ...workingItem,
+            value: '',
+            isSecret: true
+          };
         }
       }
-      return normalizedAll;
+
+      const normList = normalizeSystemVariables([workingItem]);
+      for (const nv of normList) {
+        normalizedAll.push({
+          ...nv,
+          tenantId: tid,
+          ...(undecryptableEnvelope ? { _undecryptableEnvelope: undecryptableEnvelope } : {})
+        });
+      }
+      if (systemVarsMap && normList.length > 0) {
+        storeTenantSystemVariables(systemVarsMap, tid, [workingItem]);
+        const storedEntry = systemVarsMap.get(systemVarRegistryKey(tid, normList[0].name));
+        if (storedEntry) {
+          if (undecryptableEnvelope) {
+            storedEntry._undecryptableEnvelope = undecryptableEnvelope;
+          } else if ('_undecryptableEnvelope' in storedEntry) {
+            delete storedEntry._undecryptableEnvelope;
+          }
+        }
+      }
     }
-    const normalized = normalizeSystemVariables(list);
-    if (systemVarsMap) {
-      storeTenantSystemVariables(systemVarsMap, 'default', normalized);
+    return normalizedAll;
+  } catch (err) {
+    if (err?.code === 'SYMLINK_BLOCKED' || err?.code === 'STORAGE_TOO_LARGE' || err?.code === 'INVALID_STORAGE_PATH') {
+      throw err;
     }
-    return normalized;
-  } catch {
     return [];
   }
 }
 
-function savePersistedSystemVariables(historyDir, systemVarsMap) {
+function savePersistedSystemVariables(historyDir, systemVarsMap, { secretVault = null } = {}) {
   if (!historyDir || !systemVarsMap) return;
   const filePath = path.join(historyDir, 'system-variables.json');
   const list = [];
   for (const v of systemVarsMap.values()) {
     if (!v || !v.name) continue;
+    const tid = normalizeTenantId(v.tenantId);
     const [exported] = exportSystemVariables([v], { includeSecrets: true });
-    if (exported) {
+    if (!exported) continue;
+
+    const hasPlaintextValue =
+      typeof exported.value === 'string' &&
+      exported.value.length > 0 &&
+      exported.value !== '[SECRET]' &&
+      exported.value !== '[REDACTED]';
+    const isSecretVar =
+      exported.isSecret === true ||
+      SECRET_SYSTEM_VAR_CATEGORIES.has(exported.category);
+
+    if (v._undecryptableEnvelope && !hasPlaintextValue) {
       list.push({
         ...exported,
-        tenantId: normalizeTenantId(v.tenantId)
+        value: '',
+        isSecret: true,
+        hasValue: true,
+        encryptedValue: v._undecryptableEnvelope,
+        tenantId: tid
       });
+      continue;
     }
+
+    if (secretVault && isSecretVar && hasPlaintextValue) {
+      const envelope = secretVault.encryptSecret(exported.value, `sysvar:${tid}:${exported.name}`);
+      list.push({
+        ...exported,
+        value: '',
+        encryptedValue: envelope,
+        tenantId: tid
+      });
+      continue;
+    }
+
+    list.push({
+      ...exported,
+      tenantId: tid
+    });
   }
   writeJsonFileSecure(filePath, list);
+}
+
+/**
+ * Inspects persisted `system-variables.json` (or live `systemVariables` map in memory mode)
+ * for counts of encrypted, plaintext-secret, stale, and undecryptable variables.
+ */
+export function inspectSystemVariablesRotationStatus(
+  historyDir,
+  vault,
+  tenantId = null,
+  systemVarsMap = null,
+  useInMemory = false
+) {
+  const cleanTenant = tenantId !== null && tenantId !== undefined ? normalizeTenantId(tenantId) : null;
+  const entries = [];
+  let source = 'memory';
+  const filePath = (!useInMemory && historyDir) ? path.join(historyDir, 'system-variables.json') : null;
+  const fileStat = filePath ? assertSafeJsonStorageFile(filePath, { allowMissing: true }) : null;
+
+  if (fileStat) {
+    source = 'disk';
+    try {
+      const rawText = fs.readFileSync(filePath, 'utf8');
+      if (Buffer.byteLength(rawText, 'utf8') > MAX_JSON_STORAGE_BYTES) {
+        const err = new Error(`Storage file exceeds maximum size of ${MAX_JSON_STORAGE_BYTES} bytes: ${filePath}`);
+        err.code = 'STORAGE_TOO_LARGE';
+        err.statusCode = 413;
+        throw err;
+      }
+      if (rawText.trim()) {
+        entries.push(...extractSystemVarEntriesFromParsed(JSON.parse(rawText)));
+      }
+    } catch (err) {
+      if (err?.code === 'SYMLINK_BLOCKED' || err?.code === 'STORAGE_TOO_LARGE' || err?.code === 'INVALID_STORAGE_PATH') {
+        throw err;
+      }
+      // Non-fatal inspection fallback
+    }
+  } else if (systemVarsMap && typeof systemVarsMap.values === 'function') {
+    for (const v of systemVarsMap.values()) {
+      if (v && typeof v === 'object') {
+        entries.push(v);
+      }
+    }
+  }
+
+  let totalVariables = 0;
+  let encryptedCount = 0;
+  let currentKeyCount = 0;
+  let staleCount = 0;
+  let undecryptableCount = 0;
+  let plaintextSecretCount = 0;
+  let nonSecretCount = 0;
+
+  for (const item of entries) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const varName = typeof item.name === 'string' ? item.name.trim() : '';
+    if (!varName || FORBIDDEN_SYSTEM_VAR_KEYS.has(varName)) continue;
+    const tid = normalizeTenantId(item.tenantId);
+    if (cleanTenant !== null && tid !== cleanTenant) continue;
+
+    totalVariables += 1;
+    const category = String(item.category || 'custom').trim().toLowerCase();
+    const isSecretVar = Boolean(item.isSecret) || SECRET_SYSTEM_VAR_CATEGORIES.has(category);
+    const envelope =
+      (item.encryptedValue && typeof item.encryptedValue === 'object' && !Array.isArray(item.encryptedValue))
+        ? item.encryptedValue
+        : (item._undecryptableEnvelope && typeof item._undecryptableEnvelope === 'object' && !Array.isArray(item._undecryptableEnvelope)
+            ? item._undecryptableEnvelope
+            : null);
+
+    if (envelope) {
+      encryptedCount += 1;
+      if (vault && typeof vault.needsReencryption === 'function') {
+        if (!vault.needsReencryption(envelope)) {
+          currentKeyCount += 1;
+        } else {
+          staleCount += 1;
+          try {
+            vault.decryptSecret(envelope, `sysvar:${tid}:${varName}`);
+          } catch {
+            undecryptableCount += 1;
+          }
+        }
+      } else {
+        staleCount += 1;
+        undecryptableCount += 1;
+      }
+      continue;
+    }
+
+    const rawVal = typeof item.value === 'string' ? item.value : '';
+    const hasPlaintextValue = rawVal.length > 0 && rawVal !== '[SECRET]' && rawVal !== '[REDACTED]';
+    if (isSecretVar && hasPlaintextValue && source === 'disk') {
+      plaintextSecretCount += 1;
+    } else if (!isSecretVar) {
+      nonSecretCount += 1;
+    }
+  }
+
+  return {
+    persisted: source === 'disk',
+    activeKeyId: vault ? vault.activeKeyId : null,
+    totalVariables,
+    encryptedCount,
+    currentKeyCount,
+    staleCount,
+    undecryptableCount,
+    plaintextSecretCount,
+    nonSecretCount,
+    canRetirePreviousKeys: staleCount === 0 && undecryptableCount === 0 && plaintextSecretCount === 0
+  };
 }
 
 function loadPersistedTargetSystems(historyDir, targetSystemsMap = null) {
@@ -779,6 +1114,92 @@ async function prevalidateResolvedTarget(
     }
   }
   return { ok: true, preDns };
+}
+
+/**
+ * Validates an optional remote OAST relay URL (`http:` or `https:` only, no embedded credentials,
+ * honoring `allowPrivate` and SSRF / built-in deny guardrails).
+ */
+export async function validateOastRelayUrl(
+  rawRelay,
+  {
+    allowPrivate = false,
+    scopeRules = [],
+    dnsResolver = null
+  } = {}
+) {
+  if (typeof rawRelay !== 'string' || !rawRelay.trim()) {
+    return {
+      ok: false,
+      status: 400,
+      payload: { error: 'oastRelay must be a non-empty http:// or https:// URL string' }
+    };
+  }
+  const trimmed = rawRelay.trim();
+  const authority = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '').split(/[/?#]/)[0];
+  if (authority.includes('@')) {
+    return {
+      ok: false,
+      status: 400,
+      payload: { error: 'oastRelay URL must not contain embedded username or password credentials' }
+    };
+  }
+  const baseCheck = validateTargetUrl(trimmed, { allowPrivate, normalize: false });
+  if (!baseCheck.valid) {
+    return {
+      ok: false,
+      status: 400,
+      payload: { error: `Invalid or disallowed oastRelay URL: ${baseCheck.error}` }
+    };
+  }
+  try {
+    const parsedRelay = new URL(baseCheck.normalized);
+    if (!allowPrivate && parsedRelay.protocol !== 'https:') {
+      return {
+        ok: false,
+        status: 400,
+        payload: { error: 'Remote OAST relayUrl must use https:// unless allowPrivate is enabled' }
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      payload: { error: 'Invalid or disallowed oastRelay URL' }
+    };
+  }
+  const denyOnlyRules = Array.isArray(scopeRules)
+    ? scopeRules.filter(
+        r =>
+          r &&
+          r.enabled !== false &&
+          (r.isAllowed === false ||
+            r.is_allowed === false ||
+            r.is_allowed === 0 ||
+            ['deny', 'block'].includes(String(r.action || r.effect || r.constraint_type || r.constraintType || '').toLowerCase()))
+      )
+    : [];
+  const gate = evaluateAssetGate(baseCheck.normalized, { rules: denyOnlyRules });
+  if (!gate.allowed) {
+    return {
+      ok: false,
+      status: 403,
+      payload: { error: gate.reason, code: gate.code || 'TARGET_RULE_BLOCKED' }
+    };
+  }
+  const dnsCheck = await prevalidateResolvedTarget(baseCheck.normalized, {
+    allowPrivate,
+    scopeRules: denyOnlyRules,
+    dnsResolver
+  });
+  if (!dnsCheck.ok) {
+    return {
+      ok: false,
+      status: dnsCheck.payload?.code === 'TARGET_RULE_BLOCKED' ? 403 : 400,
+      payload: dnsCheck.payload
+    };
+  }
+  return { ok: true, url: baseCheck.normalized };
 }
 
 /**
@@ -1089,7 +1510,9 @@ const NON_SCAN_HISTORY_FILES = new Set([
   'system-variables.json',
   'target-systems.json',
   'cve-db-sync.json',
-  'tenant-ownership.json'
+  'tenant-ownership.json',
+  'vault.enc.json',
+  'findings-triage.json'
 ]);
 
 function collectServerScanHistory(historyDir, useInMemory, jobsMap, { tenantId = null, authEnabled = false } = {}) {
@@ -1135,6 +1558,174 @@ function collectServerScanHistory(historyDir, useInMemory, jobsMap, { tenantId =
   return records;
 }
 
+const MAX_INLINE_TRIAGE_RECORDS = 5000;
+const INLINE_TRIAGE_ISO_RE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+const FORBIDDEN_INLINE_TRIAGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function assertNoForbiddenObjectKeys(value, seen = new Set()) {
+  if (!value || typeof value !== 'object') return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertNoForbiddenObjectKeys(value[i], seen);
+    }
+    return;
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_INLINE_TRIAGE_KEYS.has(key)) {
+      throw new TriageValidationError(
+        `Rejected payload containing forbidden key "${key}"`,
+        400,
+        'UNSAFE_TRIAGE_PAYLOAD'
+      );
+    }
+    assertNoForbiddenObjectKeys(value[key], seen);
+  }
+}
+
+function validateInlineTriageExpiresAt(expiresAt) {
+  if (expiresAt === null || expiresAt === undefined) {
+    return null;
+  }
+  if (typeof expiresAt !== 'string') {
+    throw new TriageValidationError('expiresAt must be an ISO-8601 date string or null', 400, 'INVALID_EXPIRES_AT');
+  }
+  const trimmed = expiresAt.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (!INLINE_TRIAGE_ISO_RE.test(trimmed)) {
+    throw new TriageValidationError('expiresAt must be a valid ISO-8601 date string', 400, 'INVALID_EXPIRES_AT');
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) {
+    throw new TriageValidationError('expiresAt must be a valid ISO-8601 date string', 400, 'INVALID_EXPIRES_AT');
+  }
+  const datePart = trimmed.slice(0, 10);
+  const [y, m, d] = datePart.split('-').map(Number);
+  const utcCheck = new Date(Date.UTC(y, m - 1, d));
+  if (
+    utcCheck.getUTCFullYear() !== y ||
+    utcCheck.getUTCMonth() + 1 !== m ||
+    utcCheck.getUTCDate() !== d
+  ) {
+    throw new TriageValidationError(
+      `expiresAt "${trimmed}" is not a valid calendar date`,
+      400,
+      'INVALID_EXPIRES_AT'
+    );
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed) || trimmed.toUpperCase().endsWith('Z')) {
+    const isoDay = new Date(ms).toISOString().slice(0, 10);
+    if (isoDay !== datePart) {
+      throw new TriageValidationError(
+        `expiresAt "${trimmed}" is not a valid calendar date`,
+        400,
+        'INVALID_EXPIRES_AT'
+      );
+    }
+  }
+  return new Date(ms).toISOString();
+}
+
+/**
+ * Strictly validates caller-supplied inline `triageRecords` arrays for CI diff
+ * and executive report routes, stripping spoofing metadata and verifying tenant bounds.
+ */
+function validateInlineTriageRecords(rawRecords, expectedTenantId) {
+  if (!Array.isArray(rawRecords)) {
+    throw new TriageValidationError('triageRecords must be an array', 400, 'INVALID_TRIAGE_RECORDS');
+  }
+  if (rawRecords.length > MAX_INLINE_TRIAGE_RECORDS) {
+    throw new TriageValidationError(
+      `triageRecords exceeds maximum of ${MAX_INLINE_TRIAGE_RECORDS} items`,
+      400,
+      'TRIAGE_LIMIT_EXCEEDED'
+    );
+  }
+  assertNoForbiddenObjectKeys(rawRecords);
+
+  const cleanTenant = normalizeTenantId(expectedTenantId);
+  const sanitized = [];
+  for (const raw of rawRecords) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new TriageValidationError('Each triage record must be a JSON object', 400, 'INVALID_TRIAGE_RECORD');
+    }
+    if (raw.tenantId !== undefined && raw.tenantId !== null) {
+      if (typeof raw.tenantId !== 'string' || raw.tenantId.trim() !== cleanTenant) {
+        throw new TriageValidationError(
+          'triageRecords entry tenantId must match the authorized tenant',
+          400,
+          'TENANT_MISMATCH'
+        );
+      }
+    }
+    const status = raw.status;
+    if (typeof status !== 'string' || !TRIAGE_STATUSES.includes(status)) {
+      throw new TriageValidationError(
+        `Invalid triage status "${String(status ?? '')}": expected one of ${TRIAGE_STATUSES.join(', ')}`,
+        400,
+        'INVALID_TRIAGE_STATUS'
+      );
+    }
+    if (raw.reason !== null && raw.reason !== undefined && typeof raw.reason !== 'string') {
+      throw new TriageValidationError('reason must be a string', 400, 'INVALID_REASON');
+    }
+    const rawReason = typeof raw.reason === 'string' ? raw.reason : '';
+    if (rawReason.includes('\u0000')) {
+      throw new TriageValidationError('reason must not contain NUL bytes', 400, 'INVALID_REASON');
+    }
+    const cleanReason = rawReason.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    if (cleanReason.length > 1000) {
+      throw new TriageValidationError('reason exceeds maximum length of 1000 characters', 400, 'INVALID_REASON');
+    }
+    if (SUPPRESSING_STATUSES.includes(status) && cleanReason.length < 3) {
+      throw new TriageValidationError(
+        `reason is required (minimum 3 characters) when status is "${status}"`,
+        400,
+        'REASON_REQUIRED'
+      );
+    }
+    const cleanExpiresAt = validateInlineTriageExpiresAt(raw.expiresAt ?? null);
+    let cleanFingerprint;
+    if (raw.fingerprint !== undefined && raw.fingerprint !== null) {
+      if (typeof raw.fingerprint !== 'string') {
+        throw new TriageValidationError('fingerprint must be a string', 400, 'INVALID_FINGERPRINT');
+      }
+      if (raw.fingerprint.trim() !== '') {
+        cleanFingerprint = computeTriageFingerprint(raw.fingerprint);
+      }
+    }
+    if (cleanFingerprint === undefined && raw.finding !== undefined && raw.finding !== null) {
+      cleanFingerprint = computeTriageFingerprint(raw.finding);
+    }
+
+    sanitized.push({
+      tenantId: cleanTenant,
+      ...(cleanFingerprint !== undefined ? { fingerprint: cleanFingerprint } : {}),
+      ...(raw.finding !== undefined && raw.finding !== null ? { finding: raw.finding } : {}),
+      status,
+      reason: cleanReason,
+      expiresAt: cleanExpiresAt,
+      ...(raw.checkId !== undefined ? { checkId: raw.checkId } : {}),
+      ...(raw.name !== undefined ? { name: raw.name } : {}),
+      ...(raw.target !== undefined ? { target: raw.target } : {}),
+      ...(raw.url !== undefined ? { url: raw.url } : {}),
+      ...(raw.path !== undefined ? { path: raw.path } : {}),
+      ...(raw.endpoint !== undefined ? { endpoint: raw.endpoint } : {}),
+      ...(raw.parameter !== undefined ? { parameter: raw.parameter } : {}),
+      ...(raw.param !== undefined ? { param: raw.param } : {}),
+      ...(raw.cveId !== undefined ? { cveId: raw.cveId } : {}),
+      ...(raw.title !== undefined ? { title: raw.title } : {}),
+      ...(raw.updatedBy !== undefined ? { updatedBy: raw.updatedBy } : {}),
+      ...(raw.createdAt !== undefined ? { createdAt: raw.createdAt } : {}),
+      ...(raw.updatedAt !== undefined ? { updatedAt: raw.updatedAt } : {})
+    });
+  }
+  return sanitized;
+}
+
 function resolveApiRbacPolicy(req, pathname) {
   const method = String(req?.method || 'GET').toUpperCase();
   if (pathname === '/api/auth/me') return { permission: null };
@@ -1158,6 +1749,15 @@ function resolveApiRbacPolicy(req, pathname) {
   }
   if (pathname === '/api/vault/secrets') {
     return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
+  }
+  if (pathname === '/api/vault/status') {
+    return { permission: 'vault:read' };
+  }
+  if (pathname === '/api/vault/reencrypt') {
+    return { permission: 'vault:write' };
+  }
+  if (pathname === '/api/findings/triage') {
+    return { permission: method === 'GET' ? 'scans:read' : 'scans:write' };
   }
   if (pathname === '/api/auth/sessions' || pathname.startsWith('/api/auth/sessions/')) {
     return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
@@ -1254,6 +1854,7 @@ function broadcastJobEvent(job, evt) {
  */
 async function executeScanJob(job, ctx = {}) {
   let activeGovernedFetch = null;
+  let ownedOastProvider = null;
   try {
     const jobTenantId = normalizeTenantId(job.tenantId);
     const scanTaskId = job.taskId || `scan_${job.id}`;
@@ -1305,9 +1906,50 @@ async function executeScanJob(job, ctx = {}) {
       timeout: job.timeout
     });
     activeGovernedFetch = governedFetch;
-    let fetchWithRetry = (url, opts = {}, ...rest) => {
+    const jsBundleGetCache = new Map();
+    const MAX_CACHED_JS_BUNDLES = 32;
+    let fetchWithRetry = async (url, opts = {}, ...rest) => {
       const safeOpts = opts && typeof opts === 'object' ? opts : {};
-      return governedFetch(
+      const methodUpper = String(safeOpts.method || 'GET').toUpperCase();
+      const hasCustomCallHeaders = Boolean(
+        safeOpts.headers &&
+        typeof safeOpts.headers === 'object' &&
+        Object.keys(safeOpts.headers).length > 0
+      );
+      let cacheKey = null;
+      if (
+        methodUpper === 'GET' &&
+        !safeOpts.body &&
+        !hasCustomCallHeaders &&
+        !safeOpts.noCache &&
+        rest.length === 0
+      ) {
+        try {
+          const uObj = new URL(url);
+          if (
+            (uObj.protocol === 'http:' || uObj.protocol === 'https:') &&
+            !uObj.search &&
+            /\.m?js$/i.test(uObj.pathname || '')
+          ) {
+            cacheKey = uObj.href;
+          }
+        } catch {}
+      }
+
+      if (cacheKey && jsBundleGetCache.has(cacheKey)) {
+        const cached = jsBundleGetCache.get(cacheKey);
+        const maxB = Number(safeOpts.maxBytes);
+        const text = Number.isFinite(maxB) && maxB > 0 && cached.text.length > maxB
+          ? cached.text.slice(0, maxB)
+          : cached.text;
+        return {
+          ...cached,
+          headers: cached.headers ? { ...cached.headers } : {},
+          text
+        };
+      }
+
+      const res = await governedFetch(
         url,
         {
           ...safeOpts,
@@ -1315,6 +1957,34 @@ async function executeScanJob(job, ctx = {}) {
         },
         ...rest
       );
+
+      if (
+        cacheKey &&
+        res &&
+        res.status === 200 &&
+        typeof res.text === 'string' &&
+        !res.truncated &&
+        jsBundleGetCache.size < MAX_CACHED_JS_BUNDLES
+      ) {
+        const ct = typeof res.headers?.get === 'function'
+          ? String(res.headers.get('content-type') || '')
+          : String(res.headers?.['content-type'] || res.headers?.['Content-Type'] || '');
+        if (!/text\/html/i.test(ct)) {
+          const clonedHeaders = res.headers && typeof res.headers.entries === 'function'
+            ? Object.fromEntries(res.headers.entries())
+            : (res.headers && typeof res.headers === 'object' ? { ...res.headers } : {});
+          jsBundleGetCache.set(cacheKey, {
+            status: res.status,
+            url: res.url || cacheKey,
+            headers: clonedHeaders,
+            text: res.text,
+            truncated: false,
+            ...(res.trafficId !== undefined ? { trafficId: res.trafficId } : {})
+          });
+        }
+      }
+
+      return res;
     };
     const copyFetchMeta = (src, dst) => {
       dst.governance = src.governance;
@@ -1410,11 +2080,65 @@ async function executeScanJob(job, ctx = {}) {
 
     const scanners = await getScanners();
 
+    let activeOastServer = ctx.oastServer || null;
+    const oastResolution = resolveAutoOastMode({
+      requestedMode: job.oastMode || 'auto',
+      targets: job.targets,
+      relayUrl: job.oastRelay
+    });
+    job.oastResolvedMode = oastResolution.effectiveMode || 'off';
+    job.oastResolutionReason = oastResolution.reason;
+
+    if (!activeOastServer && oastResolution.enabled && oastResolution.effectiveMode) {
+      try {
+        ownedOastProvider = new OastProviderManager({
+          mode: oastResolution.effectiveMode,
+          ...(job.oastRelay ? { relayUrl: job.oastRelay } : {}),
+          ...(Array.isArray(activeScopeRules) && activeScopeRules.length ? { scopeRules: activeScopeRules } : {}),
+          ...(ctx.dnsResolver ? { dnsResolver: ctx.dnsResolver } : {}),
+          ...(ctx.fetcher ? { fetcher: ctx.fetcher } : {}),
+          allowPrivate
+        });
+        const oastStatus = await ownedOastProvider.start();
+        activeOastServer = ownedOastProvider;
+        broadcastJobEvent(job, {
+          type: 'oast_status',
+          requestedMode: oastResolution.requestedMode,
+          effectiveMode: oastResolution.effectiveMode,
+          enabled: true,
+          autoResolved: oastResolution.autoResolved,
+          baseUrl: oastStatus?.baseUrl || null,
+          reason: oastResolution.reason,
+          message: `OAST blind callback listener active (${oastResolution.effectiveMode}${oastStatus?.baseUrl ? ` → ${oastStatus.baseUrl}` : ''})`
+        });
+      } catch (oastErr) {
+        ownedOastProvider = null;
+        job.oastResolvedMode = 'off';
+        broadcastJobEvent(job, {
+          type: 'oast_warning',
+          oastMode: oastResolution.effectiveMode,
+          message: `OAST provider (${oastResolution.effectiveMode}) could not start: ${redactSecretsInText(oastErr.message)}`
+        });
+      }
+    } else if (!activeOastServer && oastResolution.requestedMode === 'auto') {
+      broadcastJobEvent(job, {
+        type: 'oast_status',
+        requestedMode: 'auto',
+        effectiveMode: 'off',
+        enabled: false,
+        autoResolved: true,
+        baseUrl: null,
+        reason: oastResolution.reason,
+        message: oastResolution.reason
+      });
+    }
+
     const allResults = [];
     const stacks = [];
     const allDiscoveredMenus = [];
     const allDiscoveredForms = [];
     const allDiscoveredPages = [];
+    const allSpaDiscoveries = [];
     const allRbacMatrices = [];
     let totalPagesFound = 0;
 
@@ -1595,6 +2319,42 @@ async function executeScanJob(job, ctx = {}) {
         }
         totalPagesFound += discoveredUrls.length;
 
+        if (job.spa && !isDeviceBasePortClosed) {
+          try {
+            const spaRes = await crawlSpaWithBrowser(initialTarget, {
+              maxDepth: job.maxDepth,
+              allowPrivate,
+              enforceDnsValidation: true,
+              ...(Array.isArray(activeScopeRules) && activeScopeRules.length ? { scopeRules: activeScopeRules } : {}),
+              targetPinStore,
+              ...(job.sourceIp ? { sourceIp: job.sourceIp } : {}),
+              ...(job.sourceIpMap ? { sourceIpMap: job.sourceIpMap } : {}),
+              ...(ctx.dnsResolver ? { dnsResolver: ctx.dnsResolver } : {}),
+              governedFetch: fetchWithRetry,
+              headers: customHeaders
+            });
+            const spaDiscovery = {
+              target: initialTarget,
+              backend: spaRes?.backend || 'node-spa-fallback',
+              routesCount: Array.isArray(spaRes?.routes) ? spaRes.routes.length : 0,
+              apiEndpointsCount: Array.isArray(spaRes?.apiEndpoints) ? spaRes.apiEndpoints.length : 0,
+              graphqlOperationsCount: Array.isArray(spaRes?.graphqlOperations) ? spaRes.graphqlOperations.length : 0,
+              domFindingsCount: Array.isArray(spaRes?.domFindings) ? spaRes.domFindings.length : 0,
+              routes: Array.isArray(spaRes?.routes) ? spaRes.routes.slice(0, 50) : [],
+              apiEndpoints: Array.isArray(spaRes?.apiEndpoints) ? spaRes.apiEndpoints.slice(0, 50) : [],
+              graphqlOperations: Array.isArray(spaRes?.graphqlOperations) ? spaRes.graphqlOperations.slice(0, 50) : [],
+              domFindings: Array.isArray(spaRes?.domFindings) ? spaRes.domFindings.slice(0, 50) : []
+            };
+            allSpaDiscoveries.push(spaDiscovery);
+            broadcastJobEvent(job, {
+              type: 'spa_crawl',
+              target: initialTarget,
+              spaDiscovery,
+              message: `SPA crawler (${spaDiscovery.backend}) discovered ${spaDiscovery.routesCount} route(s), ${spaDiscovery.apiEndpointsCount} API endpoint(s), and ${spaDiscovery.domFindingsCount} DOM finding(s) on ${initialTarget}`
+            });
+          } catch {}
+        }
+
         let targetRbacFindings = [];
         if (
           activeAuthManager?.getRecordedSession()?.authenticated === true &&
@@ -1677,6 +2437,10 @@ async function executeScanJob(job, ctx = {}) {
           allowPrivate,
           deviceMode: Boolean(job.deviceMode),
           deviceCategory: job.deviceCategory || 'all',
+          spa: Boolean(job.spa),
+          oastMode: job.oastResolvedMode || job.oastMode || 'off',
+          ...(job.oastRelay ? { oastRelay: redactEndpointQuery(job.oastRelay) } : {}),
+          ...(activeOastServer ? { oastServer: activeOastServer } : {}),
           siblingSchemes,
           ...(typeof ctx.tcpProbe === 'function' ? { tcpProbe: ctx.tcpProbe } : {}),
           ...(typeof ctx.portProbe === 'function' ? { portProbe: ctx.portProbe } : {}),
@@ -2090,6 +2854,12 @@ async function executeScanJob(job, ctx = {}) {
       scanId: job.id,
       targetSystemId: job.targetSystemId || null,
       scanMode: job.scanMode || 'full_profile',
+      spa: Boolean(job.spa),
+      oastMode: job.oastMode || 'auto',
+      oastResolvedMode: job.oastResolvedMode || (job.oastMode === 'off' ? 'off' : job.oastMode || 'off'),
+      ...(job.oastResolutionReason ? { oastResolutionReason: job.oastResolutionReason } : {}),
+      ...(job.oastRelay ? { oastRelay: redactEndpointQuery(job.oastRelay) } : {}),
+      ...(allSpaDiscoveries.length > 0 ? { spaDiscoveries: allSpaDiscoveries } : {}),
       ...(targetSystemSummary ? { targetSystemSummary } : {}),
       results: allResults,
       groupedResults,
@@ -2145,6 +2915,11 @@ async function executeScanJob(job, ctx = {}) {
     }
     job.clients.clear();
   } finally {
+    if (ownedOastProvider) {
+      try {
+        await ownedOastProvider.stop();
+      } catch {}
+    }
     try {
       activeGovernedFetch?.destroyAgents?.();
     } catch {}
@@ -2230,14 +3005,47 @@ export function createAppServer(options = {}) {
   const historyDir = options.historyDir || path.join(process.cwd(), '.secscan-history');
   const useInMemory = Boolean(options.inMemory);
 
-  const authStore = options.authStore || null;
   const authEnabled = Boolean(
     options.authEnabled ||
     process.env.SECSCAN_AUTH_ENABLED === '1' ||
     (options.authEnabled !== false && options.authStore)
   );
+  let authStore = options.authStore || null;
+  if (authEnabled && !authStore) {
+    const tokenSecret = process.env.SECSCAN_TOKEN_SECRET || undefined;
+    authStore = new AuthRbacStore({ tokenSecret });
+    const defaultTenant = String(process.env.SECSCAN_DEFAULT_TENANT || 'default').trim() || 'default';
+    try {
+      authStore.createOrg({ tenantId: defaultTenant, name: defaultTenant });
+    } catch {}
+    const adminEmail = String(process.env.SECSCAN_ADMIN_EMAIL || '').trim();
+    const adminPassword = String(process.env.SECSCAN_ADMIN_PASSWORD || '');
+    if (adminEmail && adminPassword) {
+      try {
+        authStore.createUser({
+          tenantId: defaultTenant,
+          email: adminEmail,
+          password: adminPassword,
+          role: 'admin'
+        });
+      } catch {}
+    }
+  }
+  const vaultStoragePath = useInMemory ? null : path.join(historyDir, 'vault.enc.json');
+  const previousVaultKeys = parseVaultPreviousKeys(
+    options.previousVaultKeys ?? process.env.SECSCAN_VAULT_PREVIOUS_KEYS
+  );
   const secretVault = options.secretVault ||
-    (process.env.SECSCAN_VAULT_KEY ? new SecretVault({ masterKey: process.env.SECSCAN_VAULT_KEY }) : null);
+    (process.env.SECSCAN_VAULT_KEY
+      ? new SecretVault({
+          masterKey: process.env.SECSCAN_VAULT_KEY,
+          previousKeys: previousVaultKeys,
+          storagePath: vaultStoragePath
+        })
+      : null);
+  const triageStore = options.triageStore || new FindingsTriageStore({
+    storagePath: useInMemory ? null : path.join(historyDir, 'findings-triage.json')
+  });
   const runnerBroker = options.runnerBroker || new RunnerJobBroker();
   const easmHistoryDir = options.easmHistoryDir || path.join(historyDir, 'easm');
 
@@ -2565,7 +3373,7 @@ export function createAppServer(options = {}) {
 
   if (!useInMemory) {
     loadPersistedSequences(historyDir, savedSequences);
-    loadPersistedSystemVariables(historyDir, systemVariables);
+    loadPersistedSystemVariables(historyDir, systemVariables, { secretVault });
     loadPersistedTargetSystems(historyDir, targetSystems);
   }
   if (Array.isArray(options.savedSequences)) {
@@ -2840,6 +3648,9 @@ export function createAppServer(options = {}) {
       profile: effectiveProfile,
       deviceMode: effectiveDeviceMode,
       deviceCategory: effectiveDeviceCat,
+      spa: Boolean(sys.spa),
+      oastMode: OAST_SCAN_MODES_SET.has(String(sys.oastMode || '').toLowerCase()) ? String(sys.oastMode).toLowerCase() : 'auto',
+      oastRelay: null,
       forceAll: Boolean(sys.forceAll),
       allowPrivate: Boolean(sys.allowPrivate),
       noiseProfile: sys.noiseProfile && Object.hasOwn(NOISE_PROFILES, sys.noiseProfile) ? sys.noiseProfile : null,
@@ -3137,7 +3948,8 @@ export function createAppServer(options = {}) {
         if (!authz) return;
         try {
           const secrets = secretVault.listMetadata(authz.tenantId);
-          sendJson(res, 200, { tenantId: authz.tenantId, secrets });
+          const rotationStatus = secretVault.getRotationStatus(authz.tenantId);
+          sendJson(res, 200, { tenantId: authz.tenantId, secrets, rotationStatus });
         } catch (err) {
           const status = err instanceof AuthRbacError ? err.statusCode : 400;
           sendJson(res, status, { error: err.message });
@@ -3213,6 +4025,167 @@ export function createAppServer(options = {}) {
         }
         return;
       }
+    }
+
+    if (method === 'GET' && pathname === '/api/vault/status') {
+      if (!secretVault) {
+        sendJson(res, 503, { error: 'Secret vault is not configured' });
+        return;
+      }
+      const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+      const authz = requirePrincipalAuthz(req, res, 'vault:read', requestedTenant);
+      if (!authz) return;
+      try {
+        const vaultStatus = secretVault.getRotationStatus(authz.tenantId);
+        const sysVarStatus = inspectSystemVariablesRotationStatus(
+          historyDir,
+          secretVault,
+          authz.tenantId,
+          systemVariables,
+          useInMemory
+        );
+        const totalStaleCount =
+          vaultStatus.staleKeyCount +
+          sysVarStatus.staleCount +
+          sysVarStatus.plaintextSecretCount;
+        const canRetirePreviousKeys =
+          Boolean(vaultStatus.canRetirePreviousKeys) &&
+          sysVarStatus.staleCount === 0 &&
+          sysVarStatus.undecryptableCount === 0 &&
+          sysVarStatus.plaintextSecretCount === 0;
+        sendJson(res, 200, {
+          tenantId: authz.tenantId,
+          vault: vaultStatus,
+          systemVariables: sysVarStatus,
+          totalStaleCount,
+          canRetirePreviousKeys
+        });
+      } catch (err) {
+        const status = err instanceof AuthRbacError
+          ? err.statusCode
+          : (Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 400);
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/vault/reencrypt') {
+      if (!secretVault) {
+        sendJson(res, 503, { error: 'Secret vault is not configured' });
+        return;
+      }
+      const body = await parseOptionalJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const rawBodyTenant = body.tenantId !== undefined && body.tenantId !== null ? body.tenantId : undefined;
+      const requestedTenant = rawBodyTenant !== undefined
+        ? rawBodyTenant
+        : (parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default'));
+      const authz = requirePrincipalAuthz(req, res, 'vault:write', requestedTenant);
+      if (!authz) return;
+      if (authEnabled && body.allTenants === true) {
+        if (authStore) {
+          authStore.recordAudit({
+            tenantId: authz.tenantId,
+            actorId: authz.principal?.userId || authz.principal?.keyId || null,
+            actorRole: authz.principal?.role || null,
+            action: 'vault.reencrypt',
+            resource: 'vault:all',
+            outcome: 'denied',
+            statusCode: 403,
+            details: { reason: 'Cross-tenant vault re-encryption is forbidden in multi-tenant mode' }
+          });
+        }
+        sendJson(res, 403, { error: 'Cross-tenant vault re-encryption is forbidden in multi-tenant mode' });
+        return;
+      }
+      try {
+        const scopeTenant = authEnabled ? authz.tenantId : null;
+
+        const vaultRes = secretVault.reencryptAll({ tenantId: scopeTenant });
+        let sysVarRes = {
+          totalVariables: 0,
+          rotatedCount: 0,
+          alreadyCurrentCount: 0,
+          failedCount: 0,
+          failedVariables: []
+        };
+        if (!useInMemory) {
+          const sysVarPath = path.join(historyDir, 'system-variables.json');
+          assertSafeJsonStorageFile(sysVarPath, { allowMissing: true });
+          sysVarRes = reencryptPersistedSystemVariablesFile(sysVarPath, secretVault, { tenantId: scopeTenant });
+          loadPersistedSystemVariables(historyDir, systemVariables, { secretVault });
+        }
+
+        const statusTenant = scopeTenant;
+        const scopedVaultStatus = secretVault.getRotationStatus(statusTenant);
+        const scopedSysVarStatus = inspectSystemVariablesRotationStatus(
+          historyDir,
+          secretVault,
+          statusTenant,
+          systemVariables,
+          useInMemory
+        );
+
+        const totalFailedCount = vaultRes.failedCount + sysVarRes.failedCount;
+        const totalStaleCount =
+          scopedVaultStatus.staleKeyCount +
+          scopedSysVarStatus.staleCount +
+          scopedSysVarStatus.plaintextSecretCount;
+        const canRetirePreviousKeys =
+          totalFailedCount === 0 &&
+          Boolean(scopedVaultStatus.canRetirePreviousKeys) &&
+          scopedSysVarStatus.staleCount === 0 &&
+          scopedSysVarStatus.undecryptableCount === 0 &&
+          scopedSysVarStatus.plaintextSecretCount === 0;
+
+        if (authStore) {
+          authStore.recordAudit({
+            tenantId: authz.tenantId,
+            actorId: authz.principal?.userId || authz.principal?.keyId || null,
+            actorRole: authz.principal?.role || null,
+            action: 'vault.reencrypt',
+            resource: scopeTenant ? `vault:${scopeTenant}` : 'vault:all',
+            outcome: 'allowed',
+            statusCode: 200,
+            details: {
+              activeKeyId: secretVault.activeKeyId,
+              rotatedVaultCount: vaultRes.rotatedCount,
+              failedVaultCount: vaultRes.failedCount,
+              rotatedVariablesCount: sysVarRes.rotatedCount,
+              failedVariablesCount: sysVarRes.failedCount
+            }
+          });
+        }
+
+        sendJson(res, 200, {
+          activeKeyId: secretVault.activeKeyId,
+          rotatedVaultCount: vaultRes.rotatedCount,
+          alreadyCurrentVaultCount: vaultRes.alreadyCurrentCount,
+          failedVaultCount: vaultRes.failedCount,
+          rotatedVariablesCount: sysVarRes.rotatedCount,
+          alreadyCurrentVariablesCount: sysVarRes.alreadyCurrentCount,
+          failedVariablesCount: sysVarRes.failedCount,
+          totalFailedCount,
+          canRetirePreviousKeys,
+          status: {
+            tenantId: statusTenant ?? authz.tenantId,
+            vault: scopedVaultStatus,
+            systemVariables: scopedSysVarStatus,
+            totalStaleCount,
+            canRetirePreviousKeys
+          }
+        });
+      } catch (err) {
+        const status = err instanceof AuthRbacError
+          ? err.statusCode
+          : (Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 400);
+        sendJson(res, status, { error: err.message });
+      }
+      return;
     }
 
     if (method === 'POST' && pathname === '/api/runners/register') {
@@ -3406,31 +4379,171 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    if (pathname === '/api/findings/triage' && (method === 'GET' || method === 'POST' || method === 'DELETE')) {
+      if (method === 'GET') {
+        const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+        const authz = requirePrincipalAuthz(req, res, 'scans:read', requestedTenant);
+        if (!authz) return;
+        const rawStatus = parsedUrl.searchParams.get('status');
+        const statusFilter = typeof rawStatus === 'string' && rawStatus.trim() ? rawStatus.trim() : null;
+        const rawIncludeExpired = parsedUrl.searchParams.get('includeExpired');
+        const includeExpired = rawIncludeExpired === null
+          ? true
+          : !['false', '0', 'no'].includes(String(rawIncludeExpired).trim().toLowerCase());
+        try {
+          const items = triageStore.list(authz.tenantId, {
+            status: statusFilter,
+            includeExpired
+          });
+          sendJson(res, 200, { tenantId: authz.tenantId, items });
+        } catch (err) {
+          const status = err instanceof TriageValidationError ? err.statusCode : 400;
+          sendJson(res, status, { error: err.message, ...(err instanceof TriageValidationError ? { code: err.code } : {}) });
+        }
+        return;
+      }
+
+      if (method === 'POST') {
+        const body = await parseJsonBody(req, res);
+        if (!body) return;
+        if (typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { error: 'Request body must be a JSON object' });
+          return;
+        }
+        for (const k of Object.getOwnPropertyNames(body)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+            sendJson(res, 400, { error: `Rejected payload containing forbidden key "${k}"`, code: 'UNSAFE_TRIAGE_PAYLOAD' });
+            return;
+          }
+        }
+        const rawBodyTenant = body.tenantId !== undefined && body.tenantId !== null ? body.tenantId : undefined;
+        const requestedTenant = rawBodyTenant !== undefined
+          ? rawBodyTenant
+          : (parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default'));
+        const authz = requirePrincipalAuthz(req, res, 'scans:write', requestedTenant);
+        if (!authz) return;
+        try {
+          const item = triageStore.upsert({
+            tenantId: authz.tenantId,
+            fingerprint: body.fingerprint,
+            finding: body.finding,
+            status: body.status,
+            reason: body.reason,
+            expiresAt: body.expiresAt,
+            checkId: body.checkId,
+            target: body.target,
+            title: body.title,
+            updatedBy: authz.principal?.email || authz.principal?.userId || authz.principal?.keyId || 'local-operator'
+          });
+          if (authStore) {
+            authStore.recordAudit({
+              tenantId: authz.tenantId,
+              actorId: authz.principal?.userId || authz.principal?.keyId || null,
+              actorRole: authz.principal?.role || null,
+              action: 'triage.upserted',
+              resource: `triage:${item.fingerprint}`,
+              outcome: 'allowed',
+              statusCode: 200,
+              details: {
+                status: item.status,
+                expiresAt: item.expiresAt
+              }
+            });
+          }
+          sendJson(res, 200, { tenantId: authz.tenantId, item });
+        } catch (err) {
+          const status = err instanceof TriageValidationError ? err.statusCode : 400;
+          sendJson(res, status, { error: err.message, ...(err instanceof TriageValidationError ? { code: err.code } : {}) });
+        }
+        return;
+      }
+
+      if (method === 'DELETE') {
+        const body = await parseOptionalJsonBody(req, res);
+        if (!body) return;
+        if (typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { error: 'Request body must be a JSON object' });
+          return;
+        }
+        const rawBodyTenant = body.tenantId !== undefined && body.tenantId !== null ? body.tenantId : undefined;
+        const requestedTenant = rawBodyTenant !== undefined
+          ? rawBodyTenant
+          : (parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default'));
+        const authz = requirePrincipalAuthz(req, res, 'scans:write', requestedTenant);
+        if (!authz) return;
+        const fp = typeof body.fingerprint === 'string' && body.fingerprint.trim()
+          ? body.fingerprint.trim()
+          : (parsedUrl.searchParams.get('fingerprint') || '').trim();
+        if (!fp) {
+          sendJson(res, 400, { error: 'fingerprint is required' });
+          return;
+        }
+        try {
+          const deleted = triageStore.delete(authz.tenantId, fp);
+          if (authStore) {
+            authStore.recordAudit({
+              tenantId: authz.tenantId,
+              actorId: authz.principal?.userId || authz.principal?.keyId || null,
+              actorRole: authz.principal?.role || null,
+              action: 'triage.deleted',
+              resource: `triage:${fp}`,
+              outcome: 'allowed',
+              statusCode: 200,
+              details: { deleted }
+            });
+          }
+          sendJson(res, 200, { deleted, fingerprint: fp });
+        } catch (err) {
+          const status = err instanceof TriageValidationError ? err.statusCode : 400;
+          sendJson(res, status, { error: err.message, ...(err instanceof TriageValidationError ? { code: err.code } : {}) });
+        }
+        return;
+      }
+    }
+
     if (method === 'POST' && pathname === '/api/ci/diff') {
-      const authz = requirePrincipalAuthz(req, res, 'scans:read');
-      if (!authz) return;
       const body = await parseJsonBody(req, res, 2 * 1024 * 1024);
       if (!body) return;
       if (typeof body !== 'object' || Array.isArray(body)) {
         sendJson(res, 400, { error: 'Request body must be a JSON object' });
         return;
       }
+      const rawBodyTenant = body.tenantId !== undefined && body.tenantId !== null ? body.tenantId : undefined;
+      const requestedTenant = rawBodyTenant !== undefined
+        ? rawBodyTenant
+        : (parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default'));
+      const authz = requirePrincipalAuthz(req, res, 'scans:read', requestedTenant);
+      if (!authz) return;
       // SECURITY: Never load filesystem paths over HTTP
       if (typeof body.baselineFindings === 'string' || typeof body.currentFindings === 'string') {
         sendJson(res, 400, { error: 'Filesystem paths are not accepted over HTTP; pass inline findings arrays or report objects' });
         return;
       }
+      if (body.triageRecords !== undefined && authEnabled) {
+        const writeAuthz = requirePrincipalAuthz(req, res, 'scans:write', authz.tenantId);
+        if (!writeAuthz) return;
+      }
       try {
         const includeSuspicious = body.includeSuspicious !== undefined ? Boolean(body.includeSuspicious) : true;
+        const triageRecords = body.triageRecords !== undefined
+          ? validateInlineTriageRecords(body.triageRecords, authz.tenantId)
+          : triageStore.list(authz.tenantId);
         const diff = diffScanAgainstBaseline(body.currentFindings ?? [], body.baselineFindings ?? [], {
-          includeSuspicious
+          includeSuspicious,
+          triageRecords,
+          tenantId: authz.tenantId
         });
         const gate = evaluateCiGate(diff, {
           failOnNew: body.failOnNew ?? 'high',
           ...(body.failOnTotal !== undefined ? { failOnTotal: body.failOnTotal } : {}),
-          includeSuspicious: Boolean(body.includeSuspicious)
+          includeSuspicious: Boolean(body.includeSuspicious),
+          triageRecords,
+          tenantId: authz.tenantId
         });
-        const prCommentMarkdown = formatPrCommentMarkdown(diff, gate);
+        const prCommentMarkdown = formatPrCommentMarkdown(diff, gate, {
+          triageRecords,
+          tenantId: authz.tenantId
+        });
         let verifyFixPlan = null;
         if (diff.newFindings.length > 0) {
           try {
@@ -3445,8 +4558,13 @@ export function createAppServer(options = {}) {
           verifyFixPlan
         });
       } catch (err) {
-        const status = err instanceof CiGateError ? err.statusCode : 400;
-        sendJson(res, status, { error: err.message });
+        const status = (err instanceof CiGateError || err instanceof TriageValidationError || err instanceof AuthRbacError)
+          ? err.statusCode
+          : (Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 400);
+        sendJson(res, status, {
+          error: err.message,
+          ...(err instanceof TriageValidationError ? { code: err.code } : {})
+        });
       }
       return;
     }
@@ -3549,8 +4667,6 @@ export function createAppServer(options = {}) {
     }
 
     if ((method === 'GET' || method === 'POST') && pathname === '/api/reports/executive') {
-      const authz = requirePrincipalAuthz(req, res, 'reports:read');
-      if (!authz) return;
       let body = {};
       if (method === 'POST') {
         body = await parseOptionalJsonBody(req, res, 5 * 1024 * 1024);
@@ -3564,30 +4680,56 @@ export function createAppServer(options = {}) {
           return;
         }
       }
-      const scanHistory = Array.isArray(body.scanHistory)
-        ? body.scanHistory
-        : collectServerScanHistory(historyDir, useInMemory, jobs, {
-            tenantId: authz.tenantId,
-            authEnabled
-          });
-      const metrics = computeExecutiveMetrics(scanHistory, {
-        ...(body.slaDays && typeof body.slaDays === 'object' ? { slaDays: body.slaDays } : {})
-      });
-      const format = (parsedUrl.searchParams.get('format') || body.format || 'json').toLowerCase().trim();
-      if (format === 'html') {
-        const html = renderExecutiveHtmlReport(metrics, {
-          ...(typeof body.orgName === 'string' && body.orgName.trim() ? { orgName: body.orgName.trim() } : {}),
-          ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {})
-        });
-        const buf = Buffer.from(html, 'utf8');
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Content-Length': buf.length
-        });
-        res.end(buf);
-        return;
+      const rawBodyTenant = body.tenantId !== undefined && body.tenantId !== null ? body.tenantId : undefined;
+      const requestedTenant = rawBodyTenant !== undefined
+        ? rawBodyTenant
+        : (parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default'));
+      const authz = requirePrincipalAuthz(req, res, 'reports:read', requestedTenant);
+      if (!authz) return;
+      if (method === 'POST' && body.triageRecords !== undefined && authEnabled) {
+        const writeAuthz = requirePrincipalAuthz(req, res, 'scans:write', authz.tenantId);
+        if (!writeAuthz) return;
       }
-      sendJson(res, 200, metrics);
+      try {
+        const scanHistory = Array.isArray(body.scanHistory)
+          ? body.scanHistory
+          : collectServerScanHistory(historyDir, useInMemory, jobs, {
+              tenantId: authz.tenantId,
+              authEnabled
+            });
+        const triageRecords = (method === 'POST' && body.triageRecords !== undefined)
+          ? validateInlineTriageRecords(body.triageRecords, authz.tenantId)
+          : triageStore.list(authz.tenantId);
+        const metrics = computeExecutiveMetrics(scanHistory, {
+          ...(body.slaDays && typeof body.slaDays === 'object' ? { slaDays: body.slaDays } : {}),
+          triageRecords,
+          tenantId: authz.tenantId
+        });
+        const format = (parsedUrl.searchParams.get('format') || body.format || 'json').toLowerCase().trim();
+        if (format === 'html') {
+          const html = renderExecutiveHtmlReport(metrics, {
+            ...(typeof body.orgName === 'string' && body.orgName.trim() ? { orgName: body.orgName.trim() } : {}),
+            ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {}),
+            triageRecords
+          });
+          const buf = Buffer.from(html, 'utf8');
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Length': buf.length
+          });
+          res.end(buf);
+          return;
+        }
+        sendJson(res, 200, metrics);
+      } catch (err) {
+        const status = (err instanceof TriageValidationError || err instanceof AuthRbacError)
+          ? err.statusCode
+          : (Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 400);
+        sendJson(res, status, {
+          error: err.message,
+          ...(err instanceof TriageValidationError ? { code: err.code } : {})
+        });
+      }
       return;
     }
 
@@ -3612,7 +4754,9 @@ export function createAppServer(options = {}) {
         } catch {}
 
         sendJson(res, 200, {
-          version: PKG_VERSION,
+          version: '2.2.0',
+          platformVersion: '2.8.0',
+          oastModes: [...OAST_SCAN_MODES],
           totalChecks: checks.length,
           categories,
           cveCoverageSummary,
@@ -4299,12 +5443,45 @@ export function createAppServer(options = {}) {
         loginContentType = null,
         deviceMode = false,
         deviceCategory = 'all',
+        spa = false,
+        oastMode = 'auto',
+        oastRelay = null,
       } = body;
       const parsedCat = parseValidatedDeviceCategory(deviceCategory);
       if (!parsedCat.valid) {
         sendJson(res, 400, { error: parsedCat.error });
         return;
       }
+      let effectiveSpa = false;
+      if (spa !== undefined && spa !== null) {
+        if (typeof spa !== 'boolean') {
+          sendJson(res, 400, { error: 'Invalid spa: must be a boolean' });
+          return;
+        }
+        effectiveSpa = spa;
+      }
+      let effectiveOastMode = 'auto';
+      if (oastMode !== undefined && oastMode !== null && oastMode !== '') {
+        if (typeof oastMode !== 'string') {
+          sendJson(res, 400, {
+            error: `Invalid oastMode: must be one of ${OAST_SCAN_MODES.join(', ')}`
+          });
+          return;
+        }
+        const normOastMode = oastMode.trim().toLowerCase();
+        if (!OAST_SCAN_MODES_SET.has(normOastMode)) {
+          sendJson(res, 400, {
+            error: `Invalid oastMode "${oastMode}". Expected one of: ${OAST_SCAN_MODES.join(', ')}.`
+          });
+          return;
+        }
+        effectiveOastMode = normOastMode;
+      }
+      if (oastRelay !== undefined && oastRelay !== null && typeof oastRelay !== 'string') {
+        sendJson(res, 400, { error: 'Invalid oastRelay: must be an http:// or https:// URL string' });
+        return;
+      }
+      const rawOastRelay = typeof oastRelay === 'string' ? oastRelay.trim() : '';
       const effectiveProfile = typeof profile === 'string' && profile.trim() ? profile.trim() : 'smart';
       const isDeviceProfile = effectiveProfile.toLowerCase() === 'device' || DEVICE_PROFILE_ALIASES.has(effectiveProfile.toLowerCase());
       const effectiveDeviceMode = Boolean(deviceMode) || isDeviceProfile || parsedCat.category !== 'all';
@@ -4314,6 +5491,25 @@ export function createAppServer(options = {}) {
       const cleanSourceIpMap = sourceIpMap && (typeof sourceIpMap === 'object' || typeof sourceIpMap === 'string')
         ? sourceIpMap
         : null;
+      const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
+
+      let validatedOastRelay = null;
+      if (effectiveOastMode === 'remote-relay' || rawOastRelay.length > 0) {
+        if (!rawOastRelay) {
+          sendJson(res, 400, { error: 'oastRelay is required when oastMode is "remote-relay"' });
+          return;
+        }
+        const relayCheck = await validateOastRelayUrl(rawOastRelay, {
+          allowPrivate,
+          scopeRules,
+          dnsResolver
+        });
+        if (!relayCheck.ok) {
+          sendJson(res, relayCheck.status, relayCheck.payload);
+          return;
+        }
+        validatedOastRelay = relayCheck.url;
+      }
 
       const headerValidation = validateCustomHeadersResult(headers);
       if (!headerValidation.valid) {
@@ -4343,7 +5539,6 @@ export function createAppServer(options = {}) {
       }
       const effectiveMaxDepth = Math.max(0, Math.min(Math.floor(rawDepth), 5));
 
-      const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
       if (Array.isArray(targets) && targets.length > MAX_SCAN_TARGETS) {
         sendJson(res, 400, {
           error: `Too many targets (${targets.length}). Maximum allowed per scan is ${MAX_SCAN_TARGETS}.`
@@ -4669,6 +5864,11 @@ export function createAppServer(options = {}) {
 
       const scanId = crypto.randomUUID();
       const jobTenantId = callerTenantId;
+      const initialOastResolution = resolveAutoOastMode({
+        requestedMode: effectiveOastMode,
+        targets: validation.targets,
+        relayUrl: validatedOastRelay
+      });
       const job = {
         id: scanId,
         tenantId: jobTenantId,
@@ -4681,6 +5881,11 @@ export function createAppServer(options = {}) {
         profile: effectiveProfile,
         deviceMode: effectiveDeviceMode,
         deviceCategory: parsedCat.category,
+        spa: effectiveSpa,
+        oastMode: effectiveOastMode,
+        oastResolvedMode: initialOastResolution.effectiveMode || 'off',
+        oastResolutionReason: initialOastResolution.reason,
+        oastRelay: validatedOastRelay,
         forceAll: Boolean(forceAll),
         allowPrivate,
         noiseProfile: requestedNoiseProfile,
@@ -4727,6 +5932,10 @@ export function createAppServer(options = {}) {
         deviceMode: job.deviceMode,
         deviceCategory: job.deviceCategory,
         allowPrivate,
+        spa: job.spa,
+        oastMode: job.oastMode,
+        oastResolvedMode: job.oastResolvedMode,
+        ...(job.oastRelay ? { oastRelay: redactEndpointQuery(job.oastRelay) } : {}),
         ...(resolvedTargetSystemId ? { targetSystemId: resolvedTargetSystemId } : {}),
         scanMode: resolvedScanMode
       });
@@ -7586,9 +8795,20 @@ export function createAppServer(options = {}) {
         sendJson(res, 400, { error: 'At least one valid system variable with a non-empty name is required' });
         return;
       }
+      const prevSnapshot = new Map(systemVariables);
       storeTenantSystemVariables(systemVariables, callerTenantId, rawList, { replaceAll: Boolean(body.replaceAll) });
       if (!useInMemory) {
-        savePersistedSystemVariables(historyDir, systemVariables);
+        try {
+          savePersistedSystemVariables(historyDir, systemVariables, { secretVault });
+        } catch (err) {
+          systemVariables.clear();
+          for (const [k, v] of prevSnapshot.entries()) systemVariables.set(k, v);
+          const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+            ? err.statusCode
+            : 500;
+          sendJson(res, status, { error: err.message });
+          return;
+        }
       }
       const variables = exportTenantSystemVariables(systemVariables, callerTenantId, {
         includeSecrets: false,
@@ -7635,9 +8855,20 @@ export function createAppServer(options = {}) {
           sendJson(res, 400, { error: 'Invalid system variable payload' });
           return;
         }
+        const prevSnapshot = new Map(systemVariables);
         storeTenantSystemVariables(systemVariables, callerTenantId, [entry]);
         if (!useInMemory) {
-          savePersistedSystemVariables(historyDir, systemVariables);
+          try {
+            savePersistedSystemVariables(historyDir, systemVariables, { secretVault });
+          } catch (err) {
+            systemVariables.clear();
+            for (const [k, v] of prevSnapshot.entries()) systemVariables.set(k, v);
+            const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+              ? err.statusCode
+              : 500;
+            sendJson(res, status, { error: err.message });
+            return;
+          }
         }
         const variables = exportTenantSystemVariables(systemVariables, callerTenantId, {
           includeSecrets: false,
@@ -7656,12 +8887,23 @@ export function createAppServer(options = {}) {
 
       if (method === 'DELETE') {
         const callerTenantId = authEnabled ? initialAuthz.tenantId : 'default';
+        const prevSnapshot = new Map(systemVariables);
         if (!deleteTenantSystemVariable(systemVariables, callerTenantId, targetName)) {
           sendJson(res, 404, { error: 'System variable not found' });
           return;
         }
         if (!useInMemory) {
-          savePersistedSystemVariables(historyDir, systemVariables);
+          try {
+            savePersistedSystemVariables(historyDir, systemVariables, { secretVault });
+          } catch (err) {
+            systemVariables.clear();
+            for (const [k, v] of prevSnapshot.entries()) systemVariables.set(k, v);
+            const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+              ? err.statusCode
+              : 500;
+            sendJson(res, status, { error: err.message });
+            return;
+          }
         }
         const variables = exportTenantSystemVariables(systemVariables, callerTenantId, {
           includeSecrets: false,
@@ -8913,6 +10155,7 @@ export function createAppServer(options = {}) {
     authEnabled,
     authStore,
     secretVault,
+    triageStore,
     runnerBroker,
     easmHistoryDir
   };

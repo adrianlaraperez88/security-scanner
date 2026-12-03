@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { TaskQueue } from '../../core/queue.js';
 import {
   crawlPage,
+  getSampleFieldValue,
   extractLinksAndFormsFromHtml,
   extractMenusFromHtml,
   parseSpaRoutesFromScript,
   extractAjaxFormsFromScript,
-  synthesizeFormsFromOpenApi
+  synthesizeFormsFromOpenApi,
+  runTargetCrawlPipeline
 } from '../../core/crawler.js';
 
 test('TaskQueue: deduplicates, filters static asset extensions, and locks to domain', () => {
@@ -383,4 +385,174 @@ test('crawlPage & parseSpaRoutesFromScript: discovers Laravel Wayfinder + Inerti
   assert.ok(crawlRes.menus.some(m => m.label === 'Documentation' && m.url === 'https://fearlessbull.com/how-we-trade'));
   assert.ok(crawlRes.menus.some(m => m.label === 'Repository' && m.kind === 'external_app'));
   assert.ok(crawlRes.menus.some(m => m.kind === 'logout' && m.url === 'https://fearlessbull.com/logout'));
+});
+
+test('FINDING-2: pre-filled password and sensitive fields are never synthesized into links, discoveredUrls, or outbound GET probes', async () => {
+  assert.equal(getSampleFieldValue({ name: 'password', type: 'password', value: 'SecretPw999!' }), 'test');
+  assert.equal(getSampleFieldValue({ name: 'api_key', type: 'text', value: 'sk_live_secret_123' }), 'test');
+  assert.equal(getSampleFieldValue({ name: 'sessionid', type: 'text', value: 'sess_abc_999' }), 'test');
+  assert.equal(getSampleFieldValue({ name: 'LoginForm[password]', type: 'text', value: 'BracketSecret!' }), 'test');
+  assert.equal(getSampleFieldValue({ name: 'q', type: 'text', value: 'searchTerm' }), 'searchTerm');
+
+  const html = `
+    <html>
+      <body>
+        <form method="post" action="/auth/login">
+          <input type="text" name="username" value="alice" />
+          <input type="password" name="password" value="Hunter2SecretPass!" />
+          <input type="text" name="api_key" value="sk_live_secret_98765" />
+          <button type="submit">Login</button>
+        </form>
+        <form method="get" action="/search">
+          <input type="text" name="q" value="widgets" />
+          <input type="password" name="secret_pin" value="9999" />
+          <input type="text" name="access_token" value="TokSecretInGetForm" />
+        </form>
+        <input type="password" ng-model="cfg.password" value="StandalonePwSecret!" />
+      </body>
+    </html>
+  `;
+
+  const extracted = extractLinksAndFormsFromHtml(html, 'https://example.com/portal');
+  const joinedLinks = extracted.links.join('\n');
+  for (const forbidden of [
+    'Hunter2SecretPass!',
+    'sk_live_secret_98765',
+    '9999',
+    'TokSecretInGetForm',
+    'StandalonePwSecret!',
+    'password=',
+    'api_key=',
+    'secret_pin=',
+    'access_token='
+  ]) {
+    assert.equal(joinedLinks.includes(forbidden), false, `extracted.links must not contain "${forbidden}"`);
+  }
+  assert.ok(extracted.links.includes('https://example.com/auth/login'));
+  assert.ok(extracted.links.includes('https://example.com/search?q=widgets'));
+
+  const outboundGetUrls = [];
+  const mockFetch = async (url) => {
+    outboundGetUrls.push(String(url));
+    if (String(url).startsWith('https://example.com/portal')) {
+      return { status: 200, url: 'https://example.com/portal', headers: { 'content-type': 'text/html' }, text: html };
+    }
+    return { status: 200, url: String(url), headers: { 'content-type': 'text/html' }, text: '<html><body>ok</body></html>' };
+  };
+
+  const pipelineRes = await runTargetCrawlPipeline('https://example.com/portal', mockFetch, { maxDepth: 2 });
+  const serializedUrls = [...pipelineRes.discoveredUrls, ...outboundGetUrls].join('\n');
+  for (const forbidden of [
+    'Hunter2SecretPass!',
+    'sk_live_secret_98765',
+    '9999',
+    'TokSecretInGetForm',
+    'StandalonePwSecret!',
+    'password=',
+    'api_key=',
+    'secret_pin=',
+    'access_token='
+  ]) {
+    assert.equal(serializedUrls.includes(forbidden), false, `discoveredUrls/outbound GETs must not contain "${forbidden}"`);
+  }
+});
+
+test('FINDING-3: rawLinks, menus, SPA JS menus, discoveredMenus, and discoveredForms strip sensitive query params and redact secret field values', async () => {
+  const pageUrlWithSecret = 'https://example.com/app?session=PageSessionSecret111';
+  const html = `
+    <html>
+      <body>
+        <nav>
+          <ul>
+            <li><a href="/admin?access_token=MenuAccessToken333&view=users">Admin</a></li>
+            <li><a href="#" ng-click="selectPage('/panel?session=ClickSession444&tab=main', $event)">Panel</a></li>
+          </ul>
+        </nav>
+        <a href="/callback?access_token=UrlAccessToken222&tab=overview">Callback</a>
+        <a href="https://example.com/oauth?token=AbsTokenSecret000">OAuth</a>
+        <form method="post" action="/settings?session=FormActionSession666&section=api">
+          <input type="hidden" name="YII_CSRF_TOKEN" value="csrf_keep_me" />
+          <input type="hidden" name="api_key" value="HiddenApiSecret777" />
+          <input type="password" name="password" value="FormPassword888" />
+          <input type="text" name="access_token" value="FormAccessToken999" />
+          <input type="text" name="displayName" value="Alice" />
+        </form>
+        <script>
+          const sidebarNav = [
+            { title: 'Billing', href: '/billing?token=JsMenuToken555&plan=pro' }
+          ];
+        </script>
+      </body>
+    </html>
+  `;
+
+  // 1. crawlPage({ includeResponse: false }) returns sanitized rawLinks (preserving relative paths)
+  const mockFetch = async (url) => {
+    if (String(url).startsWith('https://example.com/app')) {
+      return { status: 200, url: pageUrlWithSecret, headers: { 'content-type': 'text/html' }, text: html };
+    }
+    return { status: 200, url: String(url), headers: { 'content-type': 'text/html' }, text: '<html></html>' };
+  };
+  const rawLinks = await crawlPage(pageUrlWithSecret, mockFetch, { includeResponse: false });
+  assert.ok(rawLinks.includes('/callback?tab=overview'));
+  assert.ok(rawLinks.includes('/admin?view=users'));
+  assert.ok(rawLinks.includes('https://example.com/oauth'));
+  for (const secret of ['UrlAccessToken222', 'MenuAccessToken333', 'AbsTokenSecret000', 'FormActionSession666']) {
+    assert.equal(rawLinks.join('\n').includes(secret), false, `rawLinks must not leak "${secret}"`);
+  }
+
+  // 2. extractMenusFromHtml sanitizes url, trigger, and pageUrl
+  const menus = extractMenusFromHtml(html, pageUrlWithSecret);
+  assert.ok(menus.length >= 2);
+  assert.equal(menus[0].url, 'https://example.com/admin?view=users');
+  assert.equal(menus[0].trigger, 'href: /admin?view=users');
+  assert.equal(menus[0].pageUrl, 'https://example.com/app');
+  const menusJson = JSON.stringify(menus);
+  for (const secret of ['MenuAccessToken333', 'ClickSession444', 'PageSessionSecret111']) {
+    assert.equal(menusJson.includes(secret), false, `menus must not leak "${secret}"`);
+  }
+
+  // 3. parseSpaRoutesFromScript sanitizes jsMenus url, trigger, and pageUrl
+  const spaParsed = parseSpaRoutesFromScript(
+    `const nav = [{ title: 'Billing', href: '/billing?token=JsMenuToken555&plan=pro' }];`,
+    pageUrlWithSecret
+  );
+  assert.equal(spaParsed.menus.length, 1);
+  assert.equal(spaParsed.menus[0].url, 'https://example.com/billing?plan=pro');
+  assert.equal(spaParsed.menus[0].trigger, 'href: /billing?plan=pro');
+  assert.equal(spaParsed.menus[0].pageUrl, 'https://example.com/app');
+  assert.equal(JSON.stringify(spaParsed).includes('JsMenuToken555'), false);
+  assert.equal(JSON.stringify(spaParsed).includes('PageSessionSecret111'), false);
+
+  // 4. runTargetCrawlPipeline sanitizes discoveredMenus and discoveredForms (redacting secrets while preserving CSRF token)
+  const pipelineRes = await runTargetCrawlPipeline(pageUrlWithSecret, mockFetch, { maxDepth: 1 });
+  const pipelineMenusJson = JSON.stringify(pipelineRes.discoveredMenus);
+  for (const secret of ['PageSessionSecret111', 'MenuAccessToken333', 'ClickSession444', 'JsMenuToken555']) {
+    assert.equal(pipelineMenusJson.includes(secret), false, `discoveredMenus must not leak "${secret}"`);
+  }
+  assert.ok(pipelineRes.discoveredMenus.length >= 2);
+  assert.equal(pipelineRes.discoveredMenus[0].target, 'https://example.com/app');
+
+  assert.equal(pipelineRes.discoveredForms.length, 1);
+  const form = pipelineRes.discoveredForms[0];
+  assert.equal(form.target, 'https://example.com/app');
+  assert.equal(form.actionUrl, 'https://example.com/settings?section=api');
+  assert.equal(form.pageUrl, 'https://example.com/app');
+  assert.equal(form.csrfField, 'YII_CSRF_TOKEN');
+  assert.equal(form.hiddenFields.YII_CSRF_TOKEN, 'csrf_keep_me');
+  assert.equal(form.hiddenFields.api_key, '[REDACTED]');
+  assert.equal(form.fields.find(f => f.name === 'password')?.value, '[REDACTED]');
+  assert.equal(form.fields.find(f => f.name === 'access_token')?.value, '[REDACTED]');
+  assert.equal(form.fields.find(f => f.name === 'displayName')?.value, 'Alice');
+
+  const pipelineFormsJson = JSON.stringify(pipelineRes.discoveredForms);
+  for (const secret of [
+    'PageSessionSecret111',
+    'FormActionSession666',
+    'HiddenApiSecret777',
+    'FormPassword888',
+    'FormAccessToken999'
+  ]) {
+    assert.equal(pipelineFormsJson.includes(secret), false, `discoveredForms must not leak "${secret}"`);
+  }
 });
