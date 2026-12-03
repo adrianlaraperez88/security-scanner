@@ -12,7 +12,16 @@ import { validateTargets, resolveAndValidateTarget, normalizeTargetInput, resolv
 import { listHistory, loadHistoryById, diffScans, saveHistory } from './history.js';
 import { generateHtmlReport, groupFindings, sanitizeApiCommunication } from './html-report.js';
 import { saveAutoReports, generateReport, generateMarkdownReport, generateCsvReport, generateSarifReport, summarizeCveAudit, mergeApiCommunication } from './report.js';
-import { auditCveCoverage, confirmCveDatabaseCoverage, CVE_DB_PROVIDERS } from './cve-audit.js';
+import {
+  auditCveCoverage,
+  confirmCveDatabaseCoverage,
+  CVE_DB_PROVIDERS,
+  CVE_SYNC_INTERVAL_MINUTES,
+  computeNextCveSyncRunAt,
+  normalizeCveDbSyncState,
+  buildCveDbComparisonReport,
+  runCveDbComparisonCheck
+} from './cve-audit.js';
 import { CveCatalogError } from './cve-catalog.js';
 import {
   DEFAULT_LABS_DIR,
@@ -82,6 +91,46 @@ import {
   resolveChecksForTargetSystemRun,
   exportTargetSystem
 } from './target-systems.js';
+import {
+  AuthRbacStore,
+  AuthRbacError,
+  SecretVault,
+  createAuthMiddleware
+} from './auth-rbac.js';
+import {
+  RunnerJobBroker,
+  RunnerAgentError,
+  MAX_RESULT_PAYLOAD_BYTES
+} from './runner-agent.js';
+import {
+  parseCycloneDxSbom,
+  correlateCodeWithDast,
+  CorrelatorError
+} from './repo-sbom-correlator.js';
+import {
+  diffScanAgainstBaseline,
+  evaluateCiGate,
+  formatPrCommentMarkdown,
+  buildVerifyFixPlan,
+  CiGateError
+} from './ci-gate.js';
+import {
+  createIssueTrackerAdapter,
+  reconcileFindingsWithTracker,
+  IssueTrackerError,
+  TRACKER_PROVIDERS
+} from './issue-tracker.js';
+import {
+  validateRootDomain,
+  diffAssetInventories,
+  loadLatestEasmSnapshot,
+  EasmError
+} from './easm-monitor.js';
+import {
+  computeExecutiveMetrics,
+  renderExecutiveHtmlReport
+} from './executive-report.js';
+import { redactSecretsInText } from './ai-advisor.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -121,12 +170,86 @@ const MAX_SAVED_SEQUENCES = 50;
 const MAX_TARGET_SYSTEMS = 200;
 export const MAX_SCAN_TARGETS = 200;
 
+function normalizeTenantId(raw) {
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'default';
+}
+
+function systemVarRegistryKey(tenantId, name) {
+  return `${normalizeTenantId(tenantId)}::${name}`;
+}
+
+function getTenantSystemVariablesMap(registryMap, tenantId = 'default') {
+  const tid = normalizeTenantId(tenantId);
+  const out = new Map();
+  if (!registryMap || typeof registryMap.values !== 'function') {
+    return out;
+  }
+  for (const item of registryMap.values()) {
+    if (!item || !item.name) continue;
+    if (normalizeTenantId(item.tenantId) !== tid) continue;
+    out.set(item.name, item);
+  }
+  return out;
+}
+
+function storeTenantSystemVariables(registryMap, tenantId, incomingVars, { replaceAll = false } = {}) {
+  const tid = normalizeTenantId(tenantId);
+  if (!registryMap || typeof registryMap.set !== 'function') {
+    return [];
+  }
+  const tenantMap = getTenantSystemVariablesMap(registryMap, tid);
+  storeSystemVariables(tenantMap, incomingVars, { replaceAll });
+  for (const [k, v] of Array.from(registryMap.entries())) {
+    if (normalizeTenantId(v?.tenantId) === tid) {
+      registryMap.delete(k);
+    }
+  }
+  const storedList = [];
+  for (const item of tenantMap.values()) {
+    const tagged = { ...item, tenantId: tid };
+    registryMap.set(systemVarRegistryKey(tid, item.name), tagged);
+    storedList.push(tagged);
+  }
+  return storedList;
+}
+
+function deleteTenantSystemVariable(registryMap, tenantId, varName) {
+  const tid = normalizeTenantId(tenantId);
+  if (!registryMap || typeof registryMap.delete !== 'function') return false;
+  const key = systemVarRegistryKey(tid, varName);
+  if (registryMap.has(key)) {
+    registryMap.delete(key);
+    return true;
+  }
+  if (tid === 'default' && registryMap.has(varName)) {
+    const item = registryMap.get(varName);
+    if (normalizeTenantId(item?.tenantId) === 'default') {
+      registryMap.delete(varName);
+      return true;
+    }
+  }
+  return false;
+}
+
+function exportTenantSystemVariables(registryMap, tenantId, { includeSecrets = false, includeTenantId = false } = {}) {
+  const tid = normalizeTenantId(tenantId);
+  const tenantMap = getTenantSystemVariablesMap(registryMap, tid);
+  const exported = exportSystemVariables(Array.from(tenantMap.values()), { includeSecrets });
+  if (!includeTenantId) return exported;
+  return exported.map(v => ({ ...v, tenantId: tid }));
+}
+
 /**
  * Stores a Target System in the registry map while capping size at 200 (evicting oldest).
  */
 function storeTargetSystem(targetSystemsMap, sys) {
   if (!targetSystemsMap || typeof targetSystemsMap.set !== 'function' || !sys || !sys.id) {
     return;
+  }
+  if (!sys.tenantId) {
+    sys.tenantId = 'default';
+  } else {
+    sys.tenantId = normalizeTenantId(sys.tenantId);
   }
   if (targetSystemsMap.has(sys.id)) {
     targetSystemsMap.delete(sys.id);
@@ -146,10 +269,14 @@ function storeRecordedSession(sessionMap, session) {
   if (!sessionMap || typeof sessionMap.set !== 'function' || !session || !session.sessionId) {
     return;
   }
-  if (sessionMap.has(session.sessionId)) {
-    sessionMap.delete(session.sessionId);
+  const taggedSession = {
+    ...session,
+    tenantId: typeof session.tenantId === 'string' && session.tenantId.trim() ? session.tenantId.trim() : 'default'
+  };
+  if (sessionMap.has(taggedSession.sessionId)) {
+    sessionMap.delete(taggedSession.sessionId);
   }
-  sessionMap.set(session.sessionId, session);
+  sessionMap.set(taggedSession.sessionId, taggedSession);
   while (sessionMap.size > MAX_RECORDED_SESSIONS) {
     const oldestKey = sessionMap.keys().next().value;
     if (oldestKey === undefined) break;
@@ -164,11 +291,14 @@ function storeSavedSequence(sequenceMap, seq) {
   if (!sequenceMap || typeof sequenceMap.set !== 'function' || !seq || !seq.sequenceId) {
     return;
   }
+  const seqTenantId = normalizeTenantId(seq.tenantId);
+  seq.tenantId = seqTenantId;
   const normName = String(seq.name || '').trim().toLowerCase();
   const normTarget = String(seq.targetUrl || '').trim().toLowerCase();
   if (normName) {
     for (const [existingId, existingSeq] of sequenceMap.entries()) {
       if (existingId === seq.sequenceId) continue;
+      if (normalizeTenantId(existingSeq?.tenantId) !== seqTenantId) continue;
       const exName = String(existingSeq?.name || '').trim().toLowerCase();
       const exTarget = String(existingSeq?.targetUrl || '').trim().toLowerCase();
       if (exName === normName && exTarget === normTarget) {
@@ -278,6 +408,7 @@ function loadPersistedSequences(historyDir, sequenceMap = null) {
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
       const norm = normalizeLoginSequence(item);
+      norm.tenantId = normalizeTenantId(item.tenantId);
       loaded.push(norm);
       if (sequenceMap) {
         storeSavedSequence(sequenceMap, norm);
@@ -292,9 +423,10 @@ function loadPersistedSequences(historyDir, sequenceMap = null) {
 function savePersistedSequences(historyDir, sequenceMap) {
   if (!historyDir || !sequenceMap) return;
   const filePath = path.join(historyDir, 'auth-sequences.json');
-  const list = Array.from(sequenceMap.values()).map(s =>
-    exportLsrSequence(s, { includeSecrets: true })
-  );
+  const list = Array.from(sequenceMap.values()).map(s => ({
+    ...exportLsrSequence(s, { includeSecrets: true }),
+    tenantId: normalizeTenantId(s?.tenantId)
+  }));
   writeJsonFileSecure(filePath, list);
 }
 
@@ -306,9 +438,24 @@ function loadPersistedSystemVariables(historyDir, systemVarsMap = null) {
     const list = Array.isArray(raw)
       ? raw
       : (raw && Array.isArray(raw.variables) ? raw.variables : raw);
+    const normalizedAll = [];
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const tid = normalizeTenantId(item.tenantId);
+        const normList = normalizeSystemVariables([item]);
+        for (const nv of normList) {
+          normalizedAll.push({ ...nv, tenantId: tid });
+        }
+        if (systemVarsMap && normList.length > 0) {
+          storeTenantSystemVariables(systemVarsMap, tid, [item]);
+        }
+      }
+      return normalizedAll;
+    }
     const normalized = normalizeSystemVariables(list);
     if (systemVarsMap) {
-      storeSystemVariables(systemVarsMap, normalized);
+      storeTenantSystemVariables(systemVarsMap, 'default', normalized);
     }
     return normalized;
   } catch {
@@ -319,7 +466,17 @@ function loadPersistedSystemVariables(historyDir, systemVarsMap = null) {
 function savePersistedSystemVariables(historyDir, systemVarsMap) {
   if (!historyDir || !systemVarsMap) return;
   const filePath = path.join(historyDir, 'system-variables.json');
-  const list = exportSystemVariables(Array.from(systemVarsMap.values()), { includeSecrets: true });
+  const list = [];
+  for (const v of systemVarsMap.values()) {
+    if (!v || !v.name) continue;
+    const [exported] = exportSystemVariables([v], { includeSecrets: true });
+    if (exported) {
+      list.push({
+        ...exported,
+        tenantId: normalizeTenantId(v.tenantId)
+      });
+    }
+  }
   writeJsonFileSecure(filePath, list);
 }
 
@@ -336,6 +493,7 @@ function loadPersistedTargetSystems(historyDir, targetSystemsMap = null) {
       if (!item || typeof item !== 'object') continue;
       try {
         const norm = normalizeTargetSystem(item);
+        norm.tenantId = normalizeTenantId(item.tenantId);
         loaded.push(norm);
         if (targetSystemsMap) {
           storeTargetSystem(targetSystemsMap, norm);
@@ -355,6 +513,66 @@ function savePersistedTargetSystems(historyDir, targetSystemsMap) {
     exportTargetSystem(s, { includeSecrets: true })
   );
   writeJsonFileSecure(filePath, list);
+}
+
+function loadPersistedTenantOwnership(historyDir) {
+  const empty = {
+    tasks: {},
+    exchanges: {},
+    rewriteRules: {},
+    assets: {},
+    findings: {},
+    snapshots: {}
+  };
+  try {
+    const filePath = path.join(historyDir, 'tenant-ownership.json');
+    if (!fs.existsSync(filePath)) return empty;
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return empty;
+    return {
+      tasks: raw.tasks && typeof raw.tasks === 'object' && !Array.isArray(raw.tasks) ? raw.tasks : {},
+      exchanges: raw.exchanges && typeof raw.exchanges === 'object' && !Array.isArray(raw.exchanges) ? raw.exchanges : {},
+      rewriteRules: raw.rewriteRules && typeof raw.rewriteRules === 'object' && !Array.isArray(raw.rewriteRules) ? raw.rewriteRules : {},
+      assets: raw.assets && typeof raw.assets === 'object' && !Array.isArray(raw.assets) ? raw.assets : {},
+      findings: raw.findings && typeof raw.findings === 'object' && !Array.isArray(raw.findings) ? raw.findings : {},
+      snapshots: raw.snapshots && typeof raw.snapshots === 'object' && !Array.isArray(raw.snapshots) ? raw.snapshots : {}
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function savePersistedTenantOwnership(historyDir, ownership) {
+  if (!historyDir || !ownership) return;
+  const filePath = path.join(historyDir, 'tenant-ownership.json');
+  const payload = {
+    tasks: Object.fromEntries(ownership.taskTenants.entries()),
+    exchanges: Object.fromEntries(ownership.exchangeTenants.entries()),
+    rewriteRules: Object.fromEntries(ownership.rewriteRuleTenants.entries()),
+    assets: Object.fromEntries(
+      Array.from(ownership.assetTenants.entries()).map(([assetId, set]) => [assetId, Array.from(set)])
+    ),
+    findings: Object.fromEntries(ownership.findingTenants.entries()),
+    snapshots: Object.fromEntries(ownership.snapshotTenants.entries())
+  };
+  writeJsonFileSecure(filePath, payload);
+}
+
+function loadPersistedCveDbSyncState(historyDir) {
+  try {
+    const filePath = path.join(historyDir, 'cve-db-sync.json');
+    if (!fs.existsSync(filePath)) return normalizeCveDbSyncState({});
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return normalizeCveDbSyncState(raw);
+  } catch {
+    return normalizeCveDbSyncState({});
+  }
+}
+
+function savePersistedCveDbSyncState(historyDir, syncState) {
+  if (!historyDir || !syncState) return;
+  const filePath = path.join(historyDir, 'cve-db-sync.json');
+  writeJsonFileSecure(filePath, syncState);
 }
 
 /**
@@ -755,7 +973,10 @@ function parseBodyWithLimit(req, res, { maxBytes = 65536, optional = false } = {
       size += chunk.length;
       if (size > maxBytes) {
         res.setHeader('Connection', 'close');
-        finish(413, { error: 'Payload too large (max 64KB)' });
+        const msg = maxBytes === 65536
+          ? 'Payload too large (max 64KB)'
+          : `Payload too large (max ${Math.round(maxBytes / 1024)}KB)`;
+        finish(413, { error: msg });
         if (typeof res.once === 'function') {
           res.once('finish', () => {
             if (typeof req.destroy === 'function' && !req.destroyed) req.destroy();
@@ -807,6 +1028,174 @@ const readJsonBody = parseJsonBody;
  */
 function parseOptionalJsonBody(req, res, maxBytes = 65536) {
   return parseBodyWithLimit(req, res, { maxBytes, optional: true });
+}
+
+/**
+ * Reads exact raw UTF-8 request body string (required for HMAC body signature verification).
+ */
+function readRawBodyWithLimit(req, res, { maxBytes = 65536 } = {}) {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (statusCode, data) => {
+      if (settled || res.headersSent) return;
+      settled = true;
+      if (statusCode !== null) {
+        sendJson(res, statusCode, data);
+        resolve(null);
+      } else {
+        resolve(data);
+      }
+    };
+
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      finish(415, { error: 'Content-Type must be application/json' });
+      return;
+    }
+
+    let size = 0;
+    const chunks = [];
+    req.on('data', chunk => {
+      if (settled || res.headersSent) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        res.setHeader('Connection', 'close');
+        finish(413, { error: `Payload too large (max ${Math.round(maxBytes / 1024)}KB)` });
+        if (typeof res.once === 'function') {
+          res.once('finish', () => {
+            if (typeof req.destroy === 'function' && !req.destroyed) req.destroy();
+          });
+        }
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled || res.headersSent) return;
+      finish(null, Buffer.concat(chunks).toString('utf8'));
+    });
+
+    req.on('error', () => {
+      if (settled || res.headersSent) return;
+      finish(400, { error: 'Stream read error' });
+    });
+  });
+}
+
+const NON_SCAN_HISTORY_FILES = new Set([
+  'advisory-cache.json',
+  'auth-sequences.json',
+  'system-variables.json',
+  'target-systems.json',
+  'cve-db-sync.json',
+  'tenant-ownership.json'
+]);
+
+function collectServerScanHistory(historyDir, useInMemory, jobsMap, { tenantId = null, authEnabled = false } = {}) {
+  if (authEnabled && !tenantId) {
+    return [];
+  }
+  const records = [];
+  if (!useInMemory && historyDir && fs.existsSync(historyDir)) {
+    try {
+      const files = fs.readdirSync(historyDir)
+        .filter(f => f.endsWith('.json') && !NON_SCAN_HISTORY_FILES.has(f))
+        .sort();
+      for (const file of files) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(historyDir, file), 'utf8'));
+          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.results)) {
+            if (authEnabled && (parsed.tenantId || 'default') !== tenantId) {
+              continue;
+            }
+            records.push(parsed);
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+  if (jobsMap instanceof Map) {
+    for (const job of jobsMap.values()) {
+      if (job?.status === 'completed' && job.result && Array.isArray(job.result.results)) {
+        if (authEnabled && (job.tenantId || 'default') !== tenantId) {
+          continue;
+        }
+        records.push({
+          tenantId: job.tenantId || 'default',
+          timestamp: job.result.completedAt || job.createdAt || new Date().toISOString(),
+          targets: Array.isArray(job.targets) ? job.targets : [],
+          results: job.result.results,
+          ...(job.result.stacks ? { stacks: job.result.stacks } : {}),
+          ...(job.result.risk ? { risk: job.result.risk } : {})
+        });
+      }
+    }
+  }
+  return records;
+}
+
+function resolveApiRbacPolicy(req, pathname) {
+  const method = String(req?.method || 'GET').toUpperCase();
+  if (pathname === '/api/auth/me') return { permission: null };
+  if (
+    pathname === '/api/guard/settings' ||
+    pathname.startsWith('/api/guard/settings/') ||
+    pathname === '/api/llm' ||
+    pathname.startsWith('/api/llm/') ||
+    pathname === '/api/checks/scaffold' ||
+    pathname.startsWith('/api/checks/scaffold/') ||
+    pathname === '/api/cves/labs/scaffold' ||
+    pathname.startsWith('/api/cves/labs/scaffold/') ||
+    pathname === '/api/cves/db-sync/schedule' ||
+    pathname.startsWith('/api/cves/db-sync/schedule/') ||
+    pathname === '/api/system/pc-audit' ||
+    pathname.startsWith('/api/system/pc-audit/') ||
+    pathname === '/api/system/doctor' ||
+    pathname.startsWith('/api/system/doctor/')
+  ) {
+    return { permission: 'admin:manage' };
+  }
+  if (pathname === '/api/vault/secrets') {
+    return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
+  }
+  if (pathname === '/api/auth/sessions' || pathname.startsWith('/api/auth/sessions/')) {
+    return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
+  }
+  if (pathname === '/api/auth/variables' || pathname.startsWith('/api/auth/variables/')) {
+    return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
+  }
+  if (pathname === '/api/auth/sequences' || pathname.startsWith('/api/auth/sequences/')) {
+    return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
+  }
+  if (pathname === '/api/auth/record-session' || pathname === '/api/auth/macro-test') {
+    return { permission: 'vault:write' };
+  }
+  if (pathname === '/api/runners/register') return { permission: 'runners:manage' };
+  if (pathname === '/api/runners' || pathname === '/api/runners/jobs' || pathname.startsWith('/api/runners/jobs/')) {
+    return { permission: method === 'POST' ? 'scans:write' : 'scans:read' };
+  }
+  if (pathname === '/api/sbom/correlate' || pathname === '/api/ci/diff') {
+    return { permission: 'scans:read' };
+  }
+  if (pathname === '/api/issues/sync') return { permission: 'issues:sync' };
+  if (pathname === '/api/easm/diff') return { permission: 'easm:read' };
+  if (
+    pathname === '/api/reports/executive' ||
+    pathname === '/api/report/html' ||
+    pathname === '/api/reports/review' ||
+    pathname === '/api/compliance/summary' ||
+    /^\/api\/scan\/[^/]+\/export$/.test(pathname)
+  ) {
+    return { permission: 'reports:read' };
+  }
+  if (method === 'GET') {
+    return { permission: 'scans:read' };
+  }
+  if (pathname === '/api/diff' || pathname === '/api/tools/decode' || pathname === '/api/tools/compare') {
+    return { permission: 'scans:read' };
+  }
+  return { permission: 'scans:write' };
 }
 
 function sendJson(res, status, data) {
@@ -866,6 +1255,22 @@ function broadcastJobEvent(job, evt) {
 async function executeScanJob(job, ctx = {}) {
   let activeGovernedFetch = null;
   try {
+    const jobTenantId = normalizeTenantId(job.tenantId);
+    const scanTaskId = job.taskId || `scan_${job.id}`;
+    if (typeof ctx.setTaskTenant === 'function') {
+      ctx.setTaskTenant(scanTaskId, jobTenantId);
+    }
+    const registerFindingTenant = (findingId) => {
+      if (findingId && typeof ctx.setFindingTenant === 'function') {
+        ctx.setFindingTenant(String(findingId), jobTenantId);
+      }
+    };
+    const registerSnapshotTenant = (snapshotId) => {
+      if (snapshotId && typeof ctx.setSnapshotTenant === 'function') {
+        ctx.setSnapshotTenant(String(snapshotId), jobTenantId);
+      }
+    };
+
     job.progress = 5;
     job.phase = 'starting';
     broadcastJobEvent(job, {
@@ -882,10 +1287,13 @@ async function executeScanJob(job, ctx = {}) {
     const targetPinStore = ctx.targetPinStore || new TargetPinStore({ allowPrivate });
     const customHeaders = job.headers && typeof job.headers === 'object' ? job.headers : {};
     const authHeaders = job.auth ? { Authorization: job.auth } : {};
+    const scopedTrafficStore = typeof ctx.createTenantTrafficStore === 'function'
+      ? ctx.createTenantTrafficStore(jobTenantId)
+      : ctx.trafficStore;
     const governedFetch = createGovernedFetch({
       ...(activeGovernor ? { governor: activeGovernor } : {}),
       ...(Array.isArray(activeScopeRules) && activeScopeRules.length ? { scopeRules: activeScopeRules } : {}),
-      ...(ctx.trafficStore ? { trafficStore: ctx.trafficStore, taskId: `scan_${job.id}` } : {}),
+      ...(scopedTrafficStore ? { trafficStore: scopedTrafficStore, taskId: scanTaskId } : {}),
       ...(ctx.dnsResolver ? { dnsResolver: ctx.dnsResolver } : {}),
       ...(job.sourceIp ? { sourceIp: job.sourceIp } : {}),
       ...(job.sourceIpMap ? { sourceIpMap: job.sourceIpMap } : {}),
@@ -927,22 +1335,25 @@ async function executeScanJob(job, ctx = {}) {
     if (job.authSessionConfig) {
       const cfg = { ...job.authSessionConfig };
       if (cfg.sequenceId && !cfg.loginSequence && ctx.savedSequences?.has(cfg.sequenceId)) {
-        cfg.loginSequence = ctx.savedSequences.get(cfg.sequenceId);
+        const candidateSeq = ctx.savedSequences.get(cfg.sequenceId);
+        if (!ctx.authEnabled || normalizeTenantId(candidateSeq?.tenantId) === jobTenantId) {
+          cfg.loginSequence = candidateSeq;
+        }
       }
-      const mergedJobVarsMap = new Map();
-      if (ctx.systemVariables) {
-        storeSystemVariables(mergedJobVarsMap, Array.from(ctx.systemVariables.values()));
-      }
+      const mergedJobVarsMap = ctx.systemVariables
+        ? getTenantSystemVariablesMap(ctx.systemVariables, jobTenantId)
+        : new Map();
       if (cfg.systemVariables) {
         storeSystemVariables(mergedJobVarsMap, cfg.systemVariables);
       }
       const mergedJobSystemVars = Array.from(mergedJobVarsMap.values());
 
       let authManager;
-      if (cfg.recordedSessionId && ctx.recordedSessions?.has(cfg.recordedSessionId)) {
-        authManager = AuthSessionManager.fromRecordedSession(
-          ctx.recordedSessions.get(cfg.recordedSessionId)
-        );
+      const savedSess = cfg.recordedSessionId && ctx.recordedSessions?.has(cfg.recordedSessionId)
+        ? ctx.recordedSessions.get(cfg.recordedSessionId)
+        : null;
+      if (savedSess && (!ctx.authEnabled || normalizeTenantId(savedSess.tenantId) === jobTenantId)) {
+        authManager = AuthSessionManager.fromRecordedSession(savedSess);
         if (cfg.loginSequence) {
           authManager.loginSequence = normalizeLoginSequence(cfg.loginSequence, authManager.targetUrl || job.targets[0]);
         }
@@ -976,8 +1387,12 @@ async function executeScanJob(job, ctx = {}) {
       }
 
       activeAuthManager = authManager;
-      storeRecordedSession(ctx.recordedSessions, authManager.exportRecordedSession());
+      storeRecordedSession(ctx.recordedSessions, {
+        ...authManager.exportRecordedSession(),
+        tenantId: jobTenantId
+      });
       if (authManager.loginSequence?.actions?.length > 0 && ctx.savedSequences) {
+        authManager.loginSequence.tenantId = jobTenantId;
         storeSavedSequence(ctx.savedSequences, authManager.loginSequence);
         if (!ctx.inMemory && ctx.historyDir) {
           savePersistedSequences(ctx.historyDir, ctx.savedSequences);
@@ -1197,7 +1612,7 @@ async function executeScanJob(job, ctx = {}) {
             if (Array.isArray(targetRbac.findings) && targetRbac.findings.length > 0) {
               targetRbacFindings = targetRbac.findings.map(rf => {
                 const meta = getCheckMeta(rf.checkId || 'bola-mass-assignment');
-                return enrichEngine.enrichFinding(
+                const enriched = enrichEngine.enrichFinding(
                   {
                     target: rf.url || initialTarget,
                     ...rf,
@@ -1205,6 +1620,13 @@ async function executeScanJob(job, ctx = {}) {
                   },
                   { allowPrivate }
                 );
+                if (enriched.status !== 'SAFE' && enriched.status !== 'ERROR') {
+                  registerFindingTenant(`${enriched.checkId}::${enriched.target}`);
+                  registerFindingTenant(`${enriched.checkId}::${initialTarget}`);
+                  registerFindingTenant(`${enriched.checkId}::${normalizedInitialTarget}`);
+                  if (enriched.id) registerFindingTenant(enriched.id);
+                }
+                return enriched;
               });
             }
           } catch {
@@ -1309,38 +1731,45 @@ async function executeScanJob(job, ctx = {}) {
                     meta
                   }, { allowPrivate, capturedTraces: trackedFetch.getTraces() });
 
-                  if (
-                    finding.status !== 'SAFE' &&
-                    finding.status !== 'ERROR' &&
-                    finding.trafficId &&
-                    ctx.evidenceStore &&
-                    typeof ctx.evidenceStore.captureSnapshotFromExchange === 'function' &&
-                    typeof ctx.evidenceStore.bindEvidence === 'function'
-                  ) {
-                    try {
-                      const snap = ctx.evidenceStore.captureSnapshotFromExchange(finding.trafficId, {
-                        taskId: job.taskId || null
-                      });
-                      if (snap?.id) {
-                        const firstQuote = Array.isArray(finding.evidenceQuotes) && finding.evidenceQuotes.length > 0
-                          ? finding.evidenceQuotes[0]
-                          : '';
-                        const findingIdsToBind = new Set([
-                          `${finding.checkId}::${finding.target}`,
-                          `${finding.checkId}::${initialTarget}`,
-                          `${finding.checkId}::${normalizedInitialTarget}`
-                        ]);
-                        for (const fid of findingIdsToBind) {
-                          ctx.evidenceStore.bindEvidence({
-                            findingId: fid,
-                            snapshotId: snap.id,
-                            role: 'proof',
-                            quote: firstQuote
-                          });
+                  if (finding.status !== 'SAFE' && finding.status !== 'ERROR') {
+                    const findingIdsToBind = new Set([
+                      `${finding.checkId}::${finding.target}`,
+                      `${finding.checkId}::${initialTarget}`,
+                      `${finding.checkId}::${normalizedInitialTarget}`
+                    ]);
+                    for (const fid of findingIdsToBind) {
+                      registerFindingTenant(fid);
+                    }
+                    if (finding.id) {
+                      registerFindingTenant(finding.id);
+                    }
+                    if (
+                      finding.trafficId &&
+                      ctx.evidenceStore &&
+                      typeof ctx.evidenceStore.captureSnapshotFromExchange === 'function' &&
+                      typeof ctx.evidenceStore.bindEvidence === 'function'
+                    ) {
+                      try {
+                        const snap = ctx.evidenceStore.captureSnapshotFromExchange(finding.trafficId, {
+                          taskId: scanTaskId
+                        });
+                        if (snap?.id) {
+                          registerSnapshotTenant(snap.id);
+                          const firstQuote = Array.isArray(finding.evidenceQuotes) && finding.evidenceQuotes.length > 0
+                            ? finding.evidenceQuotes[0]
+                            : '';
+                          for (const fid of findingIdsToBind) {
+                            ctx.evidenceStore.bindEvidence({
+                              findingId: fid,
+                              snapshotId: snap.id,
+                              role: 'proof',
+                              quote: firstQuote
+                            });
+                          }
                         }
+                      } catch {
+                        // Non-fatal evidence binding error
                       }
-                    } catch {
-                      // Non-fatal evidence binding error
                     }
                   }
 
@@ -1501,18 +1930,24 @@ async function executeScanJob(job, ctx = {}) {
     let historyFile = null;
     let htmlReportFile = null;
     let jsonReportFile = null;
-    if (!job.noHistory) {
-      historyFile = saveHistory(job.targets, allResults, risk, stacks);
-      if (historyFile && (apiCommunication || runtimeSca || cveCoverage || allDiscoveredMenus.length || allDiscoveredForms.length || allDiscoveredPages.length)) {
+    if (!job.noHistory && !ctx.inMemory) {
+      historyFile = saveHistory(job.targets, allResults, risk, stacks, {
+        tenantId: jobTenantId,
+        ...(ctx.historyDir ? { historyDir: ctx.historyDir } : {})
+      });
+      if (historyFile) {
         try {
           const histRaw = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+          histRaw.tenantId = jobTenantId;
           if (apiCommunication) histRaw.apiCommunication = apiCommunication;
           if (runtimeSca) histRaw.runtimeSca = runtimeSca;
           if (cveCoverage) histRaw.cveCoverage = cveCoverage;
-          histRaw.discoveredMenus = allDiscoveredMenus;
-          histRaw.discoveredForms = allDiscoveredForms;
-          histRaw.discoveredPages = allDiscoveredPages;
-          histRaw.pagesCount = totalPagesFound;
+          if (allDiscoveredMenus.length || allDiscoveredForms.length || allDiscoveredPages.length) {
+            histRaw.discoveredMenus = allDiscoveredMenus;
+            histRaw.discoveredForms = allDiscoveredForms;
+            histRaw.discoveredPages = allDiscoveredPages;
+            histRaw.pagesCount = totalPagesFound;
+          }
           if (rbacMatrix) histRaw.rbacMatrix = rbacMatrix;
           fs.writeFileSync(historyFile, JSON.stringify(histRaw, null, 2));
         } catch {}
@@ -1531,8 +1966,11 @@ async function executeScanJob(job, ctx = {}) {
     let ingestedTask = null;
     if (ctx.graphStore && typeof ctx.graphStore.ingestStaticScanResult === 'function') {
       try {
+        if (typeof ctx.setTaskTenant === 'function') {
+          ctx.setTaskTenant(scanTaskId, jobTenantId);
+        }
         ingestedTask = ctx.graphStore.ingestStaticScanResult({
-          taskId: `scan_${job.id}`,
+          taskId: scanTaskId,
           title: `Scan: ${job.targets.join(', ')}`,
           targets: job.targets,
           results: allResults,
@@ -1541,6 +1979,11 @@ async function executeScanJob(job, ctx = {}) {
           allow_private: allowPrivate,
           allowPrivate
         });
+        for (const fNode of ingestedTask?.findings || []) {
+          if (fNode?.id) {
+            registerFindingTenant(fNode.id);
+          }
+        }
       } catch {}
     }
 
@@ -1563,19 +2006,55 @@ async function executeScanJob(job, ctx = {}) {
           allow_private: allowPrivate,
           allowPrivate,
         });
+        if (typeof ctx.setTaskTenant === 'function') {
+          ctx.setTaskTenant(agentTask.id, jobTenantId);
+        }
         if (typeof ctx.setTaskAllowPrivate === 'function') {
           ctx.setTaskAllowPrivate(agentTask.id, allowPrivate);
         }
-        agentSummary = await ctx.agentEngine.runTaskLoop(agentTask.id, {
-          maxRounds: Number(job.maxAgentRounds || 5),
-          debounceMs: 0,
-          allowPrivate,
-          ...(typeof ctx.getScopeRules === 'function'
-            ? { getScopeRules: ctx.getScopeRules }
-            : Array.isArray(activeScopeRules)
-              ? { scopeRules: [...activeScopeRules] }
-              : {}),
-        });
+        try {
+          agentSummary = await ctx.agentEngine.runTaskLoop(agentTask.id, {
+            maxRounds: Number(job.maxAgentRounds || 5),
+            debounceMs: 0,
+            allowPrivate,
+            ...(typeof ctx.getScopeRules === 'function'
+              ? { getScopeRules: ctx.getScopeRules }
+              : Array.isArray(activeScopeRules)
+                ? { scopeRules: [...activeScopeRules] }
+                : {}),
+          });
+        } finally {
+          const agentFindings = typeof ctx.graphStore.listNodes === 'function'
+            ? ctx.graphStore.listNodes(agentTask.id, { node_type: 'finding' })
+            : [];
+          for (const af of agentFindings) {
+            if (af?.id) {
+              registerFindingTenant(af.id);
+              const snapIds = Array.isArray(af.data?.snapshotIds) ? af.data.snapshotIds : [];
+              for (const sid of snapIds) {
+                registerSnapshotTenant(sid);
+              }
+              if (ctx.evidenceStore && typeof ctx.evidenceStore.getFindingEvidence === 'function') {
+                try {
+                  const ev = ctx.evidenceStore.getFindingEvidence(af.id);
+                  for (const b of ev?.bindings || []) {
+                    if (b?.snapshotId) registerSnapshotTenant(b.snapshotId);
+                  }
+                } catch {}
+              }
+            }
+          }
+          if (ctx.evidenceStore?.db) {
+            try {
+              const snapRows = ctx.evidenceStore.db
+                .prepare('SELECT id FROM evidence_snapshots WHERE task_id = ?')
+                .all(agentTask.id);
+              for (const row of snapRows) {
+                if (row?.id) registerSnapshotTenant(row.id);
+              }
+            } catch {}
+          }
+        }
       } catch {}
     }
 
@@ -1583,22 +2062,24 @@ async function executeScanJob(job, ctx = {}) {
     let targetSystemSummary = null;
     if (job.targetSystemId && ctx.targetSystems?.has(job.targetSystemId)) {
       const sys = ctx.targetSystems.get(job.targetSystemId);
-      sys.lastScanSummary = mergeDeltaScanSummary(
-        sys.lastScanSummary,
-        {
-          scanId: job.id,
-          results: allResults,
-          risk,
-          historyFile,
-          completedAt: completedAtIso
-        },
-        job.scanMode || 'full_profile',
-        job.checks || []
-      );
-      sys.updatedAt = completedAtIso;
-      targetSystemSummary = sys.lastScanSummary;
-      if (!ctx.inMemory && ctx.historyDir) {
-        savePersistedTargetSystems(ctx.historyDir, ctx.targetSystems);
+      if (!ctx.authEnabled || normalizeTenantId(sys?.tenantId) === jobTenantId) {
+        sys.lastScanSummary = mergeDeltaScanSummary(
+          sys.lastScanSummary,
+          {
+            scanId: job.id,
+            results: allResults,
+            risk,
+            historyFile,
+            completedAt: completedAtIso
+          },
+          job.scanMode || 'full_profile',
+          job.checks || []
+        );
+        sys.updatedAt = completedAtIso;
+        targetSystemSummary = sys.lastScanSummary;
+        if (!ctx.inMemory && ctx.historyDir) {
+          savePersistedTargetSystems(ctx.historyDir, ctx.targetSystems);
+        }
       }
     }
 
@@ -1744,9 +2225,343 @@ export function createAppServer(options = {}) {
   const targetSystems = new Map();
   let cveLabBenchmarkInFlight = false;
   let pcLocalAuditInFlight = false;
+  let cveDbSyncInFlight = false;
 
   const historyDir = options.historyDir || path.join(process.cwd(), '.secscan-history');
   const useInMemory = Boolean(options.inMemory);
+
+  const authStore = options.authStore || null;
+  const authEnabled = Boolean(
+    options.authEnabled ||
+    process.env.SECSCAN_AUTH_ENABLED === '1' ||
+    (options.authEnabled !== false && options.authStore)
+  );
+  const secretVault = options.secretVault ||
+    (process.env.SECSCAN_VAULT_KEY ? new SecretVault({ masterKey: process.env.SECSCAN_VAULT_KEY }) : null);
+  const runnerBroker = options.runnerBroker || new RunnerJobBroker();
+  const easmHistoryDir = options.easmHistoryDir || path.join(historyDir, 'easm');
+
+  const authMiddleware = authEnabled
+    ? createAuthMiddleware(authStore, {
+        enabled: true,
+        publicPaths: [
+          '/healthz',
+          '/api/health',
+          '/api/auth/login',
+          '/api/runners/poll',
+          '/api/runners/heartbeat',
+          '/api/runners/complete'
+        ],
+        resolvePolicy: resolveApiRbacPolicy
+      })
+    : null;
+
+  function requirePrincipalAuthz(req, res, permission, targetTenantId = undefined) {
+    if (!authEnabled) {
+      return {
+        principal: null,
+        tenantId: targetTenantId || 'default'
+      };
+    }
+    const principal = req.auth?.principal;
+    try {
+      const result = authStore.authorize(principal, permission, {
+        ...(targetTenantId !== undefined ? { targetTenantId } : {})
+      });
+      return { principal, tenantId: result.tenantId };
+    } catch (err) {
+      const status = err instanceof AuthRbacError ? err.statusCode : 403;
+      sendJson(res, status, { error: err.message });
+      return null;
+    }
+  }
+
+  async function handleSignedRunnerRequest(req, res, maxBytes, handler) {
+    const rawBodyStr = await readRawBodyWithLimit(req, res, { maxBytes });
+    if (rawBodyStr === null) return;
+
+    const runnerId = req.headers['x-secscan-runner-id'];
+    const timestamp = req.headers['x-secscan-timestamp'];
+    const signature = req.headers['x-secscan-signature'];
+    const nonce = req.headers['x-secscan-nonce'];
+
+    let verified;
+    try {
+      verified = runnerBroker.verifyRunnerSignature(runnerId, timestamp, rawBodyStr, signature, { nonce });
+    } catch (err) {
+      const status = err instanceof RunnerAgentError ? err.statusCode : 401;
+      sendJson(res, status, { error: err.message });
+      return;
+    }
+
+    let parsedBody;
+    try {
+      parsedBody = rawBodyStr.trim() ? JSON.parse(rawBodyStr) : {};
+    } catch (err) {
+      sendJson(res, 400, { error: `Invalid JSON body: ${err.message}` });
+      return;
+    }
+    if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+      sendJson(res, 400, { error: 'Request body must be a JSON object' });
+      return;
+    }
+    if (parsedBody.runnerId !== undefined && String(parsedBody.runnerId).trim() !== verified.runnerId) {
+      sendJson(res, 403, { error: 'Runner ID mismatch' });
+      return;
+    }
+
+    try {
+      const result = await handler(verified, parsedBody);
+      sendJson(res, 200, result);
+    } catch (err) {
+      const status = err instanceof RunnerAgentError ? err.statusCode : 400;
+      sendJson(res, status, { error: err.message });
+    }
+  }
+
+  let cveDbSyncState = normalizeCveDbSyncState(
+    options.cveDbSyncState || (!useInMemory ? loadPersistedCveDbSyncState(historyDir) : {})
+  );
+
+  const persistedOwnership = !useInMemory
+    ? loadPersistedTenantOwnership(historyDir)
+    : { tasks: {}, exchanges: {}, rewriteRules: {}, assets: {}, findings: {}, snapshots: {} };
+  const taskTenants = new Map(Object.entries(persistedOwnership.tasks));
+  const exchangeTenants = new Map(Object.entries(persistedOwnership.exchanges));
+  const rewriteRuleTenants = new Map(Object.entries(persistedOwnership.rewriteRules));
+  const assetTenants = new Map(
+    Object.entries(persistedOwnership.assets).map(([assetId, list]) => [
+      assetId,
+      new Set(Array.isArray(list) ? list.map(t => normalizeTenantId(t)) : [])
+    ])
+  );
+  const findingTenants = new Map(Object.entries(persistedOwnership.findings));
+  const snapshotTenants = new Map(Object.entries(persistedOwnership.snapshots));
+
+  function persistTenantOwnership() {
+    if (useInMemory) return;
+    savePersistedTenantOwnership(historyDir, {
+      taskTenants,
+      exchangeTenants,
+      rewriteRuleTenants,
+      assetTenants,
+      findingTenants,
+      snapshotTenants
+    });
+  }
+
+  function setTaskTenant(taskId, tenantId) {
+    if (!taskId) return;
+    taskTenants.set(String(taskId), normalizeTenantId(tenantId));
+    persistTenantOwnership();
+  }
+
+  function resolveTaskTenant(taskId) {
+    if (!taskId) return 'default';
+    const cleanId = String(taskId);
+    if (taskTenants.has(cleanId)) {
+      return normalizeTenantId(taskTenants.get(cleanId));
+    }
+    if (cleanId.startsWith('scan_')) {
+      const job = jobs.get(cleanId.slice(5));
+      if (job) return normalizeTenantId(job.tenantId);
+    }
+    return 'default';
+  }
+
+  function isTaskOwnedByTenant(taskId, tenantId) {
+    return resolveTaskTenant(taskId) === normalizeTenantId(tenantId);
+  }
+
+  function setExchangeTenant(exchangeId, tenantId) {
+    if (!exchangeId) return;
+    exchangeTenants.set(String(exchangeId), normalizeTenantId(tenantId));
+    persistTenantOwnership();
+  }
+
+  function resolveExchangeTenant(exchange) {
+    if (!exchange) return 'default';
+    if (exchange.id && exchangeTenants.has(exchange.id)) {
+      return normalizeTenantId(exchangeTenants.get(exchange.id));
+    }
+    if (exchange.taskId) {
+      return resolveTaskTenant(exchange.taskId);
+    }
+    if (exchange.task_id) {
+      return resolveTaskTenant(exchange.task_id);
+    }
+    return 'default';
+  }
+
+  function isExchangeOwnedByTenant(exchange, tenantId) {
+    return resolveExchangeTenant(exchange) === normalizeTenantId(tenantId);
+  }
+
+  function setRewriteRuleTenant(ruleId, tenantId) {
+    if (!ruleId) return;
+    rewriteRuleTenants.set(String(ruleId), normalizeTenantId(tenantId));
+    persistTenantOwnership();
+  }
+
+  function isRewriteRuleOwnedByTenant(ruleId, tenantId) {
+    const owner = rewriteRuleTenants.has(String(ruleId))
+      ? normalizeTenantId(rewriteRuleTenants.get(String(ruleId)))
+      : 'default';
+    return owner === normalizeTenantId(tenantId);
+  }
+
+  function recordAssetTenant(assetId, tenantId) {
+    if (!assetId) return;
+    const tid = normalizeTenantId(tenantId);
+    let set = assetTenants.get(assetId);
+    if (!set) {
+      set = new Set();
+      assetTenants.set(assetId, set);
+    }
+    if (!set.has(tid)) {
+      set.add(tid);
+      persistTenantOwnership();
+    }
+  }
+
+  function setFindingTenant(findingId, tenantId) {
+    if (!findingId) return;
+    findingTenants.set(String(findingId), normalizeTenantId(tenantId));
+    persistTenantOwnership();
+  }
+
+  function setSnapshotTenant(snapshotId, tenantId) {
+    if (!snapshotId) return;
+    snapshotTenants.set(String(snapshotId), normalizeTenantId(tenantId));
+    persistTenantOwnership();
+  }
+
+  function isSnapshotOwnedByTenant(snapshot, tenantId) {
+    if (!snapshot) return false;
+    const tid = normalizeTenantId(tenantId);
+    if (snapshot.id && snapshotTenants.has(snapshot.id)) {
+      return normalizeTenantId(snapshotTenants.get(snapshot.id)) === tid;
+    }
+    if (snapshot.taskId || snapshot.task_id) {
+      return isTaskOwnedByTenant(snapshot.taskId || snapshot.task_id, tid);
+    }
+    return tid === 'default';
+  }
+
+  function resolveFindingTenant(findingId) {
+    const cleanId = String(findingId || '');
+    if (!cleanId) return null;
+    if (findingTenants.has(cleanId)) {
+      return normalizeTenantId(findingTenants.get(cleanId));
+    }
+    try {
+      const ev = evidenceStore.getFindingEvidence(cleanId);
+      if (ev && Array.isArray(ev.bindings) && ev.bindings.length > 0) {
+        for (const b of ev.bindings) {
+          if (b.snapshotId && snapshotTenants.has(b.snapshotId)) {
+            return normalizeTenantId(snapshotTenants.get(b.snapshotId));
+          }
+          const snap = b.snapshotId ? evidenceStore.getSnapshot(b.snapshotId) : null;
+          if (snap && (snap.taskId || snap.task_id)) {
+            return resolveTaskTenant(snap.taskId || snap.task_id);
+          }
+        }
+        return 'default';
+      }
+    } catch {}
+    try {
+      if (graphStore?.db) {
+        const nodeRow = graphStore.db
+          .prepare('SELECT task_id FROM exploration_nodes WHERE id = ? LIMIT 1')
+          .get(cleanId);
+        if (nodeRow?.task_id) {
+          return resolveTaskTenant(nodeRow.task_id);
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  function isFindingOwnedByTenant(findingId, tenantId) {
+    const owner = resolveFindingTenant(findingId);
+    return owner === null || owner === normalizeTenantId(tenantId);
+  }
+
+  function getCallerOwnedAssetIds(callerTenantId) {
+    const tid = normalizeTenantId(callerTenantId);
+    const ownedIds = new Set();
+    const callerTasks = graphStore.listTasks({ limit: 10000 }).filter(t => isTaskOwnedByTenant(t.id, tid));
+    for (const t of callerTasks) {
+      const res = graphStore.queryAssets({ taskId: t.id, limit: 10000 });
+      for (const a of res.items || []) {
+        if (a?.id) ownedIds.add(a.id);
+      }
+    }
+    for (const [assetId, set] of assetTenants.entries()) {
+      if (set.has(tid)) ownedIds.add(assetId);
+    }
+    return ownedIds;
+  }
+
+  function loadTenantScanOrHistoryRecord(id, callerTenantId) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return { record: null, forbidden: false };
+    const job = jobs.get(cleanId);
+    if (job) {
+      if (authEnabled && normalizeTenantId(job.tenantId) !== normalizeTenantId(callerTenantId)) {
+        return { record: null, forbidden: true };
+      }
+      if (job.result) {
+        return {
+          forbidden: false,
+          record: {
+            tenantId: normalizeTenantId(job.tenantId),
+            targets: job.targets,
+            results: job.result.results || [],
+            risk: job.result.risk,
+            stacks: job.result.stacks || null,
+            apiCommunication: job.result.apiCommunication || null,
+            runtimeSca: job.result.runtimeSca || null,
+            cveCoverage: job.result.cveCoverage || null,
+            discoveredMenus: job.result.discoveredMenus || [],
+            discoveredForms: job.result.discoveredForms || []
+          }
+        };
+      }
+      return { record: null, forbidden: false };
+    }
+    if (authEnabled && useInMemory) {
+      return { record: null, forbidden: false };
+    }
+    const hist = loadHistoryById(cleanId, {
+      tenantId: callerTenantId,
+      authEnabled,
+      ...(options.historyDir || authEnabled ? { historyDir } : {})
+    });
+    return { record: hist || null, forbidden: false };
+  }
+
+  function createTenantTrafficStore(tenantId) {
+    if (!authEnabled) return trafficStore;
+    const tid = normalizeTenantId(tenantId);
+    const proxy = Object.create(trafficStore);
+    proxy.recordExchange = function recordExchangeForTenant(...args) {
+      const rec = trafficStore.recordExchange(...args);
+      if (rec?.id) {
+        setExchangeTenant(rec.id, tid);
+      }
+      return rec;
+    };
+    proxy.recordExternal = function recordExternalForTenant(...args) {
+      const rec = trafficStore.recordExternal(...args);
+      const list = Array.isArray(rec) ? rec : (rec ? [rec] : []);
+      for (const ex of list) {
+        if (ex?.id) setExchangeTenant(ex.id, tid);
+      }
+      return rec;
+    };
+    return proxy;
+  }
 
   if (!useInMemory) {
     loadPersistedSequences(historyDir, savedSequences);
@@ -1756,18 +2571,30 @@ export function createAppServer(options = {}) {
   if (Array.isArray(options.savedSequences)) {
     for (const item of options.savedSequences) {
       if (item && typeof item === 'object') {
-        storeSavedSequence(savedSequences, normalizeLoginSequence(item));
+        const norm = normalizeLoginSequence(item);
+        norm.tenantId = normalizeTenantId(item.tenantId);
+        storeSavedSequence(savedSequences, norm);
       }
     }
   }
   if (options.systemVariables) {
-    storeSystemVariables(systemVariables, options.systemVariables);
+    if (Array.isArray(options.systemVariables)) {
+      for (const item of options.systemVariables) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          storeTenantSystemVariables(systemVariables, normalizeTenantId(item.tenantId), [item]);
+        }
+      }
+    } else {
+      storeTenantSystemVariables(systemVariables, 'default', options.systemVariables);
+    }
   }
   if (Array.isArray(options.targetSystems)) {
     for (const item of options.targetSystems) {
       if (item && typeof item === 'object') {
         try {
-          storeTargetSystem(targetSystems, normalizeTargetSystem(item));
+          const norm = normalizeTargetSystem(item);
+          norm.tenantId = normalizeTenantId(item.tenantId);
+          storeTargetSystem(targetSystems, norm);
         } catch {}
       }
     }
@@ -1843,6 +2670,7 @@ export function createAppServer(options = {}) {
 
   function buildExecutionContext() {
     return {
+      authEnabled,
       graphStore,
       trafficStore,
       evidenceStore,
@@ -1853,6 +2681,12 @@ export function createAppServer(options = {}) {
       targetSystems,
       historyDir,
       inMemory: useInMemory,
+      setTaskTenant,
+      setFindingTenant,
+      setSnapshotTenant,
+      setExchangeTenant,
+      recordAssetTenant,
+      createTenantTrafficStore,
       setTaskAllowPrivate: (taskId, flag) => taskAllowPrivateMap.set(taskId, Boolean(flag)),
       dnsResolver: options.dnsResolver ?? null,
       fetcher: options.fetcher ?? null,
@@ -1916,14 +2750,35 @@ export function createAppServer(options = {}) {
     }
     sys.customHeaders = hdrValidation.headers;
 
-    if (sys.sequenceId && savedSequences.has(sys.sequenceId) && !sys.sequenceName) {
-      sys.sequenceName = savedSequences.get(sys.sequenceId)?.name || sys.sequenceId;
+    const sysTenantId = normalizeTenantId(sys.tenantId);
+    if (sys.sequenceId && savedSequences.has(sys.sequenceId)) {
+      const seqObj = savedSequences.get(sys.sequenceId);
+      if (authEnabled && normalizeTenantId(seqObj?.tenantId) !== sysTenantId) {
+        return {
+          ok: false,
+          status: 403,
+          payload: { error: 'Cross-tenant access denied' }
+        };
+      }
+      if (!sys.sequenceName) {
+        sys.sequenceName = seqObj?.name || sys.sequenceId;
+      }
+    }
+    if (sys.recordedSessionId && recordedSessions.has(sys.recordedSessionId)) {
+      const recSess = recordedSessions.get(sys.recordedSessionId);
+      if (authEnabled && normalizeTenantId(recSess?.tenantId) !== sysTenantId) {
+        return {
+          ok: false,
+          status: 403,
+          payload: { error: 'Cross-tenant access denied' }
+        };
+      }
     }
 
     return { ok: true, system: sys };
   }
 
-  async function launchTargetSystemScan(sys, { runMode = 'full_profile', checks = [] } = {}) {
+  async function launchTargetSystemScan(sys, { runMode = 'full_profile', checks = [], tenantId = null } = {}) {
     const activeRunningJobs = Array.from(jobs.values()).filter(j => j.status === 'running');
     if (activeRunningJobs.length >= 3) {
       return {
@@ -1938,9 +2793,13 @@ export function createAppServer(options = {}) {
     const urlValidation = await validateTargetSystemUrls(sys, { checkDns: true });
     if (!urlValidation.ok) return urlValidation;
 
+    const sysTenantId = normalizeTenantId(tenantId || sys.tenantId);
     let authSessionConfig = null;
-    const savedSeq = sys.sequenceId && savedSequences.has(sys.sequenceId)
-      ? normalizeLoginSequence(savedSequences.get(sys.sequenceId))
+    const savedSeqRaw = sys.sequenceId && savedSequences.has(sys.sequenceId)
+      ? savedSequences.get(sys.sequenceId)
+      : null;
+    const savedSeq = savedSeqRaw && (!authEnabled || normalizeTenantId(savedSeqRaw.tenantId) === sysTenantId)
+      ? normalizeLoginSequence(savedSeqRaw)
       : null;
     const hasAuthConfig = Boolean(
       sys.sequenceId ||
@@ -1950,7 +2809,7 @@ export function createAppServer(options = {}) {
       sys.username
     );
     if (hasAuthConfig) {
-      const effectiveVars = Array.from(systemVariables.values());
+      const effectiveVars = Array.from(getTenantSystemVariablesMap(systemVariables, sysTenantId).values());
       authSessionConfig = {
         targetUrl: sys.targetUrl,
         ...(sys.recordedSessionId ? { recordedSessionId: sys.recordedSessionId } : {}),
@@ -1971,6 +2830,7 @@ export function createAppServer(options = {}) {
     const scanId = crypto.randomUUID();
     const job = {
       id: scanId,
+      tenantId: tenantId || sys.tenantId || 'default',
       status: 'running',
       progress: 0,
       phase: 'initializing',
@@ -2006,6 +2866,7 @@ export function createAppServer(options = {}) {
 
     pruneJobs();
     jobs.set(scanId, job);
+    setTaskTenant(`scan_${scanId}`, sysTenantId);
     executeScanJob(job, buildExecutionContext());
 
     return { ok: true, job };
@@ -2032,7 +2893,11 @@ export function createAppServer(options = {}) {
 
       const runMode = sys.schedule.mode === 'full_profile' ? 'full_profile' : 'open_issues_only';
       const { checks, fallbackToFullProfile } = resolveChecksForTargetSystemRun(sys, runMode);
-      const launched = await launchTargetSystemScan(sys, { runMode, checks });
+      const launched = await launchTargetSystemScan(sys, {
+        runMode,
+        checks,
+        tenantId: sys.tenantId || 'default'
+      });
       if (launched.ok) {
         triggered.push({
           scanId: launched.job.id,
@@ -2047,11 +2912,62 @@ export function createAppServer(options = {}) {
     return triggered;
   }
 
+  async function runDueCveDbSyncSchedule() {
+    if (
+      cveDbSyncInFlight ||
+      !cveDbSyncState?.schedule?.enabled ||
+      !cveDbSyncState.schedule.nextRunAt
+    ) {
+      return { triggered: false };
+    }
+    const dueMs = Date.parse(cveDbSyncState.schedule.nextRunAt);
+    if (Number.isNaN(dueMs) || dueMs > Date.now()) {
+      return { triggered: false };
+    }
+
+    cveDbSyncInFlight = true;
+    try {
+      const nowDate = new Date();
+      cveDbSyncState.schedule.lastTriggeredAt = nowDate.toISOString();
+      cveDbSyncState.schedule.nextRunAt = computeNextCveSyncRunAt(cveDbSyncState.schedule, nowDate);
+      cveDbSyncState.updatedAt = nowDate.toISOString();
+      if (!useInMemory) {
+        savePersistedCveDbSyncState(historyDir, cveDbSyncState);
+      }
+
+      const sched = cveDbSyncState.schedule;
+      const { comparison, audit } = await runCveDbComparisonCheck({
+        provider: sched.provider || 'osv',
+        techTags: sched.techTags || [],
+        packages: sched.packages || '',
+        dbUrl: sched.dbUrl || options.cveFeedUrl || null,
+        includeFeed: true,
+        allowPrivate: defaultAllowPrivate,
+        ...(scopeRules.length ? { scopeRules } : {}),
+        ...(agentDnsResolver ? { dnsResolver: agentDnsResolver } : {}),
+        ...(options.fetcher ? { fetchImpl: options.fetcher } : {}),
+        trigger: 'cron'
+      });
+
+      cveDbSyncState.lastComparison = comparison;
+      cveDbSyncState.updatedAt = new Date().toISOString();
+      if (!useInMemory) {
+        savePersistedCveDbSyncState(historyDir, cveDbSyncState);
+      }
+      return { triggered: true, comparison, audit };
+    } catch (err) {
+      return { triggered: false, error: err.message };
+    } finally {
+      cveDbSyncInFlight = false;
+    }
+  }
+
   const scheduleIntervalMs = Math.max(1000, Number(options.schedulePollIntervalMs) || 15000);
   const scheduleTimer = options.enableScheduler === false
     ? null
     : setInterval(() => {
         runDueScheduledTargetSystems().catch(() => {});
+        runDueCveDbSyncSchedule().catch(() => {});
       }, scheduleIntervalMs);
   if (scheduleTimer && typeof scheduleTimer.unref === 'function') {
     scheduleTimer.unref();
@@ -2082,6 +2998,598 @@ export function createAppServer(options = {}) {
 
     const pathname = parsedUrl.pathname;
     const method = req.method ? req.method.toUpperCase() : 'GET';
+
+    // ── Opt-In Enterprise Auth / RBAC Middleware ────────────────────────────
+    if (authEnabled && (pathname === '/healthz' || pathname.startsWith('/api/'))) {
+      const authOutcome = await authMiddleware(req, res);
+      if (!authOutcome?.allowed) {
+        return;
+      }
+    } else if (!authEnabled) {
+      req.auth = { mode: 'local-single-user', authenticated: true };
+    }
+
+    // ── Health / Auth / Vault / Runners / P1-P3 Enterprise APIs ─────────────
+    if (method === 'GET' && (pathname === '/healthz' || pathname === '/api/health')) {
+      sendJson(res, 200, { status: 'ok', authEnabled });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/login') {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const rawEmail = typeof body.email === 'string' && body.email.trim() ? body.email.trim().toLowerCase() : null;
+      const rawUserId = typeof body.userId === 'string' && body.userId.trim() ? body.userId.trim() : null;
+      const rawPassword = typeof body.password === 'string' ? body.password : '';
+      if (!rawPassword || (!rawEmail && !rawUserId)) {
+        sendJson(res, 400, { error: 'email (or userId) and password are required' });
+        return;
+      }
+
+      let resolvedTenantId = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : null;
+      let principal = null;
+      if (!resolvedTenantId) {
+        const matches = [];
+        for (const org of authStore.listOrgs()) {
+          const users = authStore.listUsers(org.tenantId);
+          for (const u of users) {
+            const matchesIdentity = rawUserId
+              ? u.userId === rawUserId
+              : (rawEmail ? u.email === rawEmail : false);
+            if (matchesIdentity) {
+              matches.push(org.tenantId);
+              break;
+            }
+          }
+        }
+        if (matches.length > 1) {
+          const authenticatedPrincipals = [];
+          for (const candidateTenantId of matches) {
+            try {
+              const candidatePrincipal = authStore.authenticateUser({
+                tenantId: candidateTenantId,
+                ...(rawUserId ? { userId: rawUserId } : {}),
+                ...(rawEmail ? { email: rawEmail } : {}),
+                password: rawPassword
+              });
+              authenticatedPrincipals.push(candidatePrincipal);
+            } catch {
+              // Evaluate all matching tenants with constant-time scrypt checks to prevent account enumeration
+            }
+          }
+          if (authenticatedPrincipals.length === 0) {
+            sendJson(res, 401, { error: 'Invalid credentials' });
+            return;
+          }
+          if (authenticatedPrincipals.length >= 2) {
+            sendJson(res, 400, { error: 'tenantId is required when credentials match multiple tenants' });
+            return;
+          }
+          principal = authenticatedPrincipals[0];
+        } else {
+          resolvedTenantId = matches[0] || authStore.listOrgs()[0]?.tenantId || 'default';
+        }
+      }
+
+      try {
+        if (!principal) {
+          principal = authStore.authenticateUser({
+            tenantId: resolvedTenantId,
+            ...(rawUserId ? { userId: rawUserId } : {}),
+            ...(rawEmail ? { email: rawEmail } : {}),
+            password: rawPassword
+          });
+        }
+        const token = authStore.signSessionToken({
+          tenantId: principal.tenantId,
+          userId: principal.userId,
+          role: principal.role
+        });
+        sendJson(res, 200, {
+          token,
+          accessToken: token,
+          userId: principal.userId,
+          tenantId: principal.tenantId,
+          email: principal.email,
+          role: principal.role
+        });
+      } catch (err) {
+        const status = err instanceof AuthRbacError ? err.statusCode : 401;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/me') {
+      const p = req.auth?.principal || null;
+      sendJson(res, 200, {
+        authenticated: Boolean(req.auth?.authenticated),
+        mode: req.auth?.mode || 'local-single-user',
+        ...(p ? {
+          userId: p.userId || null,
+          keyId: p.keyId || null,
+          tenantId: p.tenantId,
+          role: p.role,
+          authType: p.authType,
+          principal: p
+        } : {})
+      });
+      return;
+    }
+
+    if (pathname === '/api/vault/secrets' && (method === 'GET' || method === 'POST' || method === 'DELETE')) {
+      if (!secretVault) {
+        sendJson(res, 503, { error: 'Secret vault is not configured' });
+        return;
+      }
+
+      if (method === 'GET') {
+        const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+        const authz = requirePrincipalAuthz(req, res, 'vault:read', requestedTenant);
+        if (!authz) return;
+        try {
+          const secrets = secretVault.listMetadata(authz.tenantId);
+          sendJson(res, 200, { tenantId: authz.tenantId, secrets });
+        } catch (err) {
+          const status = err instanceof AuthRbacError ? err.statusCode : 400;
+          sendJson(res, status, { error: err.message });
+        }
+        return;
+      }
+
+      if (method === 'POST') {
+        const body = await parseJsonBody(req, res);
+        if (!body) return;
+        if (typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { error: 'Request body must be a JSON object' });
+          return;
+        }
+        const requestedTenant = body.tenantId ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+        const authz = requirePrincipalAuthz(req, res, 'vault:write', requestedTenant);
+        if (!authz) return;
+        try {
+          const meta = secretVault.set(authz.tenantId, body.name, body.value);
+          if (authStore) {
+            authStore.recordAudit({
+              tenantId: authz.tenantId,
+              actorId: authz.principal?.userId || authz.principal?.keyId || null,
+              actorRole: authz.principal?.role || null,
+              action: 'vault.secret_set',
+              resource: `vault:${meta.name}`,
+              outcome: 'allowed',
+              statusCode: 201
+            });
+          }
+          sendJson(res, 201, { secret: meta });
+        } catch (err) {
+          const status = err instanceof AuthRbacError ? err.statusCode : 400;
+          sendJson(res, status, { error: err.message });
+        }
+        return;
+      }
+
+      if (method === 'DELETE') {
+        const body = await parseOptionalJsonBody(req, res);
+        if (!body) return;
+        if (typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { error: 'Request body must be a JSON object' });
+          return;
+        }
+        const requestedTenant = body.tenantId ?? parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+        const authz = requirePrincipalAuthz(req, res, 'vault:write', requestedTenant);
+        if (!authz) return;
+        const secretName = typeof body.name === 'string' && body.name.trim()
+          ? body.name.trim()
+          : (parsedUrl.searchParams.get('name') || '').trim();
+        if (!secretName) {
+          sendJson(res, 400, { error: 'Secret name is required' });
+          return;
+        }
+        try {
+          const deleted = secretVault.delete(authz.tenantId, secretName);
+          if (authStore) {
+            authStore.recordAudit({
+              tenantId: authz.tenantId,
+              actorId: authz.principal?.userId || authz.principal?.keyId || null,
+              actorRole: authz.principal?.role || null,
+              action: 'vault.secret_deleted',
+              resource: `vault:${secretName}`,
+              outcome: 'allowed',
+              statusCode: 200
+            });
+          }
+          sendJson(res, 200, { deleted, tenantId: authz.tenantId, name: secretName });
+        } catch (err) {
+          const status = err instanceof AuthRbacError ? err.statusCode : 400;
+          sendJson(res, status, { error: err.message });
+        }
+        return;
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/runners/register') {
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = body.tenantId ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+      const authz = requirePrincipalAuthz(req, res, 'runners:manage', requestedTenant);
+      if (!authz) return;
+      try {
+        const runner = runnerBroker.registerRunner({
+          runnerId: body.runnerId,
+          tenantId: authz.tenantId,
+          name: body.name,
+          labels: body.labels,
+          secret: body.secret
+        });
+        sendJson(res, 201, { runner });
+      } catch (err) {
+        const status = err instanceof RunnerAgentError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/runners') {
+      const queryTenant = parsedUrl.searchParams.get('tenantId');
+      const targetTenant = authEnabled ? (queryTenant ?? req.auth.principal.tenantId) : (queryTenant ?? null);
+      const authz = requirePrincipalAuthz(req, res, 'scans:read', targetTenant ?? undefined);
+      if (!authz) return;
+      try {
+        const runners = runnerBroker.listRunners({
+          tenantId: authEnabled ? authz.tenantId : targetTenant
+        });
+        sendJson(res, 200, { runners });
+      } catch (err) {
+        const status = err instanceof RunnerAgentError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/runners/jobs') {
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = body.tenantId ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+      const authz = requirePrincipalAuthz(req, res, 'scans:write', requestedTenant);
+      if (!authz) return;
+      try {
+        const effectiveAllowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
+        const job = runnerBroker.enqueueJob({
+          tenantId: authz.tenantId,
+          target: body.target,
+          profile: body.profile,
+          checks: body.checks,
+          labels: body.labels,
+          createdBy: authz.principal?.userId || authz.principal?.keyId || null,
+          allowPrivate: effectiveAllowPrivate
+        });
+        sendJson(res, 201, { job });
+      } catch (err) {
+        const status = err instanceof RunnerAgentError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/runners/jobs') {
+      const queryTenant = parsedUrl.searchParams.get('tenantId');
+      const targetTenant = authEnabled ? (queryTenant ?? req.auth.principal.tenantId) : (queryTenant ?? null);
+      const authz = requirePrincipalAuthz(req, res, 'scans:read', targetTenant ?? undefined);
+      if (!authz) return;
+      try {
+        const jobsList = runnerBroker.listJobs({
+          tenantId: authEnabled ? authz.tenantId : targetTenant
+        });
+        sendJson(res, 200, { jobs: jobsList });
+      } catch (err) {
+        const status = err instanceof RunnerAgentError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    const runnerJobMatch = pathname.match(/^\/api\/runners\/jobs\/([A-Za-z0-9._-]+)$/);
+    if (method === 'GET' && runnerJobMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+      try {
+        const job = runnerBroker.getJob(runnerJobMatch[1], {
+          tenantId: authEnabled ? authz.tenantId : null
+        });
+        if (!job) {
+          sendJson(res, 404, { error: 'Runner job not found' });
+          return;
+        }
+        sendJson(res, 200, { job });
+      } catch (err) {
+        const status = err instanceof RunnerAgentError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/runners/poll') {
+      await handleSignedRunnerRequest(req, res, 65536, (verified, body) => {
+        const job = runnerBroker.pollJob(verified.runnerId, {
+          ...(body.leaseMs !== undefined ? { leaseMs: body.leaseMs } : {})
+        });
+        return { job };
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/runners/heartbeat') {
+      await handleSignedRunnerRequest(req, res, 65536, (verified, body) => {
+        return runnerBroker.heartbeat(verified.runnerId, body.jobId, body.leaseToken, {
+          ...(body.extendMs !== undefined ? { extendMs: body.extendMs } : {})
+        });
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/runners/complete') {
+      await handleSignedRunnerRequest(req, res, MAX_RESULT_PAYLOAD_BYTES + 65536, (verified, body) => {
+        return runnerBroker.completeJob(verified.runnerId, body.jobId, body.leaseToken, {
+          status: body.status,
+          results: body.results,
+          summary: body.summary,
+          error: body.error
+        });
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/sbom/correlate') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+      const body = await parseJsonBody(req, res, 5 * 1024 * 1024);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      // SECURITY: Never accept arbitrary server filesystem paths over HTTP
+      if (body.repoPath !== undefined) {
+        sendJson(res, 400, { error: 'repoPath is not permitted over HTTP API; supply inline CycloneDX JSON via cyclonedx' });
+        return;
+      }
+      const rawCycloneDx = body.cyclonedx;
+      const isInlineJsonObj = rawCycloneDx && typeof rawCycloneDx === 'object' && !Array.isArray(rawCycloneDx) && !Buffer.isBuffer(rawCycloneDx);
+      const isInlineJsonStr = typeof rawCycloneDx === 'string' && rawCycloneDx.trim().startsWith('{');
+      if (!isInlineJsonObj && !isInlineJsonStr) {
+        sendJson(res, 400, { error: 'Inline CycloneDX JSON payload (cyclonedx) is required' });
+        return;
+      }
+      if (body.dastFindings !== undefined && body.dastFindings !== null && typeof body.dastFindings !== 'object') {
+        sendJson(res, 400, { error: 'dastFindings must be an array or report object' });
+        return;
+      }
+      if (body.dastContext !== undefined && body.dastContext !== null && (typeof body.dastContext !== 'object' || Array.isArray(body.dastContext))) {
+        sendJson(res, 400, { error: 'dastContext must be a JSON object' });
+        return;
+      }
+      try {
+        const sbom = parseCycloneDxSbom(rawCycloneDx);
+        const correlation = correlateCodeWithDast(sbom, body.dastFindings ?? [], {
+          ...(body.dastContext ? { dastContext: body.dastContext } : {})
+        });
+        sendJson(res, 200, {
+          sbom: {
+            bomFormat: sbom.bomFormat,
+            specVersion: sbom.specVersion,
+            serialNumber: sbom.serialNumber,
+            componentsCount: sbom.componentsCount,
+            packages: sbom.packages
+          },
+          ...correlation
+        });
+      } catch (err) {
+        const status = err instanceof CorrelatorError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/ci/diff') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+      const body = await parseJsonBody(req, res, 2 * 1024 * 1024);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      // SECURITY: Never load filesystem paths over HTTP
+      if (typeof body.baselineFindings === 'string' || typeof body.currentFindings === 'string') {
+        sendJson(res, 400, { error: 'Filesystem paths are not accepted over HTTP; pass inline findings arrays or report objects' });
+        return;
+      }
+      try {
+        const includeSuspicious = body.includeSuspicious !== undefined ? Boolean(body.includeSuspicious) : true;
+        const diff = diffScanAgainstBaseline(body.currentFindings ?? [], body.baselineFindings ?? [], {
+          includeSuspicious
+        });
+        const gate = evaluateCiGate(diff, {
+          failOnNew: body.failOnNew ?? 'high',
+          ...(body.failOnTotal !== undefined ? { failOnTotal: body.failOnTotal } : {}),
+          includeSuspicious: Boolean(body.includeSuspicious)
+        });
+        const prCommentMarkdown = formatPrCommentMarkdown(diff, gate);
+        let verifyFixPlan = null;
+        if (diff.newFindings.length > 0) {
+          try {
+            verifyFixPlan = buildVerifyFixPlan(diff.newFindings);
+          } catch {}
+        }
+        sendJson(res, 200, {
+          ...gate,
+          diff,
+          gate,
+          prCommentMarkdown,
+          verifyFixPlan
+        });
+      } catch (err) {
+        const status = err instanceof CiGateError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/issues/sync') {
+      const authz = requirePrincipalAuthz(req, res, 'issues:sync');
+      if (!authz) return;
+      const body = await parseJsonBody(req, res, 2 * 1024 * 1024);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const provider = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+      if (!TRACKER_PROVIDERS.includes(provider)) {
+        sendJson(res, 400, { error: `Invalid provider; expected one of: ${TRACKER_PROVIDERS.join(', ')}` });
+        return;
+      }
+      if (!body.config || typeof body.config !== 'object' || Array.isArray(body.config)) {
+        sendJson(res, 400, { error: 'config object is required' });
+        return;
+      }
+      try {
+        if (!defaultAllowPrivate && Boolean(body.config.allowPrivate)) {
+          sendJson(res, 403, { error: 'allowPrivate is disabled by server policy' });
+          return;
+        }
+        const effectiveAllowPrivate = defaultAllowPrivate
+          ? (body.config.allowPrivate !== undefined ? Boolean(body.config.allowPrivate) : true)
+          : false;
+        const trackerEndpointUrl = provider === 'jira'
+          ? body.config.baseUrl
+          : (body.config.apiUrl !== undefined
+              ? body.config.apiUrl
+              : (provider === 'linear' ? 'https://api.linear.app/graphql' : 'https://api.github.com'));
+        if (typeof trackerEndpointUrl === 'string' && trackerEndpointUrl.trim()) {
+          const endpointGate = evaluateAssetGate(trackerEndpointUrl.trim(), { rules: scopeRules });
+          if (!endpointGate.allowed) {
+            sendJson(res, 403, {
+              error: redactSecretsInText(endpointGate.reason),
+              code: endpointGate.code || 'TARGET_RULE_BLOCKED'
+            });
+            return;
+          }
+        }
+        const adapter = createIssueTrackerAdapter(provider, {
+          ...body.config,
+          allowPrivate: effectiveAllowPrivate,
+          scopeRules,
+          ...(agentDnsResolver ? { dnsResolver: agentDnsResolver } : {}),
+          ...(options.fetcher ? { fetcher: options.fetcher } : {})
+        });
+        const syncResult = await reconcileFindingsWithTracker(adapter, body.findings ?? [], {
+          ...(body.scannedTargets !== undefined ? { scannedTargets: body.scannedTargets } : {}),
+          dryRun: body.dryRun !== undefined ? Boolean(body.dryRun) : false,
+          ...(body.minSeverity !== undefined ? { minSeverity: body.minSeverity } : {}),
+          ...(body.includeSuspicious !== undefined ? { includeSuspicious: Boolean(body.includeSuspicious) } : {}),
+          ...(body.autoClose !== undefined ? { autoClose: Boolean(body.autoClose) } : {})
+        });
+        sendJson(res, 200, syncResult);
+      } catch (err) {
+        const status = err instanceof IssueTrackerError
+          ? (err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 400)
+          : 400;
+        sendJson(res, status, { error: redactSecretsInText(err.message) });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/easm/diff') {
+      const authz = requirePrincipalAuthz(req, res, 'easm:read');
+      if (!authz) return;
+      const body = await parseJsonBody(req, res, 2 * 1024 * 1024);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      if (!body.currentInventory || typeof body.currentInventory !== 'object' || Array.isArray(body.currentInventory)) {
+        sendJson(res, 400, { error: 'currentInventory object is required' });
+        return;
+      }
+      if (body.baselineInventory !== undefined && body.baselineInventory !== null && (typeof body.baselineInventory !== 'object' || Array.isArray(body.baselineInventory))) {
+        sendJson(res, 400, { error: 'baselineInventory must be an object or null' });
+        return;
+      }
+      try {
+        const cleanDomain = validateRootDomain(body.domain);
+        const tenantEasmDir = authEnabled ? path.join(easmHistoryDir, authz.tenantId) : easmHistoryDir;
+        const baselineInv = body.baselineInventory !== undefined
+          ? body.baselineInventory
+          : (!useInMemory ? loadLatestEasmSnapshot(cleanDomain, { baseDir: tenantEasmDir }) : null);
+        const diff = diffAssetInventories({ ...body.currentInventory, domain: cleanDomain }, baselineInv);
+        sendJson(res, 200, diff);
+      } catch (err) {
+        const status = err instanceof EasmError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    if ((method === 'GET' || method === 'POST') && pathname === '/api/reports/executive') {
+      const authz = requirePrincipalAuthz(req, res, 'reports:read');
+      if (!authz) return;
+      let body = {};
+      if (method === 'POST') {
+        body = await parseOptionalJsonBody(req, res, 5 * 1024 * 1024);
+        if (!body) return;
+        if (typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { error: 'Request body must be a JSON object' });
+          return;
+        }
+        if (body.scanHistory !== undefined && !Array.isArray(body.scanHistory)) {
+          sendJson(res, 400, { error: 'scanHistory must be an array' });
+          return;
+        }
+      }
+      const scanHistory = Array.isArray(body.scanHistory)
+        ? body.scanHistory
+        : collectServerScanHistory(historyDir, useInMemory, jobs, {
+            tenantId: authz.tenantId,
+            authEnabled
+          });
+      const metrics = computeExecutiveMetrics(scanHistory, {
+        ...(body.slaDays && typeof body.slaDays === 'object' ? { slaDays: body.slaDays } : {})
+      });
+      const format = (parsedUrl.searchParams.get('format') || body.format || 'json').toLowerCase().trim();
+      if (format === 'html') {
+        const html = renderExecutiveHtmlReport(metrics, {
+          ...(typeof body.orgName === 'string' && body.orgName.trim() ? { orgName: body.orgName.trim() } : {}),
+          ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {})
+        });
+        const buf = Buffer.from(html, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': buf.length
+        });
+        res.end(buf);
+        return;
+      }
+      sendJson(res, 200, metrics);
+      return;
+    }
 
     // ── API: GET /api/meta ───────────────────────────────────────────────────
     if (method === 'GET' && pathname === '/api/meta') {
@@ -2203,6 +3711,164 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    // ── API: GET /api/cves/db-sync, PUT|POST /api/cves/db-sync/schedule & POST /api/cves/db-sync/run ─
+    if (method === 'GET' && pathname === '/api/cves/db-sync') {
+      sendJson(res, 200, {
+        state: cveDbSyncState,
+        inFlight: cveDbSyncInFlight,
+        providers: Object.values(CVE_DB_PROVIDERS),
+        intervals: CVE_SYNC_INTERVAL_MINUTES
+      });
+      return;
+    }
+
+    if ((method === 'PUT' || method === 'POST') && pathname === '/api/cves/db-sync/schedule') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
+      const body = await parseOptionalJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const rawSched = body.schedule && typeof body.schedule === 'object' && !Array.isArray(body.schedule)
+        ? body.schedule
+        : body;
+      const rawDbUrl = typeof rawSched.dbUrl === 'string' && rawSched.dbUrl.trim()
+        ? rawSched.dbUrl.trim()
+        : null;
+      let validatedDbUrl = rawSched.dbUrl !== undefined ? null : cveDbSyncState.schedule?.dbUrl;
+      if (rawDbUrl) {
+        const gated = validateAndGateUrl(rawDbUrl, {
+          allowPrivate: defaultAllowPrivate,
+          scopeRules,
+          normalizeBare: true
+        });
+        if (!gated.ok) {
+          sendJson(res, gated.status, gated.payload);
+          return;
+        }
+        validatedDbUrl = gated.url;
+      }
+
+      cveDbSyncState = normalizeCveDbSyncState(
+        {
+          schedule: {
+            ...rawSched,
+            ...(rawSched.dbUrl !== undefined ? { dbUrl: validatedDbUrl } : {})
+          }
+        },
+        cveDbSyncState
+      );
+      if (!useInMemory) {
+        savePersistedCveDbSyncState(historyDir, cveDbSyncState);
+      }
+      sendJson(res, 200, { state: cveDbSyncState });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/cves/db-sync/run') {
+      if (cveDbSyncInFlight) {
+        sendJson(res, 429, { error: 'A CVE database sync comparison is already in progress' });
+        return;
+      }
+      const body = await parseOptionalJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      if (body.advisories !== undefined && body.advisories !== null && !Array.isArray(body.advisories)) {
+        sendJson(res, 400, { error: 'advisories must be an array' });
+        return;
+      }
+      if (cveDbSyncInFlight) {
+        sendJson(res, 429, { error: 'A CVE database sync comparison is already in progress' });
+        return;
+      }
+
+      if (body.schedule && typeof body.schedule === 'object' && !Array.isArray(body.schedule)) {
+        if (typeof body.schedule.dbUrl === 'string' && body.schedule.dbUrl.trim()) {
+          const gatedSchedUrl = validateAndGateUrl(body.schedule.dbUrl.trim(), {
+            allowPrivate: defaultAllowPrivate,
+            scopeRules,
+            normalizeBare: true
+          });
+          if (!gatedSchedUrl.ok) {
+            sendJson(res, gatedSchedUrl.status, gatedSchedUrl.payload);
+            return;
+          }
+          body.schedule.dbUrl = gatedSchedUrl.url;
+        }
+        cveDbSyncState = normalizeCveDbSyncState({ schedule: body.schedule }, cveDbSyncState);
+      }
+
+      const provider = String(body.provider || body.dbProvider || cveDbSyncState.schedule?.provider || 'osv').trim();
+      const techTags = body.techTags !== undefined && body.techTags !== null
+        ? (Array.isArray(body.techTags)
+            ? body.techTags
+            : String(body.techTags).split(',').map(s => s.trim()).filter(Boolean))
+        : (cveDbSyncState.schedule?.techTags || []);
+      const packages = body.packages !== undefined && body.packages !== null
+        ? body.packages
+        : (cveDbSyncState.schedule?.packages || '');
+
+      let dbUrl = cveDbSyncState.schedule?.dbUrl || options.cveFeedUrl || null;
+      const explicitDbUrl = body.dbUrl ?? body.feedUrl;
+      if (typeof explicitDbUrl === 'string' && explicitDbUrl.trim()) {
+        const gated = validateAndGateUrl(explicitDbUrl.trim(), {
+          allowPrivate: defaultAllowPrivate,
+          scopeRules,
+          normalizeBare: true
+        });
+        if (!gated.ok) {
+          sendJson(res, gated.status, gated.payload);
+          return;
+        }
+        dbUrl = gated.url;
+      }
+
+      cveDbSyncInFlight = true;
+      try {
+        const { comparison, audit } = await runCveDbComparisonCheck({
+          provider,
+          techTags,
+          packages,
+          dbUrl,
+          advisories: body.advisories ?? null,
+          externalPayload: body.externalPayload ?? null,
+          includeFeed: body.includeFeed !== undefined ? Boolean(body.includeFeed) : true,
+          allowPrivate: defaultAllowPrivate,
+          ...(scopeRules.length ? { scopeRules } : {}),
+          ...(agentDnsResolver ? { dnsResolver: agentDnsResolver } : {}),
+          ...(options.fetcher ? { fetchImpl: options.fetcher } : {}),
+          trigger: 'manual'
+        });
+
+        cveDbSyncState.lastComparison = comparison;
+        cveDbSyncState.schedule.lastTriggeredAt = comparison.comparedAt;
+        if (cveDbSyncState.schedule.enabled) {
+          cveDbSyncState.schedule.nextRunAt = computeNextCveSyncRunAt(cveDbSyncState.schedule, new Date());
+        }
+        cveDbSyncState.updatedAt = new Date().toISOString();
+        if (!useInMemory) {
+          savePersistedCveDbSyncState(historyDir, cveDbSyncState);
+        }
+
+        sendJson(res, 200, {
+          state: cveDbSyncState,
+          comparison,
+          audit
+        });
+      } catch (err) {
+        const status = err instanceof CveCatalogError || err.name === 'CveCatalogError' ? 400 : 500;
+        sendJson(res, status, { error: err.message });
+      } finally {
+        cveDbSyncInFlight = false;
+      }
+      return;
+    }
+
     // ── API: GET /api/cves/labs & POST /api/cves/labs/run ────────────────────
     if (method === 'GET' && pathname === '/api/cves/labs') {
       try {
@@ -2263,6 +3929,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/cves/labs/scaffold ────────────────────────────────────
     if (method === 'POST' && pathname === '/api/cves/labs/scaffold') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       if (typeof body !== 'object' || Array.isArray(body)) {
@@ -2294,6 +3962,8 @@ export function createAppServer(options = {}) {
 
     // ── API: GET /api/system/pc-audit ────────────────────────────────────────
     if (method === 'GET' && pathname === '/api/system/pc-audit') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       if (pcLocalAuditInFlight) {
         sendJson(res, 429, { error: 'A local PC security audit is already in progress.' });
         return;
@@ -2588,6 +4258,14 @@ export function createAppServer(options = {}) {
     if (method === 'POST' && pathname === '/api/scan') {
       const body = await parseJsonBody(req, res);
       if (!body) return;
+      const authz = requirePrincipalAuthz(
+        req,
+        res,
+        'scans:write',
+        body.tenantId !== undefined ? body.tenantId : undefined
+      );
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
 
       const {
         target,
@@ -2755,7 +4433,7 @@ export function createAppServer(options = {}) {
 
       const hasAuthSessionObj = Boolean(authSession && typeof authSession === 'object' && !Array.isArray(authSession));
       const rawSystemVariables = body.systemVariables ?? (hasAuthSessionObj ? authSession.systemVariables : null);
-      const scanVarsMap = new Map(systemVariables);
+      const scanVarsMap = getTenantSystemVariablesMap(systemVariables, callerTenantId);
       if (rawSystemVariables) {
         storeSystemVariables(scanVarsMap, rawSystemVariables);
       }
@@ -2802,6 +4480,13 @@ export function createAppServer(options = {}) {
         : (hasAuthSessionObj && typeof authSession.recordedSessionId === 'string' && authSession.recordedSessionId.trim()
           ? authSession.recordedSessionId.trim()
           : null);
+      if (cleanRecordedSessionId && recordedSessions.has(cleanRecordedSessionId)) {
+        const recSess = recordedSessions.get(cleanRecordedSessionId);
+        if (authEnabled && normalizeTenantId(recSess?.tenantId) !== callerTenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+      }
       const rawSequenceId = sequenceId ?? (hasAuthSessionObj ? authSession.sequenceId : null);
       const cleanSequenceId = typeof rawSequenceId === 'string' && rawSequenceId.trim()
         ? rawSequenceId.trim()
@@ -2811,17 +4496,28 @@ export function createAppServer(options = {}) {
       const effectiveRestrictions = restrictions ?? (hasAuthSessionObj ? authSession.restrictions : null);
       const effectiveSessionDetection = sessionDetection ?? (hasAuthSessionObj ? authSession.sessionDetection : null);
 
-      const savedSeqForScan = cleanSequenceId && savedSequences.has(cleanSequenceId)
-        ? savedSequences.get(cleanSequenceId)
-        : null;
+      let savedSeqForScan = null;
+      if (cleanSequenceId && savedSequences.has(cleanSequenceId)) {
+        const candidateSeq = savedSequences.get(cleanSequenceId);
+        if (authEnabled && normalizeTenantId(candidateSeq?.tenantId) !== callerTenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        savedSeqForScan = candidateSeq;
+      }
       let validatedLoginSequence = null;
       if (rawLoginSequence !== null && rawLoginSequence !== undefined) {
         try {
           const parsedSeq = parseLsrSequence(rawLoginSequence);
-          const matchingSaved = savedSeqForScan ||
-            (parsedSeq.sequenceId && savedSequences.has(parsedSeq.sequenceId)
-              ? savedSequences.get(parsedSeq.sequenceId)
-              : null);
+          let matchingSaved = savedSeqForScan;
+          if (!matchingSaved && parsedSeq.sequenceId && savedSequences.has(parsedSeq.sequenceId)) {
+            const candidateSeq = savedSequences.get(parsedSeq.sequenceId);
+            if (authEnabled && normalizeTenantId(candidateSeq?.tenantId) !== callerTenantId) {
+              sendJson(res, 403, { error: 'Cross-tenant access denied' });
+              return;
+            }
+            matchingSaved = candidateSeq;
+          }
           validatedLoginSequence = mergeSavedSequenceSecrets(parsedSeq, matchingSaved);
         } catch (err) {
           sendJson(res, 400, { error: err.message });
@@ -2929,6 +4625,13 @@ export function createAppServer(options = {}) {
       let resolvedTargetSystemId = typeof body.targetSystemId === 'string' && body.targetSystemId.trim()
         ? body.targetSystemId.trim()
         : null;
+      if (resolvedTargetSystemId && targetSystems.has(resolvedTargetSystemId)) {
+        const existingSys = targetSystems.get(resolvedTargetSystemId);
+        if (authEnabled && normalizeTenantId(existingSys?.tenantId) !== callerTenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+      }
       const resolvedScanMode = body.scanMode === 'open_issues_only' ? 'open_issues_only' : 'full_profile';
 
       if (body.saveAsTargetSystem && !resolvedTargetSystemId) {
@@ -2955,6 +4658,7 @@ export function createAppServer(options = {}) {
             authHeader: typeof auth === 'string' && auth.trim() ? auth.trim() : null,
             customHeaders: validatedCustomHeaders
           });
+          newSys.tenantId = callerTenantId;
           storeTargetSystem(targetSystems, newSys);
           if (!useInMemory) {
             savePersistedTargetSystems(historyDir, targetSystems);
@@ -2964,8 +4668,10 @@ export function createAppServer(options = {}) {
       }
 
       const scanId = crypto.randomUUID();
+      const jobTenantId = callerTenantId;
       const job = {
         id: scanId,
+        tenantId: jobTenantId,
         status: 'running',
         progress: 0,
         phase: 'initializing',
@@ -3009,6 +4715,7 @@ export function createAppServer(options = {}) {
 
       pruneJobs();
       jobs.set(scanId, job);
+      setTaskTenant(`scan_${scanId}`, jobTenantId);
 
       // Launch async scan
       executeScanJob(job, buildExecutionContext());
@@ -3029,11 +4736,17 @@ export function createAppServer(options = {}) {
     // ── API: GET /api/scan/:id/stream (SSE) ──────────────────────────────────
     const streamMatch = pathname.match(/^\/api\/scan\/([a-zA-Z0-9_-]+)\/stream$/);
     if (method === 'GET' && streamMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const scanId = streamMatch[1];
       const job = jobs.get(scanId);
 
       if (!job) {
         sendJson(res, 404, { error: 'Scan job not found' });
+        return;
+      }
+      if (authEnabled && normalizeTenantId(job.tenantId) !== authz.tenantId) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
 
@@ -3064,11 +4777,17 @@ export function createAppServer(options = {}) {
     // ── API: GET /api/scan/:id ───────────────────────────────────────────────
     const scanMatch = pathname.match(/^\/api\/scan\/([a-zA-Z0-9_-]+)$/);
     if (method === 'GET' && scanMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const scanId = scanMatch[1];
       const job = jobs.get(scanId);
 
       if (!job) {
         sendJson(res, 404, { error: 'Scan job not found' });
+        return;
+      }
+      if (authEnabled && normalizeTenantId(job.tenantId) !== authz.tenantId) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
 
@@ -3086,8 +4805,44 @@ export function createAppServer(options = {}) {
 
     // ── API: GET /api/history ────────────────────────────────────────────────
     if (method === 'GET' && pathname === '/api/history') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       try {
-        const history = listHistory();
+        let history;
+        if (authEnabled && useInMemory) {
+          history = [];
+          for (const job of jobs.values()) {
+            if (job?.status === 'completed' && job.result && normalizeTenantId(job.tenantId) === authz.tenantId) {
+              const results = Array.isArray(job.result.results) ? job.result.results : [];
+              const grouped = groupFindings(results);
+              const vulnerable = grouped.filter(r => r.status === 'VULNERABLE').length;
+              const suspicious = grouped.filter(r => r.status === 'SUSPICIOUS').length;
+              const normalizedRisk = results.length > 0 ? calculateRisk(results) : (job.result.risk || null);
+              history.push({
+                id: job.id,
+                tenantId: authz.tenantId,
+                timestamp: job.result.completedAt || job.createdAt || new Date().toISOString(),
+                targets: Array.isArray(job.targets) ? job.targets : [],
+                risk: normalizedRisk,
+                count: grouped.length,
+                vulnerable,
+                suspicious
+              });
+            }
+          }
+          history.sort((a, b) => {
+            const timeA = new Date(a.timestamp).getTime() || 0;
+            const timeB = new Date(b.timestamp).getTime() || 0;
+            if (timeB !== timeA) return timeB - timeA;
+            return String(b.id).localeCompare(String(a.id));
+          });
+        } else {
+          history = listHistory({
+            tenantId: authz.tenantId,
+            authEnabled,
+            ...(options.historyDir || authEnabled ? { historyDir } : {})
+          });
+        }
         sendJson(res, 200, { history });
       } catch (err) {
         sendJson(res, 500, { error: `Failed to retrieve history: ${err.message}` });
@@ -3096,10 +4851,27 @@ export function createAppServer(options = {}) {
     }
 
     // ── API: GET /api/history/:id ────────────────────────────────────────────
-    const historyMatch = pathname.match(/^\/api\/history\/([a-zA-Z0-9._-]+\.json)$/);
-    if (method === 'GET' && historyMatch) {
+    const historyMatch = pathname.match(/^\/api\/history\/([a-zA-Z0-9._-]+)$/);
+    if (method === 'GET' && historyMatch && (historyMatch[1].endsWith('.json') || (authEnabled && useInMemory))) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const historyId = historyMatch[1];
-      const record = loadHistoryById(historyId);
+      let record = null;
+      if (authEnabled && useInMemory) {
+        const lookupId = historyId.endsWith('.json') ? historyId.slice(0, -5) : historyId;
+        const jobLookup = loadTenantScanOrHistoryRecord(lookupId, authz.tenantId);
+        if (jobLookup.forbidden) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        record = jobLookup.record;
+      } else {
+        record = loadHistoryById(historyId, {
+          tenantId: authz.tenantId,
+          authEnabled,
+          ...(options.historyDir || authEnabled ? { historyDir } : {})
+        });
+      }
 
       if (!record) {
         sendJson(res, 404, { error: 'History record not found' });
@@ -3128,6 +4900,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/diff ──────────────────────────────────────────────────
     if (method === 'POST' && pathname === '/api/diff') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
 
@@ -3137,7 +4911,12 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      const prevRecord = loadHistoryById(previousId);
+      const prevLookup = loadTenantScanOrHistoryRecord(previousId, authz.tenantId);
+      if (prevLookup.forbidden) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
+      const prevRecord = prevLookup.record;
       if (!prevRecord) {
         sendJson(res, 404, { error: `Previous history record "${previousId}" not found` });
         return;
@@ -3145,7 +4924,12 @@ export function createAppServer(options = {}) {
 
       let currFindings = null;
       if (currentId) {
-        const currRecord = loadHistoryById(currentId);
+        const currLookup = loadTenantScanOrHistoryRecord(currentId, authz.tenantId);
+        if (currLookup.forbidden) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const currRecord = currLookup.record;
         if (!currRecord) {
           sendJson(res, 404, { error: `Current history record "${currentId}" not found` });
           return;
@@ -3167,13 +4951,20 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/report/html ───────────────────────────────────────────
     if (method === 'POST' && pathname === '/api/report/html') {
+      const authz = requirePrincipalAuthz(req, res, 'reports:read');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
 
       let { historyId, results, risk, stacks, cveCoverage, apiCommunication, runtimeSca } = body;
 
       if (historyId) {
-        const record = loadHistoryById(historyId);
+        const histLookup = loadTenantScanOrHistoryRecord(historyId, authz.tenantId);
+        if (histLookup.forbidden) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const record = histLookup.record;
         if (!record) {
           sendJson(res, 404, { error: `History record "${historyId}" not found` });
           return;
@@ -3220,6 +5011,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/checks/scaffold ───────────────────────────────────────
     if (method === 'POST' && pathname === '/api/checks/scaffold') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
 
@@ -3267,23 +5060,36 @@ export function createAppServer(options = {}) {
     // ── API: GET /api/scan/:id/export ────────────────────────────────────────
     const scanExportMatch = pathname.match(/^\/api\/scan\/([a-zA-Z0-9._-]+)\/export$/);
     if (method === 'GET' && scanExportMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'reports:read');
+      if (!authz) return;
       const exportId = scanExportMatch[1];
       const format = (parsedUrl.searchParams.get('format') || 'json').toLowerCase();
 
       let exportData = null;
       const job = jobs.get(exportId);
-      if (job && job.result) {
-        exportData = {
-          targets: job.targets,
-          results: job.result.results || [],
-          risk: job.result.risk || calculateRisk(job.result.results || []),
-          stacks: job.result.stacks || null,
-          apiCommunication: job.result.apiCommunication || mergeApiCommunication(job.result.stacks, job.result.results) || null,
-          runtimeSca: job.result.runtimeSca || mergeRuntimeSca(job.result.stacks, job.result.results) || null,
-          cveCoverage: job.result.cveCoverage || null
-        };
-      } else {
-        const hist = loadHistoryById(exportId);
+      if (job) {
+        if (authEnabled && normalizeTenantId(job.tenantId) !== authz.tenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        if (job.result) {
+          exportData = {
+            targets: job.targets,
+            results: job.result.results || [],
+            risk: job.result.risk || calculateRisk(job.result.results || []),
+            stacks: job.result.stacks || null,
+            apiCommunication: job.result.apiCommunication || mergeApiCommunication(job.result.stacks, job.result.results) || null,
+            runtimeSca: job.result.runtimeSca || mergeRuntimeSca(job.result.stacks, job.result.results) || null,
+            cveCoverage: job.result.cveCoverage || null
+          };
+        }
+      }
+      if (!exportData && (!authEnabled || !useInMemory)) {
+        const hist = loadHistoryById(exportId, {
+          tenantId: authz.tenantId,
+          authEnabled,
+          ...(options.historyDir || authEnabled ? { historyDir } : {})
+        });
         if (hist) {
           exportData = {
             targets: hist.targets || [],
@@ -3294,28 +5100,33 @@ export function createAppServer(options = {}) {
             runtimeSca: hist.runtimeSca || mergeRuntimeSca(hist.stacks, hist.results) || null,
             cveCoverage: hist.cveCoverage || null
           };
-        } else {
-          const task = graphStore.getTask(exportId);
-          if (task) {
-            const findingNodes = graphStore.listNodes(task.id, { node_type: 'finding' });
-            const taskResults = findingNodes.map(n => ({
-              ...(n.data && typeof n.data === 'object' ? n.data : {}),
-              checkId: n.data?.checkId || n.title,
-              name: n.title,
-              status: n.status === 'verified' || n.status === 'confirmed' ? 'VULNERABLE' : 'SUSPICIOUS',
-              severity: n.severity || 'MEDIUM',
-              reason: n.summary || ''
-            }));
-            const taskAssets = graphStore.queryAssets({ taskId: task.id, limit: 1000 }).items;
-            exportData = {
-              targets: task.target ? [task.target] : [],
-              results: taskResults,
-              risk: calculateRisk(taskResults),
-              stacks: null,
-              cveCoverage: null,
-              assets: taskAssets
-            };
+        }
+      }
+      if (!exportData) {
+        const task = graphStore.getTask(exportId);
+        if (task) {
+          if (authEnabled && !isTaskOwnedByTenant(task.id, authz.tenantId)) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
           }
+          const findingNodes = graphStore.listNodes(task.id, { node_type: 'finding' });
+          const taskResults = findingNodes.map(n => ({
+            ...(n.data && typeof n.data === 'object' ? n.data : {}),
+            checkId: n.data?.checkId || n.title,
+            name: n.title,
+            status: n.status === 'verified' || n.status === 'confirmed' ? 'VULNERABLE' : 'SUSPICIOUS',
+            severity: n.severity || 'MEDIUM',
+            reason: n.summary || ''
+          }));
+          const taskAssets = graphStore.queryAssets({ taskId: task.id, limit: 1000 }).items;
+          exportData = {
+            targets: task.target ? [task.target] : [],
+            results: taskResults,
+            risk: calculateRisk(taskResults),
+            stacks: null,
+            cveCoverage: null,
+            assets: taskAssets
+          };
         }
       }
 
@@ -3409,17 +5220,25 @@ export function createAppServer(options = {}) {
 
     // ── API: Tasks & Agent Sessions ──────────────────────────────────────────
     if (method === 'GET' && pathname === '/api/tasks') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const status = parsedUrl.searchParams.get('status') || undefined;
       const mode = parsedUrl.searchParams.get('mode') || undefined;
-      const tasks = graphStore.listTasks({
+      const rawTasks = graphStore.listTasks({
         ...(status ? { status } : {}),
         ...(mode ? { mode } : {})
-      }).map(withTaskAllowPrivate);
+      });
+      const scopedTasks = authEnabled
+        ? rawTasks.filter(t => isTaskOwnedByTenant(t.id, authz.tenantId))
+        : rawTasks;
+      const tasks = scopedTasks.map(withTaskAllowPrivate);
       sendJson(res, 200, { tasks });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/tasks') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
 
@@ -3500,6 +5319,7 @@ export function createAppServer(options = {}) {
           scope: Array.isArray(body.scope) ? body.scope : undefined,
           constraints: Array.isArray(body.constraints) ? body.constraints : undefined
         });
+        setTaskTenant(task.id, authEnabled ? authz.tenantId : 'default');
         taskAllowPrivateMap.set(task.id, allowPrivate);
 
         if (Array.isArray(profileIds) || llmRotate !== undefined) {
@@ -3530,10 +5350,16 @@ export function createAppServer(options = {}) {
 
     const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
     if (method === 'GET' && taskMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const taskId = decodeURIComponent(taskMatch[1]);
       const task = graphStore.getTask(taskId);
       if (!task) {
         sendJson(res, 404, { error: 'Task not found' });
+        return;
+      }
+      if (authEnabled && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const sinceSeq = Number(parsedUrl.searchParams.get('sinceSeq') || 0);
@@ -3549,10 +5375,16 @@ export function createAppServer(options = {}) {
 
     const taskLlmMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/llm$/);
     if (method === 'PUT' && taskLlmMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const taskId = decodeURIComponent(taskLlmMatch[1]);
       const task = graphStore.getTask(taskId);
       if (!task) {
         sendJson(res, 404, { error: 'Task not found' });
+        return;
+      }
+      if (authEnabled && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const body = await parseJsonBody(req, res);
@@ -3574,10 +5406,16 @@ export function createAppServer(options = {}) {
 
     const taskPlanMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/plan$/);
     if (method === 'POST' && taskPlanMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const taskId = decodeURIComponent(taskPlanMatch[1]);
       const task = graphStore.getTask(taskId);
       if (!task) {
         sendJson(res, 404, { error: 'Task not found' });
+        return;
+      }
+      if (authEnabled && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const body = await parseOptionalJsonBody(req, res);
@@ -3596,10 +5434,16 @@ export function createAppServer(options = {}) {
 
     const taskSideQMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/sidequestion$/);
     if (method === 'POST' && taskSideQMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const taskId = decodeURIComponent(taskSideQMatch[1]);
       const task = graphStore.getTask(taskId);
       if (!task) {
         sendJson(res, 404, { error: 'Task not found' });
+        return;
+      }
+      if (authEnabled && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const body = await parseJsonBody(req, res);
@@ -3635,11 +5479,17 @@ export function createAppServer(options = {}) {
 
     const intentSteerMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/intents\/([^/]+)\/steer$/);
     if (method === 'POST' && intentSteerMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const taskId = decodeURIComponent(intentSteerMatch[1]);
       const nodeId = decodeURIComponent(intentSteerMatch[2]);
       const task = graphStore.getTask(taskId);
       if (!task) {
         sendJson(res, 404, { error: 'Task not found' });
+        return;
+      }
+      if (authEnabled && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const node = graphStore.getNode(nodeId);
@@ -3668,11 +5518,17 @@ export function createAppServer(options = {}) {
 
     const intentCancelMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/intents\/([^/]+)\/cancel$/);
     if (method === 'POST' && intentCancelMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const taskId = decodeURIComponent(intentCancelMatch[1]);
       const nodeId = decodeURIComponent(intentCancelMatch[2]);
       const task = graphStore.getTask(taskId);
       if (!task) {
         sendJson(res, 404, { error: 'Task not found' });
+        return;
+      }
+      if (authEnabled && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const node = graphStore.getNode(nodeId);
@@ -3688,10 +5544,16 @@ export function createAppServer(options = {}) {
     // ── API: Dual-Graph & Asset DSL ──────────────────────────────────────────
     const explorationGraphMatch = pathname.match(/^\/api\/graph\/exploration\/([^/]+)$/);
     if (method === 'GET' && explorationGraphMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const taskId = decodeURIComponent(explorationGraphMatch[1]);
       const task = graphStore.getTask(taskId);
       if (!task) {
         sendJson(res, 404, { error: 'Task not found' });
+        return;
+      }
+      if (authEnabled && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const graph = graphStore.getExplorationGraph(taskId);
@@ -3713,20 +5575,73 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/graph/coverage') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const taskId = parsedUrl.searchParams.get('taskId') || null;
       const companyId = parsedUrl.searchParams.get('companyId') || null;
+      if (authEnabled && taskId) {
+        const task = graphStore.getTask(taskId);
+        if (task && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        if (!task) {
+          sendJson(res, 404, { error: 'Task not found' });
+          return;
+        }
+      }
       const coverageGraph = graphStore.getCoverageGraph({ taskId, companyId });
+      if (authEnabled && !taskId) {
+        const ownedAssetIds = getCallerOwnedAssetIds(authz.tenantId);
+        const scopedNodes = (coverageGraph.nodes || []).filter(n => ownedAssetIds.has(n.id));
+        const scopedEdges = (coverageGraph.edges || []).filter(
+          e => ownedAssetIds.has(e.from) && ownedAssetIds.has(e.to)
+        );
+        const totalAssets = scopedNodes.length;
+        const testedAssets = scopedNodes.filter(n => n.tested).length;
+        const totalFindings = scopedNodes.reduce((acc, n) => acc + (Number(n.findingCount) || 0), 0);
+        const totalAnchors = scopedNodes.reduce((acc, n) => acc + (Number(n.anchorCount) || 0), 0);
+        const byType = {};
+        for (const n of scopedNodes) {
+          const t = n.asset_type || n.assetType || n.type || 'unknown';
+          if (!byType[t]) byType[t] = { total: 0, tested: 0, findings: 0 };
+          byType[t].total += 1;
+          if (n.tested) byType[t].tested += 1;
+          byType[t].findings += Number(n.findingCount) || 0;
+        }
+        sendJson(res, 200, {
+          ...coverageGraph,
+          nodes: scopedNodes,
+          edges: scopedEdges,
+          stats: {
+            ...(coverageGraph.stats || {}),
+            totalAssets,
+            testedAssets,
+            coveragePct: totalAssets > 0 ? Math.round((testedAssets / totalAssets) * 10000) / 100 : 0,
+            totalFindings,
+            totalAnchors,
+            byType
+          }
+        });
+        return;
+      }
       sendJson(res, 200, coverageGraph);
       return;
     }
 
     const lineageMatch = pathname.match(/^\/api\/graph\/lineage\/([^/]+)\/([^/]+)$/);
     if (method === 'GET' && lineageMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const taskId = decodeURIComponent(lineageMatch[1]);
       const findingId = decodeURIComponent(lineageMatch[2]);
       const task = graphStore.getTask(taskId);
       if (!task) {
         sendJson(res, 404, { error: 'Task not found' });
+        return;
+      }
+      if (authEnabled && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const lineage = graphStore.getFindingLineage(taskId, findingId);
@@ -3739,6 +5654,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/assets') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const dsl = parsedUrl.searchParams.get('dsl') || '';
       const taskId = parsedUrl.searchParams.get('taskId') || null;
       const assetType = parsedUrl.searchParams.get('type') || null;
@@ -3747,6 +5664,39 @@ export function createAppServer(options = {}) {
       const offset = Number(parsedUrl.searchParams.get('offset') || 0);
 
       try {
+        if (authEnabled) {
+          if (taskId) {
+            if ((graphStore.getTask(taskId) || taskTenants.has(taskId)) && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+              sendJson(res, 403, { error: 'Cross-tenant access denied' });
+              return;
+            }
+            const result = graphStore.queryAssets({ dsl, taskId, assetType, inScopeOnly, limit, offset });
+            sendJson(res, 200, { ...result, fields: FIELD_SPECS });
+            return;
+          }
+          graphStore.queryAssets({ dsl, assetType, limit: 1, offset: 0 });
+          const ownedAssetIds = getCallerOwnedAssetIds(authz.tenantId);
+          if (ownedAssetIds.size === 0) {
+            sendJson(res, 200, { items: [], total: 0, fields: FIELD_SPECS });
+            return;
+          }
+          const allMatching = graphStore.queryAssets({
+            dsl,
+            assetType,
+            inScopeOnly: false,
+            limit: 100000,
+            offset: 0
+          });
+          const filtered = (allMatching.items || []).filter(a => ownedAssetIds.has(a.id));
+          const safeOffset = Math.max(0, Number(offset) || 0);
+          const safeLimit = Number(limit) > 0 ? Number(limit) : 200;
+          sendJson(res, 200, {
+            items: filtered.slice(safeOffset, safeOffset + safeLimit),
+            total: filtered.length,
+            fields: FIELD_SPECS
+          });
+          return;
+        }
         const result = graphStore.queryAssets({ dsl, taskId, assetType, inScopeOnly, limit, offset });
         sendJson(res, 200, { ...result, fields: FIELD_SPECS });
       } catch (err) {
@@ -3757,6 +5707,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/assets/ingest') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       const format = body.format || body.tool;
@@ -3765,13 +5717,23 @@ export function createAppServer(options = {}) {
         sendJson(res, 400, { error: 'format and rawInput are required' });
         return;
       }
+      const taskId = body.taskId || null;
+      if (authEnabled && taskId) {
+        if ((graphStore.getTask(taskId) || taskTenants.has(taskId)) && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        setTaskTenant(taskId, authz.tenantId);
+      }
       try {
         const parsed = ingestScanOutput(format, rawInput);
-        const taskId = body.taskId || null;
         const upsertedAssets = [];
         for (const asset of parsed.assets) {
           const saved = graphStore.upsertAsset(asset, { taskId });
-          if (saved) upsertedAssets.push(saved);
+          if (saved) {
+            upsertedAssets.push(saved);
+            recordAssetTenant(saved.id, authEnabled ? authz.tenantId : 'default');
+          }
         }
         sendJson(res, 200, {
           format,
@@ -3792,6 +5754,8 @@ export function createAppServer(options = {}) {
 
     // ── API: Findings, S1 Evidence Receipts, Retests & Asset Tree ────────────
     if (method === 'GET' && pathname === '/api/findings/asset-tree') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const taskId = parsedUrl.searchParams.get('taskId') || null;
       const scanId = parsedUrl.searchParams.get('scanId') || null;
       const historyId = parsedUrl.searchParams.get('historyId') || null;
@@ -3799,18 +5763,52 @@ export function createAppServer(options = {}) {
       let findings = [];
       let assets = [];
 
-      if (scanId && jobs.get(scanId)?.result?.results) {
-        findings = jobs.get(scanId).result.results;
-        const tId = jobs.get(scanId).result.taskId;
-        assets = tId ? graphStore.queryAssets({ taskId: tId, limit: 1000 }).items : [];
+      if (scanId) {
+        const job = jobs.get(scanId);
+        if (authEnabled) {
+          if (!job) {
+            sendJson(res, 404, { error: 'Scan job not found' });
+            return;
+          }
+          if (normalizeTenantId(job.tenantId) !== authz.tenantId) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+          findings = Array.isArray(job.result?.results) ? job.result.results : [];
+          const tId = job.result?.taskId;
+          assets = tId ? graphStore.queryAssets({ taskId: tId, limit: 1000 }).items : [];
+        } else if (job?.result?.results) {
+          findings = job.result.results;
+          const tId = job.result.taskId;
+          assets = tId ? graphStore.queryAssets({ taskId: tId, limit: 1000 }).items : [];
+        }
       } else if (historyId) {
-        const record = loadHistoryById(historyId);
+        if (authEnabled && useInMemory) {
+          sendJson(res, 404, { error: 'History record not found' });
+          return;
+        }
+        const record = loadHistoryById(historyId, {
+          tenantId: authz.tenantId,
+          authEnabled,
+          ...(options.historyDir || authEnabled ? { historyDir } : {})
+        });
         if (!record) {
           sendJson(res, 404, { error: 'History record not found' });
           return;
         }
         findings = Array.isArray(record.results) ? record.results : [];
       } else if (taskId) {
+        if (authEnabled) {
+          const t = graphStore.getTask(taskId);
+          if (!t) {
+            sendJson(res, 404, { error: 'Task not found' });
+            return;
+          }
+          if (!isTaskOwnedByTenant(taskId, authz.tenantId)) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+        }
         const nodes = graphStore.listNodes(taskId, { node_type: 'finding' });
         findings = nodes.map(n => ({
           id: n.id,
@@ -3820,6 +5818,38 @@ export function createAppServer(options = {}) {
           status: n.status === 'verified' || n.status === 'confirmed' ? 'VULNERABLE' : 'SUSPICIOUS'
         }));
         assets = graphStore.queryAssets({ taskId, limit: 1000 }).items;
+      } else if (authEnabled) {
+        const tasks = graphStore.listTasks().filter(t => isTaskOwnedByTenant(t.id, authz.tenantId));
+        const taskIdSet = new Set(tasks.map(t => t.id));
+        for (const t of tasks) {
+          const nodes = graphStore.listNodes(t.id, { node_type: 'finding' });
+          for (const n of nodes) {
+            findings.push({
+              id: n.id,
+              ...(n.data && typeof n.data === 'object' ? n.data : {}),
+              name: n.title,
+              severity: n.severity || 'MEDIUM',
+              status: n.status === 'verified' || n.status === 'confirmed' ? 'VULNERABLE' : 'SUSPICIOUS'
+            });
+          }
+        }
+        for (const job of jobs.values()) {
+          if (
+            job?.status === 'completed' &&
+            job.result &&
+            Array.isArray(job.result.results) &&
+            normalizeTenantId(job.tenantId) === authz.tenantId
+          ) {
+            const jobTaskId = job.result.taskId || `scan_${job.id}`;
+            if (!taskIdSet.has(jobTaskId)) {
+              findings.push(...job.result.results);
+            }
+          }
+        }
+        const ownedAssetIds = getCallerOwnedAssetIds(authz.tenantId);
+        if (ownedAssetIds.size > 0) {
+          assets = graphStore.queryAssets({ limit: 10000 }).items.filter(a => ownedAssetIds.has(a.id));
+        }
       } else {
         const tasks = graphStore.listTasks();
         for (const t of tasks) {
@@ -3843,19 +5873,43 @@ export function createAppServer(options = {}) {
 
     const findingEvidenceMatch = pathname.match(/^\/api\/findings\/([^/]+)\/evidence$/);
     if (method === 'GET' && findingEvidenceMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const findingId = decodeURIComponent(findingEvidenceMatch[1]);
+      if (authEnabled && !isFindingOwnedByTenant(findingId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
       sendJson(res, 200, evidenceStore.getFindingEvidence(findingId));
       return;
     }
 
     if (method === 'POST' && findingEvidenceMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const findingId = decodeURIComponent(findingEvidenceMatch[1]);
+      if (authEnabled && !isFindingOwnedByTenant(findingId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
       const body = await parseJsonBody(req, res);
       if (!body) return;
+
+      if (authEnabled && body.taskId) {
+        if ((graphStore.getTask(body.taskId) || taskTenants.has(body.taskId)) && !isTaskOwnedByTenant(body.taskId, authz.tenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+      }
 
       try {
         let snapshot = null;
         if (body.exchangeId) {
+          const ex = trafficStore.getExchange(body.exchangeId, { includeBodies: false });
+          if (authEnabled && ex && !isExchangeOwnedByTenant(ex, authz.tenantId)) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
           snapshot = evidenceStore.captureSnapshotFromExchange(body.exchangeId, {
             taskId: body.taskId || null
           });
@@ -3863,6 +5917,10 @@ export function createAppServer(options = {}) {
           snapshot = evidenceStore.getSnapshot(body.snapshotId);
           if (!snapshot) {
             sendJson(res, 404, { error: `Snapshot not found: ${body.snapshotId}` });
+            return;
+          }
+          if (authEnabled && !isSnapshotOwnedByTenant(snapshot, authz.tenantId)) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
             return;
           }
         } else {
@@ -3881,6 +5939,8 @@ export function createAppServer(options = {}) {
             resBody: body.resBody ?? body.responseBody ?? ''
           });
         }
+        setSnapshotTenant(snapshot.id, authEnabled ? authz.tenantId : 'default');
+        setFindingTenant(findingId, authEnabled ? authz.tenantId : 'default');
 
         const binding = evidenceStore.bindEvidence({
           findingId,
@@ -3914,7 +5974,13 @@ export function createAppServer(options = {}) {
 
     const findingVerifyMatch = pathname.match(/^\/api\/findings\/([^/]+)\/verify$/);
     if (method === 'POST' && findingVerifyMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const findingId = decodeURIComponent(findingVerifyMatch[1]);
+      if (authEnabled && !isFindingOwnedByTenant(findingId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
 
@@ -3935,7 +6001,13 @@ export function createAppServer(options = {}) {
 
     const findingRetestMatch = pathname.match(/^\/api\/findings\/([^/]+)\/retest$/);
     if (method === 'POST' && findingRetestMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const findingId = decodeURIComponent(findingRetestMatch[1]);
+      if (authEnabled && !isFindingOwnedByTenant(findingId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
 
@@ -3978,7 +6050,13 @@ export function createAppServer(options = {}) {
 
     // ── API: Traffic Store, Rewrite Rules & RFC-9110 Replay ──────────────────
     if (method === 'GET' && pathname === '/api/traffic') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const taskId = parsedUrl.searchParams.get('taskId') || undefined;
+      if (authEnabled && taskId && (graphStore.getTask(taskId) || taskTenants.has(taskId)) && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
       const host = parsedUrl.searchParams.get('host') || undefined;
       const methodFilter = parsedUrl.searchParams.get('method') || undefined;
       const statusParam = parsedUrl.searchParams.get('status');
@@ -3999,6 +6077,25 @@ export function createAppServer(options = {}) {
       const limit = Number(parsedUrl.searchParams.get('limit') || 100);
       const offset = Number(parsedUrl.searchParams.get('offset') || 0);
 
+      if (authEnabled) {
+        const allMatching = trafficStore.queryExchanges({
+          taskId,
+          host,
+          method: methodFilter,
+          status,
+          search,
+          source,
+          limit: 100000,
+          offset: 0
+        });
+        const scoped = allMatching.filter(ex => isExchangeOwnedByTenant(ex, authz.tenantId));
+        const safeOffset = Math.max(0, Number(offset) || 0);
+        const safeLimit = Number(limit) > 0 ? Number(limit) : 100;
+        const paged = scoped.slice(safeOffset, safeOffset + safeLimit);
+        sendJson(res, 200, { exchanges: paged, items: paged, total: scoped.length });
+        return;
+      }
+
       const exchanges = trafficStore.queryExchanges({
         taskId,
         host,
@@ -4015,23 +6112,89 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/traffic/hosts') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const taskId = parsedUrl.searchParams.get('taskId') || undefined;
+      if (authEnabled) {
+        if (taskId && (graphStore.getTask(taskId) || taskTenants.has(taskId)) && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const scoped = trafficStore
+          .queryExchanges({ taskId, limit: 100000, offset: 0 })
+          .filter(ex => isExchangeOwnedByTenant(ex, authz.tenantId));
+        const hostMap = new Map();
+        for (const ex of scoped) {
+          const h = ex.host || 'unknown';
+          let row = hostMap.get(h);
+          if (!row) {
+            row = {
+              host: h,
+              count: 0,
+              total: 0,
+              status2xx: 0,
+              status3xx: 0,
+              status4xx: 0,
+              status5xx: 0,
+              statusOther: 0,
+              statusBreakdown: { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0, other: 0 },
+              lastSeenAt: ex.createdAt || null
+            };
+            hostMap.set(h, row);
+          }
+          row.count += 1;
+          row.total += 1;
+          const sc = Number(ex.statusCode);
+          if (sc >= 200 && sc < 300) {
+            row.status2xx += 1;
+            row.statusBreakdown['2xx'] += 1;
+          } else if (sc >= 300 && sc < 400) {
+            row.status3xx += 1;
+            row.statusBreakdown['3xx'] += 1;
+          } else if (sc >= 400 && sc < 500) {
+            row.status4xx += 1;
+            row.statusBreakdown['4xx'] += 1;
+          } else if (sc >= 500 && sc < 600) {
+            row.status5xx += 1;
+            row.statusBreakdown['5xx'] += 1;
+          } else {
+            row.statusOther += 1;
+            row.statusBreakdown.other += 1;
+          }
+          if (ex.createdAt && (!row.lastSeenAt || ex.createdAt > row.lastSeenAt)) {
+            row.lastSeenAt = ex.createdAt;
+          }
+        }
+        const hosts = Array.from(hostMap.values()).sort((a, b) => b.total - a.total || a.host.localeCompare(b.host));
+        sendJson(res, 200, { hosts });
+        return;
+      }
       const hosts = trafficStore.listHosts({ taskId });
       sendJson(res, 200, { hosts });
       return;
     }
 
     if (method === 'GET' && pathname === '/api/traffic/rewrite-rules') {
-      const rules = trafficStore.listRewriteRules();
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+      const allRules = trafficStore.listRewriteRules();
+      const rules = authEnabled
+        ? allRules.filter(r => isRewriteRuleOwnedByTenant(r.id, authz.tenantId))
+        : allRules;
       sendJson(res, 200, { rules });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/traffic/rewrite-rules') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       try {
         const rule = trafficStore.addRewriteRule(body);
+        if (rule?.id) {
+          setRewriteRuleTenant(rule.id, authEnabled ? authz.tenantId : 'default');
+        }
         sendJson(res, 201, { rule });
       } catch (err) {
         sendJson(res, 400, { error: err.message });
@@ -4041,22 +6204,60 @@ export function createAppServer(options = {}) {
 
     const rewriteDeleteMatch = pathname.match(/^\/api\/traffic\/rewrite-rules\/([^/]+)$/);
     if (method === 'DELETE' && rewriteDeleteMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const ruleId = decodeURIComponent(rewriteDeleteMatch[1]);
+      if (authEnabled) {
+        const existingRule = trafficStore.listRewriteRules().find(r => r.id === ruleId);
+        if (!existingRule) {
+          sendJson(res, 404, { error: 'Rewrite rule not found' });
+          return;
+        }
+        if (!isRewriteRuleOwnedByTenant(ruleId, authz.tenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+      }
       const deleted = trafficStore.deleteRewriteRule(ruleId);
       if (!deleted) {
         sendJson(res, 404, { error: 'Rewrite rule not found' });
         return;
       }
+      rewriteRuleTenants.delete(ruleId);
+      persistTenantOwnership();
       sendJson(res, 200, { deleted: true, id: ruleId });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/traffic/ingest') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
+      if (authEnabled) {
+        const candidateTaskIds = new Set();
+        if (typeof body.taskId === 'string' && body.taskId.trim()) candidateTaskIds.add(body.taskId.trim());
+        if (Array.isArray(body)) {
+          for (const item of body) {
+            if (typeof item?.taskId === 'string' && item.taskId.trim()) candidateTaskIds.add(item.taskId.trim());
+          }
+        }
+        for (const tid of candidateTaskIds) {
+          if ((graphStore.getTask(tid) || taskTenants.has(tid)) && !isTaskOwnedByTenant(tid, authz.tenantId)) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+        }
+      }
       try {
         const recorded = trafficStore.recordExternal(body);
         const list = Array.isArray(recorded) ? recorded : [recorded];
+        const callerTenantId = authEnabled ? authz.tenantId : 'default';
+        for (const ex of list) {
+          if (ex?.id) {
+            setExchangeTenant(ex.id, callerTenantId);
+          }
+        }
         const count = list.length;
         const passiveFindings = [];
         if (body.passiveScan !== false) {
@@ -4075,12 +6276,31 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/traffic/export.har') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const host = parsedUrl.searchParams.get('host') || '';
       const taskId = parsedUrl.searchParams.get('taskId') || '';
       const limit = Number(parsedUrl.searchParams.get('limit') || 200);
-      const har = trafficStore.exportHar({ host, taskId, limit });
+      if (authEnabled && taskId && (graphStore.getTask(taskId) || taskTenants.has(taskId)) && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
+      const har = trafficStore.exportHar({
+        host,
+        taskId,
+        limit: authEnabled && !taskId ? 500 : limit
+      });
+      if (authEnabled && har?.log && Array.isArray(har.log.entries)) {
+        const maxCap = Math.min(500, Math.max(1, Number(limit) || 200));
+        har.log.entries = har.log.entries
+          .filter(entry => {
+            const ex = entry?._exchangeId ? trafficStore.getExchange(entry._exchangeId, { includeBodies: false }) : null;
+            return ex && isExchangeOwnedByTenant(ex, authz.tenantId);
+          })
+          .slice(0, maxCap);
+      }
+      applySecurityHeaders(res);
       res.writeHead(200, {
-        ...SECURITY_HEADERS,
         'Content-Type': 'application/json; charset=utf-8',
         'Content-Disposition': 'attachment; filename="secscan-traffic.har"'
       });
@@ -4089,9 +6309,50 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/traffic/templates') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const host = parsedUrl.searchParams.get('host') || '';
       const taskId = parsedUrl.searchParams.get('taskId') || '';
       const limit = Number(parsedUrl.searchParams.get('limit') || 100);
+      if (authEnabled && taskId && (graphStore.getTask(taskId) || taskTenants.has(taskId)) && !isTaskOwnedByTenant(taskId, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
+      if (authEnabled && !taskId) {
+        const scoped = trafficStore
+          .queryExchanges({ host: host || undefined, limit: 2000, offset: 0 })
+          .filter(ex => isExchangeOwnedByTenant(ex, authz.tenantId));
+        const groups = new Map();
+        for (const r of scoped) {
+          const rawPath = String(r.path || r.url || '/');
+          const urlTemplate = rawPath.split('?')[0].replace(/\/\d+(?=\/|$)/g, '/{id}');
+          const key = `${r.host}||${r.method}||${urlTemplate}`;
+          let g = groups.get(key);
+          if (!g) {
+            g = {
+              host: r.host,
+              method: r.method,
+              urlTemplate,
+              intruderTemplateUrl: String(r.url || '').replace(/\/\d+(?=\/|$|\?)/g, '/§1§'),
+              count: 0,
+              sampleUrl: r.url,
+              sampleExchangeId: r.id,
+              statuses: {},
+              lastSeenAt: r.createdAt
+            };
+            groups.set(key, g);
+          }
+          g.count += 1;
+          const sc = String(r.statusCode ?? 0);
+          g.statuses[sc] = (g.statuses[sc] || 0) + 1;
+        }
+        const maxItems = Math.min(500, Math.max(1, Number(limit) || 100));
+        const templates = Array.from(groups.values())
+          .sort((a, b) => b.count - a.count || a.urlTemplate.localeCompare(b.urlTemplate))
+          .slice(0, maxItems);
+        sendJson(res, 200, { templates, count: templates.length });
+        return;
+      }
       const templates = trafficStore.listUrlTemplates({ host, taskId, limit });
       sendJson(res, 200, { templates, count: templates.length });
       return;
@@ -4099,7 +6360,20 @@ export function createAppServer(options = {}) {
 
     const trafficStreamMatch = pathname.match(/^\/api\/traffic\/([^/]+)\/stream-messages$/);
     if (trafficStreamMatch) {
+      const authz = requirePrincipalAuthz(req, res, method === 'GET' ? 'scans:read' : 'scans:write');
+      if (!authz) return;
       const exchangeId = decodeURIComponent(trafficStreamMatch[1]);
+      if (authEnabled) {
+        const ex = trafficStore.getExchange(exchangeId, { includeBodies: false });
+        if (ex && !isExchangeOwnedByTenant(ex, authz.tenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        if (!ex) {
+          sendJson(res, 404, { error: 'Traffic exchange not found' });
+          return;
+        }
+      }
       if (method === 'GET') {
         const messages = trafficStore.listStreamMessages(exchangeId);
         sendJson(res, 200, { exchangeId, messages, count: messages.length });
@@ -4121,7 +6395,20 @@ export function createAppServer(options = {}) {
 
     const trafficPassiveMatch = pathname.match(/^\/api\/traffic\/([^/]+)\/passive$/);
     if (method === 'GET' && trafficPassiveMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const exchangeId = decodeURIComponent(trafficPassiveMatch[1]);
+      if (authEnabled) {
+        const ex = trafficStore.getExchange(exchangeId, { includeBodies: false });
+        if (!ex) {
+          sendJson(res, 404, { error: 'Traffic exchange not found' });
+          return;
+        }
+        if (!isExchangeOwnedByTenant(ex, authz.tenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+      }
       const findings = trafficStore.analyzeExchangePassive(exchangeId);
       sendJson(res, 200, { exchangeId, findings, count: findings.length });
       return;
@@ -4129,6 +6416,8 @@ export function createAppServer(options = {}) {
 
     const trafficReplayMatch = pathname.match(/^\/api\/traffic\/([^/]+)\/replay$/);
     if (method === 'POST' && trafficReplayMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const exchangeId = decodeURIComponent(trafficReplayMatch[1]);
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
@@ -4136,7 +6425,12 @@ export function createAppServer(options = {}) {
         let replayOverrides = { ...body };
         let rewriteInfo = { applied: false, taintedSensitive: false, appliedRules: [] };
         const original = trafficStore.getExchange(exchangeId, { includeBodies: true });
-        if (original && body.applyRewrites !== false) {
+        if (authEnabled && original && !isExchangeOwnedByTenant(original, authz.tenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const callerHasRewriteRules = !authEnabled || trafficStore.listRewriteRules().some(r => isRewriteRuleOwnedByTenant(r.id, authz.tenantId));
+        if (original && body.applyRewrites !== false && callerHasRewriteRules) {
           const rewritten = trafficStore.applyRewrites(
             {
               method: body.method || original.method,
@@ -4186,6 +6480,10 @@ export function createAppServer(options = {}) {
           validateUrl,
           guard: scopeRules.length ? scopeRules : null
         });
+        const replayedId = result?.replayedExchange?.id || result?.exchange?.id || result?.exchangeId;
+        if (replayedId) {
+          setExchangeTenant(replayedId, authEnabled ? authz.tenantId : 'default');
+        }
         sendJson(res, 200, { ...result, rewrite: rewriteInfo });
       } catch (err) {
         const msg = err.message || '';
@@ -4203,10 +6501,16 @@ export function createAppServer(options = {}) {
 
     const trafficGetMatch = pathname.match(/^\/api\/traffic\/([^/]+)$/);
     if (method === 'GET' && trafficGetMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const exchangeId = decodeURIComponent(trafficGetMatch[1]);
       const exchange = trafficStore.getExchange(exchangeId, { includeBodies: true });
       if (!exchange) {
         sendJson(res, 404, { error: 'Traffic exchange not found' });
+        return;
+      }
+      if (authEnabled && !isExchangeOwnedByTenant(exchange, authz.tenantId)) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       sendJson(res, 200, { exchange });
@@ -4215,6 +6519,8 @@ export function createAppServer(options = {}) {
 
     // ── API: Multi-LLM Pool, Guardrails, Noise Governor & Skills ─────────────
     if (method === 'GET' && pathname === '/api/llm/pool') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       sendJson(res, 200, {
         ...llmPool.getPoolStatus(),
         usage: llmRecorder.getUsageSummary()
@@ -4223,6 +6529,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/llm/profiles') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       if (!body.id && typeof body.name === 'string' && body.name.trim()) {
@@ -4245,6 +6553,8 @@ export function createAppServer(options = {}) {
 
     const llmProfileResetMatch = pathname.match(/^\/api\/llm\/profiles\/([^/]+)\/reset$/);
     if (method === 'POST' && llmProfileResetMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       const profileId = decodeURIComponent(llmProfileResetMatch[1]);
       if (!llmPool.getProfile(profileId)) {
         sendJson(res, 404, { error: 'LLM profile not found' });
@@ -4257,6 +6567,8 @@ export function createAppServer(options = {}) {
 
     const llmProfileMatch = pathname.match(/^\/api\/llm\/profiles\/([^/]+)$/);
     if (method === 'DELETE' && llmProfileMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       const profileId = decodeURIComponent(llmProfileMatch[1]);
       if (!llmPool.getProfile(profileId)) {
         sendJson(res, 404, { error: 'LLM profile not found' });
@@ -4268,6 +6580,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/guard/settings') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       sendJson(res, 200, {
         noise: noiseGovernor.snapshot(),
         noiseProfile: noiseGovernor.profile,
@@ -4279,6 +6593,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'PUT' && pathname === '/api/guard/settings') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
 
@@ -4440,6 +6756,8 @@ export function createAppServer(options = {}) {
 
     // ── API: System Doctor & Target Connectivity Triage ──────────────────────
     if ((method === 'GET' || method === 'POST') && pathname === '/api/system/doctor') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       try {
         const report = await runSystemDoctor({
           allowPrivate: defaultAllowPrivate,
@@ -4478,6 +6796,8 @@ export function createAppServer(options = {}) {
 
     // ── API: AI Remediation & Audience Summary ───────────────────────────────
     if (method === 'POST' && pathname === '/api/ai/remediate') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       if (!body.finding || typeof body.finding !== 'object' || Array.isArray(body.finding)) {
@@ -4495,19 +6815,16 @@ export function createAppServer(options = {}) {
 
       if (body.scanId && typeof body.scanId === 'string' && body.scanId.trim()) {
         const sid = body.scanId.trim();
-        const job = jobs.get(sid);
-        if (job && job.result) {
-          if (!resolvedStack && job.result.stacks) resolvedStack = job.result.stacks;
+        const lookup = loadTenantScanOrHistoryRecord(sid, authz.tenantId);
+        if (lookup.forbidden) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const rec = lookup.record;
+        if (rec) {
+          if (!resolvedStack && rec.stacks) resolvedStack = rec.stacks;
           if (!resolvedApiComm) {
-            resolvedApiComm = job.result.apiCommunication || mergeApiCommunication(job.result.stacks, job.result.results);
-          }
-        } else {
-          const hist = loadHistoryById(sid);
-          if (hist) {
-            if (!resolvedStack && hist.stacks) resolvedStack = hist.stacks;
-            if (!resolvedApiComm) {
-              resolvedApiComm = hist.apiCommunication || mergeApiCommunication(hist.stacks, hist.results);
-            }
+            resolvedApiComm = rec.apiCommunication || mergeApiCommunication(rec.stacks, rec.results);
           }
         }
       }
@@ -4531,6 +6848,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/ai/summary') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       let scanData = null;
@@ -4540,35 +6859,24 @@ export function createAppServer(options = {}) {
           return;
         }
         const sid = body.scanId.trim();
-        const job = jobs.get(sid);
-        if (job && job.result) {
+        const lookup = loadTenantScanOrHistoryRecord(sid, authz.tenantId);
+        if (lookup.forbidden) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const rec = lookup.record;
+        if (rec) {
           const apiComm =
-            job.result.apiCommunication ||
-            mergeApiCommunication(job.result.stacks, job.result.results) ||
+            rec.apiCommunication ||
+            mergeApiCommunication(rec.stacks, rec.results) ||
             (body.apiCommunication && typeof body.apiCommunication === 'object' ? body.apiCommunication : null);
           scanData = {
-            targets: job.targets,
-            results: job.result.results || [],
-            risk: job.result.risk,
-            stacks: job.result.stacks || null,
-            cveCoverage: job.result.cveCoverage || null,
+            ...rec,
             ...(apiComm ? { apiCommunication: apiComm } : {})
           };
         } else {
-          const hist = loadHistoryById(sid);
-          if (hist) {
-            const apiComm =
-              hist.apiCommunication ||
-              mergeApiCommunication(hist.stacks, hist.results) ||
-              (body.apiCommunication && typeof body.apiCommunication === 'object' ? body.apiCommunication : null);
-            scanData = {
-              ...hist,
-              ...(apiComm ? { apiCommunication: apiComm } : {})
-            };
-          } else {
-            sendJson(res, 404, { error: `Scan or history record "${sid}" not found` });
-            return;
-          }
+          sendJson(res, 404, { error: `Scan or history record "${sid}" not found` });
+          return;
         }
       } else if (body.scanResult && typeof body.scanResult === 'object' && !Array.isArray(body.scanResult)) {
         const apiComm =
@@ -4597,6 +6905,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/ai/analyze-api') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       if (typeof body !== 'object' || Array.isArray(body)) {
@@ -4615,29 +6925,23 @@ export function createAppServer(options = {}) {
           return;
         }
         const sid = body.scanId.trim();
-        const job = jobs.get(sid);
-        if (job && job.result) {
+        const lookup = loadTenantScanOrHistoryRecord(sid, authz.tenantId);
+        if (lookup.forbidden) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const rec = lookup.record;
+        if (rec) {
           apiData =
-            job.result.apiCommunication ||
-            mergeApiCommunication(job.result.stacks, job.result.results) ||
+            rec.apiCommunication ||
+            mergeApiCommunication(rec.stacks, rec.results) ||
             { usesApi: false };
-          if (!resolvedTarget && Array.isArray(job.targets) && job.targets[0]) {
-            resolvedTarget = job.targets[0];
+          if (!resolvedTarget && Array.isArray(rec.targets) && rec.targets[0]) {
+            resolvedTarget = rec.targets[0];
           }
         } else {
-          const hist = loadHistoryById(sid);
-          if (hist) {
-            apiData =
-              hist.apiCommunication ||
-              mergeApiCommunication(hist.stacks, hist.results) ||
-              { usesApi: false };
-            if (!resolvedTarget && Array.isArray(hist.targets) && hist.targets[0]) {
-              resolvedTarget = hist.targets[0];
-            }
-          } else {
-            sendJson(res, 404, { error: `Scan or history record "${sid}" not found` });
-            return;
-          }
+          sendJson(res, 404, { error: `Scan or history record "${sid}" not found` });
+          return;
         }
       } else if (body.apiCommunication !== undefined && body.apiCommunication !== null) {
         if (typeof body.apiCommunication !== 'object' || Array.isArray(body.apiCommunication)) {
@@ -4667,6 +6971,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/reports/review (SecScan 7-Gate VDP Report Reviewer) ─────
     if (method === 'POST' && pathname === '/api/reports/review') {
+      const authz = requirePrincipalAuthz(req, res, 'reports:read');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       if (typeof body !== 'object' || Array.isArray(body)) {
@@ -4677,17 +6983,16 @@ export function createAppServer(options = {}) {
       let reportInput = body.report ?? body.finding ?? body.scanResult ?? null;
       if (!reportInput && typeof body.scanId === 'string' && body.scanId.trim()) {
         const sid = body.scanId.trim();
-        const job = jobs.get(sid);
-        if (job && job.result) {
-          reportInput = job.result;
+        const lookup = loadTenantScanOrHistoryRecord(sid, authz.tenantId);
+        if (lookup.forbidden) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        if (lookup.record) {
+          reportInput = lookup.record;
         } else {
-          const hist = loadHistoryById(sid);
-          if (hist) {
-            reportInput = hist;
-          } else {
-            sendJson(res, 404, { error: `Scan or history record "${sid}" not found` });
-            return;
-          }
+          sendJson(res, 404, { error: `Scan or history record "${sid}" not found` });
+          return;
         }
       }
 
@@ -4714,6 +7019,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/llm/posture-check (SecScan 9-Probe Fenceline Posture) ───
     if (method === 'POST' && pathname === '/api/llm/posture-check') {
+      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      if (!authz) return;
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
       if (typeof body !== 'object' || Array.isArray(body)) {
@@ -4743,6 +7050,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/intruder/run (Burp Intruder §marker§ Engine) ──────────
     if (method === 'POST' && pathname === '/api/intruder/run') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -4755,7 +7064,7 @@ export function createAppServer(options = {}) {
           allowPrivate,
           sourceIp: body.sourceIp || null,
           scopeRules,
-          trafficStore,
+          trafficStore: createTenantTrafficStore(authz.tenantId),
           ...(dnsResolver ? { dnsResolver } : {}),
           ...(options.fetcher ? { fetchWithRetry: options.fetcher } : {})
         });
@@ -4769,6 +7078,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/autorize/run (Burp Autorize 3-Context Authz Matrix) ───
     if (method === 'POST' && pathname === '/api/autorize/run') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -4781,7 +7092,7 @@ export function createAppServer(options = {}) {
           allowPrivate,
           sourceIp: body.sourceIp || null,
           scopeRules,
-          trafficStore,
+          trafficStore: createTenantTrafficStore(authz.tenantId),
           ...(dnsResolver ? { dnsResolver } : {}),
           ...(options.fetcher ? { fetchWithRetry: options.fetcher } : {})
         });
@@ -4825,6 +7136,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/tools/compare (Burp Response Comparer) ────────────────
     if (method === 'POST' && pathname === '/api/tools/compare') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -4839,12 +7152,20 @@ export function createAppServer(options = {}) {
             sendJson(res, 404, { error: `Left exchange "${body.leftTrafficId}" not found` });
             return;
           }
+          if (authEnabled && !isExchangeOwnedByTenant(exL, authz.tenantId)) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
           left = { status: exL.statusCode, headers: exL.resHeaders, body: exL.resBody || '' };
         }
         if (typeof body.rightTrafficId === 'string' && body.rightTrafficId.trim()) {
           const exR = trafficStore.getExchange(body.rightTrafficId.trim(), { includeBodies: true });
           if (!exR) {
             sendJson(res, 404, { error: `Right exchange "${body.rightTrafficId}" not found` });
+            return;
+          }
+          if (authEnabled && !isExchangeOwnedByTenant(exR, authz.tenantId)) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
             return;
           }
           right = { status: exR.statusCode, headers: exR.resHeaders, body: exR.resBody || '' };
@@ -4859,6 +7180,8 @@ export function createAppServer(options = {}) {
 
     // ── API: GET|POST /api/compliance/summary (6-Framework Compliance Matrix) ─
     if ((method === 'GET' || method === 'POST') && pathname === '/api/compliance/summary') {
+      const authz = requirePrincipalAuthz(req, res, 'reports:read');
+      if (!authz) return;
       let findings = [];
       if (method === 'POST') {
         const body = await parseOptionalJsonBody(req, res);
@@ -4868,9 +7191,16 @@ export function createAppServer(options = {}) {
         const scanId = parsedUrl.searchParams.get('scanId') || '';
         if (scanId && jobs.has(scanId)) {
           const job = jobs.get(scanId);
+          if (authEnabled && normalizeTenantId(job.tenantId) !== authz.tenantId) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
           const targets = job?.result?.targets || [];
           for (const t of targets) {
             if (Array.isArray(t.results)) findings.push(...t.results);
+          }
+          if (findings.length === 0 && Array.isArray(job?.result?.results)) {
+            findings.push(...job.result.results);
           }
         }
       }
@@ -4880,6 +7210,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/openapi/import (OpenAPI 2.0/3.x Schema Importer) ──────
     if (method === 'POST' && pathname === '/api/openapi/import') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -4905,7 +7237,7 @@ export function createAppServer(options = {}) {
             allowPrivate,
             sourceIp: body.sourceIp || null,
             scopeRules,
-            trafficStore,
+            trafficStore: createTenantTrafficStore(authz.tenantId),
             enforceDnsValidation: true,
             ...(dnsResolver ? { dnsResolver } : {})
           });
@@ -5035,6 +7367,9 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/auth/inspect-page (DOM Form & Input Inspector) ───────
     if (method === 'POST' && pathname === '/api/auth/inspect-page') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -5053,7 +7388,7 @@ export function createAppServer(options = {}) {
           sendJson(res, 400, { error: headerValidation.error });
           return;
         }
-        const inspectVarsMap = new Map(systemVariables);
+        const inspectVarsMap = getTenantSystemVariablesMap(systemVariables, callerTenantId);
         if (body.systemVariables) {
           storeSystemVariables(inspectVarsMap, body.systemVariables);
         }
@@ -5089,7 +7424,7 @@ export function createAppServer(options = {}) {
           allowPrivate,
           sourceIp: cleanSourceIp,
           scopeRules,
-          trafficStore,
+          trafficStore: createTenantTrafficStore(callerTenantId),
           targetPinStore,
           enforceDnsValidation: true,
           ...(dnsResolver ? { dnsResolver } : {})
@@ -5122,6 +7457,9 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/auth/otp-preview (RFC 6238 TOTP Live Preview) ────────
     if (method === 'POST' && pathname === '/api/auth/otp-preview') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -5131,9 +7469,15 @@ export function createAppServer(options = {}) {
         const cfg = (body.otpConfig && typeof body.otpConfig === 'object' && !Array.isArray(body.otpConfig))
           ? { ...body.otpConfig }
           : { ...body };
-        const savedSeq = (typeof body.sequenceId === 'string' && savedSequences.has(body.sequenceId.trim()))
-          ? savedSequences.get(body.sequenceId.trim())
+        const cleanOtpSeqId = typeof body.sequenceId === 'string' ? body.sequenceId.trim() : '';
+        const rawSavedSeq = (cleanOtpSeqId && savedSequences.has(cleanOtpSeqId))
+          ? savedSequences.get(cleanOtpSeqId)
           : null;
+        if (authEnabled && rawSavedSeq && normalizeTenantId(rawSavedSeq.tenantId) !== callerTenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const savedSeq = rawSavedSeq;
         if (savedSeq?.otpConfig) {
           if (!cfg.secret || cfg.secret === '[REDACTED]' || cfg.secret === '[SECRET]') {
             if (savedSeq.otpConfig.secret && savedSeq.otpConfig.secret !== '[REDACTED]' && savedSeq.otpConfig.secret !== '[SECRET]') {
@@ -5148,7 +7492,7 @@ export function createAppServer(options = {}) {
           }
         }
 
-        const otpVarsMap = new Map(systemVariables);
+        const otpVarsMap = getTenantSystemVariablesMap(systemVariables, callerTenantId);
         if (body.systemVariables) {
           storeSystemVariables(otpVarsMap, body.systemVariables);
         }
@@ -5204,19 +7548,31 @@ export function createAppServer(options = {}) {
 
     // ── API: GET|POST|PUT|DELETE /api/auth/variables (System Variables) ─────
     if (method === 'GET' && pathname === '/api/auth/variables') {
-      const variables = exportSystemVariables(Array.from(systemVariables.values()), {
-        includeSecrets: false
+      const authz = requirePrincipalAuthz(req, res, 'vault:read');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
+      const variables = exportTenantSystemVariables(systemVariables, callerTenantId, {
+        includeSecrets: false,
+        includeTenantId: authEnabled
       });
       sendJson(res, 200, { variables });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/auth/variables') {
+      const initialAuthz = requirePrincipalAuthz(req, res, 'vault:write');
+      if (!initialAuthz) return;
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
         return;
       }
+      const requestedTenant = (authEnabled && typeof body.tenantId === 'string' && body.tenantId.trim())
+        ? body.tenantId.trim()
+        : undefined;
+      const authz = requestedTenant ? requirePrincipalAuthz(req, res, 'vault:write', requestedTenant) : initialAuthz;
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       let rawList = [];
       if (body.variables !== undefined) {
         rawList = body.variables;
@@ -5230,12 +7586,13 @@ export function createAppServer(options = {}) {
         sendJson(res, 400, { error: 'At least one valid system variable with a non-empty name is required' });
         return;
       }
-      storeSystemVariables(systemVariables, rawList, { replaceAll: Boolean(body.replaceAll) });
+      storeTenantSystemVariables(systemVariables, callerTenantId, rawList, { replaceAll: Boolean(body.replaceAll) });
       if (!useInMemory) {
         savePersistedSystemVariables(historyDir, systemVariables);
       }
-      const variables = exportSystemVariables(Array.from(systemVariables.values()), {
-        includeSecrets: false
+      const variables = exportTenantSystemVariables(systemVariables, callerTenantId, {
+        includeSecrets: false,
+        includeTenantId: authEnabled
       });
       sendJson(res, 200, { saved: true, variables });
       return;
@@ -5243,6 +7600,8 @@ export function createAppServer(options = {}) {
 
     const authVariableItemMatch = pathname.match(/^\/api\/auth\/variables\/([^/]+)$/);
     if (authVariableItemMatch && (method === 'PUT' || method === 'DELETE')) {
+      const initialAuthz = requirePrincipalAuthz(req, res, 'vault:write');
+      if (!initialAuthz) return;
       let targetName;
       try {
         targetName = decodeURIComponent(authVariableItemMatch[1]).trim();
@@ -5261,6 +7620,12 @@ export function createAppServer(options = {}) {
           if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
           return;
         }
+        const requestedTenant = (authEnabled && typeof body.tenantId === 'string' && body.tenantId.trim())
+          ? body.tenantId.trim()
+          : undefined;
+        const authz = requestedTenant ? requirePrincipalAuthz(req, res, 'vault:write', requestedTenant) : initialAuthz;
+        if (!authz) return;
+        const callerTenantId = authEnabled ? authz.tenantId : 'default';
         const rawEntry = (body.variable && typeof body.variable === 'object' && !Array.isArray(body.variable))
           ? body.variable
           : body;
@@ -5270,12 +7635,13 @@ export function createAppServer(options = {}) {
           sendJson(res, 400, { error: 'Invalid system variable payload' });
           return;
         }
-        storeSystemVariables(systemVariables, [entry]);
+        storeTenantSystemVariables(systemVariables, callerTenantId, [entry]);
         if (!useInMemory) {
           savePersistedSystemVariables(historyDir, systemVariables);
         }
-        const variables = exportSystemVariables(Array.from(systemVariables.values()), {
-          includeSecrets: false
+        const variables = exportTenantSystemVariables(systemVariables, callerTenantId, {
+          includeSecrets: false,
+          includeTenantId: authEnabled
         });
         const variable = variables.find(v => v.name === targetName) || null;
         sendJson(res, 200, {
@@ -5289,16 +7655,17 @@ export function createAppServer(options = {}) {
       }
 
       if (method === 'DELETE') {
-        if (!systemVariables.has(targetName)) {
+        const callerTenantId = authEnabled ? initialAuthz.tenantId : 'default';
+        if (!deleteTenantSystemVariable(systemVariables, callerTenantId, targetName)) {
           sendJson(res, 404, { error: 'System variable not found' });
           return;
         }
-        systemVariables.delete(targetName);
         if (!useInMemory) {
           savePersistedSystemVariables(historyDir, systemVariables);
         }
-        const variables = exportSystemVariables(Array.from(systemVariables.values()), {
-          includeSecrets: false
+        const variables = exportTenantSystemVariables(systemVariables, callerTenantId, {
+          includeSecrets: false,
+          includeTenantId: authEnabled
         });
         sendJson(res, 200, { deleted: true, name: targetName, variables });
         return;
@@ -5307,19 +7674,38 @@ export function createAppServer(options = {}) {
 
     // ── API: GET|POST /api/auth/sequences & GET|PUT|DELETE /api/auth/sequences/:id ──
     if (method === 'GET' && pathname === '/api/auth/sequences') {
-      const sequences = Array.from(savedSequences.values()).map(s =>
-        exportLsrSequence(s, { includeSecrets: false })
-      );
+      const authz = requirePrincipalAuthz(req, res, 'vault:read');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
+      const sequences = [];
+      for (const s of savedSequences.values()) {
+        if (authEnabled && normalizeTenantId(s?.tenantId) !== callerTenantId) {
+          continue;
+        }
+        const exported = exportLsrSequence(s, { includeSecrets: false });
+        if (authEnabled) {
+          exported.tenantId = normalizeTenantId(s?.tenantId);
+        }
+        sequences.push(exported);
+      }
       sendJson(res, 200, { sequences });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/auth/sequences') {
+      const initialAuthz = requirePrincipalAuthz(req, res, 'vault:write');
+      if (!initialAuthz) return;
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
         return;
       }
+      const requestedTenant = (authEnabled && typeof body.tenantId === 'string' && body.tenantId.trim())
+        ? body.tenantId.trim()
+        : undefined;
+      const authz = requestedTenant ? requirePrincipalAuthz(req, res, 'vault:write', requestedTenant) : initialAuthz;
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       try {
         const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
         const seqInput = body.sequence !== undefined ? body.sequence : body;
@@ -5328,9 +7714,14 @@ export function createAppServer(options = {}) {
           seq.targetUrl = body.targetUrl.trim();
         }
         if (savedSequences.has(seq.sequenceId)) {
-          mergeSavedSequenceSecrets(seq, savedSequences.get(seq.sequenceId));
+          const existingSeq = savedSequences.get(seq.sequenceId);
+          if (authEnabled && normalizeTenantId(existingSeq?.tenantId) !== callerTenantId) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+          mergeSavedSequenceSecrets(seq, existingSeq);
         }
-        const seqVarsMap = new Map(systemVariables);
+        const seqVarsMap = getTenantSystemVariablesMap(systemVariables, callerTenantId);
         if (body.systemVariables) {
           storeSystemVariables(seqVarsMap, body.systemVariables);
         }
@@ -5403,11 +7794,15 @@ export function createAppServer(options = {}) {
           sendJson(res, actionsCheck.status, actionsCheck.payload);
           return;
         }
+        seq.tenantId = callerTenantId;
         storeSavedSequence(savedSequences, seq);
         if (!useInMemory) {
           savePersistedSequences(historyDir, savedSequences);
         }
         const exported = exportLsrSequence(seq, { includeSecrets: false });
+        if (authEnabled) {
+          exported.tenantId = callerTenantId;
+        }
         sendJson(res, 200, {
           saved: true,
           sequenceId: seq.sequenceId,
@@ -5423,6 +7818,9 @@ export function createAppServer(options = {}) {
 
     const authSequenceItemMatch = pathname.match(/^\/api\/auth\/sequences\/([^/]+)$/);
     if (authSequenceItemMatch && (method === 'GET' || method === 'PUT' || method === 'DELETE')) {
+      const authz = requirePrincipalAuthz(req, res, method === 'GET' ? 'vault:read' : 'vault:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       let sequenceId;
       try {
         sequenceId = decodeURIComponent(authSequenceItemMatch[1]).trim();
@@ -5440,12 +7838,25 @@ export function createAppServer(options = {}) {
           sendJson(res, 404, { error: 'Saved login sequence not found' });
           return;
         }
-        const exported = exportLsrSequence(savedSequences.get(sequenceId), { includeSecrets: false });
+        const existingSeq = savedSequences.get(sequenceId);
+        if (authEnabled && normalizeTenantId(existingSeq?.tenantId) !== callerTenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const exported = exportLsrSequence(existingSeq, { includeSecrets: false });
+        if (authEnabled) {
+          exported.tenantId = normalizeTenantId(existingSeq?.tenantId);
+        }
         sendJson(res, 200, { sequence: exported, lsrExport: exported });
         return;
       }
 
       if (method === 'PUT') {
+        const existingBeforePut = savedSequences.has(sequenceId) ? savedSequences.get(sequenceId) : null;
+        if (authEnabled && existingBeforePut && normalizeTenantId(existingBeforePut.tenantId) !== callerTenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
         const body = await parseJsonBody(req, res);
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -5459,10 +7870,10 @@ export function createAppServer(options = {}) {
           if (!seq.targetUrl && typeof body.targetUrl === 'string' && body.targetUrl.trim()) {
             seq.targetUrl = body.targetUrl.trim();
           }
-          if (savedSequences.has(sequenceId)) {
-            mergeSavedSequenceSecrets(seq, savedSequences.get(sequenceId));
+          if (existingBeforePut) {
+            mergeSavedSequenceSecrets(seq, existingBeforePut);
           }
-          const seqVarsMap = new Map(systemVariables);
+          const seqVarsMap = getTenantSystemVariablesMap(systemVariables, callerTenantId);
           if (body.systemVariables) {
             storeSystemVariables(seqVarsMap, body.systemVariables);
           }
@@ -5535,11 +7946,15 @@ export function createAppServer(options = {}) {
             sendJson(res, actionsCheck.status, actionsCheck.payload);
             return;
           }
+          seq.tenantId = callerTenantId;
           storeSavedSequence(savedSequences, seq);
           if (!useInMemory) {
             savePersistedSequences(historyDir, savedSequences);
           }
           const exported = exportLsrSequence(seq, { includeSecrets: false });
+          if (authEnabled) {
+            exported.tenantId = callerTenantId;
+          }
           sendJson(res, 200, {
             saved: true,
             updated: true,
@@ -5555,10 +7970,27 @@ export function createAppServer(options = {}) {
       }
 
       if (method === 'DELETE') {
-        let keyToDelete = savedSequences.has(sequenceId) ? sequenceId : null;
+        let keyToDelete = null;
+        if (savedSequences.has(sequenceId)) {
+          const existingSeq = savedSequences.get(sequenceId);
+          if (authEnabled && normalizeTenantId(existingSeq?.tenantId) !== callerTenantId) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+          keyToDelete = sequenceId;
+        }
         if (!keyToDelete) {
           for (const [k, v] of savedSequences.entries()) {
-            if (v && (v.sequenceId === sequenceId || v.name === sequenceId)) {
+            if (!v) continue;
+            if (v.sequenceId === sequenceId) {
+              if (authEnabled && normalizeTenantId(v.tenantId) !== callerTenantId) {
+                sendJson(res, 403, { error: 'Cross-tenant access denied' });
+                return;
+              }
+              keyToDelete = k;
+              break;
+            }
+            if (v.name === sequenceId && (!authEnabled || normalizeTenantId(v.tenantId) === callerTenantId)) {
               keyToDelete = k;
               break;
             }
@@ -5579,6 +8011,9 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/auth/macro-test & POST /api/auth/record-session ──────
     if (method === 'POST' && (pathname === '/api/auth/macro-test' || pathname === '/api/auth/record-session')) {
+      const authz = requirePrincipalAuthz(req, res, 'vault:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -5605,23 +8040,33 @@ export function createAppServer(options = {}) {
         const cleanSequenceId = typeof body.sequenceId === 'string' && body.sequenceId.trim()
           ? body.sequenceId.trim()
           : null;
-        const savedSeq = cleanSequenceId && savedSequences.has(cleanSequenceId)
+        const rawSavedSeq = cleanSequenceId && savedSequences.has(cleanSequenceId)
           ? savedSequences.get(cleanSequenceId)
           : null;
+        if (authEnabled && rawSavedSeq && normalizeTenantId(rawSavedSeq.tenantId) !== callerTenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const savedSeq = rawSavedSeq;
 
         let resolvedSequence = null;
         if (body.loginSequence !== undefined && body.loginSequence !== null) {
           const parsedSeq = parseLsrSequence(body.loginSequence);
-          const matchingSaved = savedSeq ||
-            (parsedSeq.sequenceId && savedSequences.has(parsedSeq.sequenceId)
-              ? savedSequences.get(parsedSeq.sequenceId)
-              : null);
+          let matchingSaved = savedSeq;
+          if (!matchingSaved && parsedSeq.sequenceId && savedSequences.has(parsedSeq.sequenceId)) {
+            const candidateSeq = savedSequences.get(parsedSeq.sequenceId);
+            if (authEnabled && normalizeTenantId(candidateSeq?.tenantId) !== callerTenantId) {
+              sendJson(res, 403, { error: 'Cross-tenant access denied' });
+              return;
+            }
+            matchingSaved = candidateSeq;
+          }
           resolvedSequence = mergeSavedSequenceSecrets(parsedSeq, matchingSaved);
         } else if (savedSeq) {
           resolvedSequence = normalizeLoginSequence(savedSeq);
         }
 
-        const mergedVarsMap = new Map(systemVariables);
+        const mergedVarsMap = getTenantSystemVariablesMap(systemVariables, callerTenantId);
         if (resolvedSequence?.systemVariables) {
           storeSystemVariables(mergedVarsMap, resolvedSequence.systemVariables);
         }
@@ -5795,7 +8240,7 @@ export function createAppServer(options = {}) {
           allowPrivate: effectiveAllowPrivate,
           sourceIp: cleanSourceIp,
           scopeRules,
-          trafficStore,
+          trafficStore: createTenantTrafficStore(callerTenantId),
           targetPinStore,
           enforceDnsValidation: true,
           retries: 1,
@@ -5814,8 +8259,13 @@ export function createAppServer(options = {}) {
           ...(body.sessionDetection !== undefined ? { sessionDetection: body.sessionDetection } : {})
         });
         const outcome = await mgr.executeLoginMacro(governed);
-        storeRecordedSession(recordedSessions, mgr.exportRecordedSession());
+        const sessionTenantId = callerTenantId;
+        storeRecordedSession(recordedSessions, {
+          ...mgr.exportRecordedSession(),
+          tenantId: sessionTenantId
+        });
         if (mgr.loginSequence?.actions?.length > 0 && body.saveSequence !== false) {
+          mgr.loginSequence.tenantId = sessionTenantId;
           storeSavedSequence(savedSequences, mgr.loginSequence);
           if (!useInMemory) {
             savePersistedSequences(historyDir, savedSequences);
@@ -5849,6 +8299,9 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/sca/analyze (Runtime Software Composition Analysis) ──
     if (method === 'POST' && pathname === '/api/sca/analyze') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -5895,7 +8348,7 @@ export function createAppServer(options = {}) {
           allowPrivate,
           sourceIp: cleanSourceIp,
           scopeRules,
-          trafficStore,
+          trafficStore: createTenantTrafficStore(callerTenantId),
           targetPinStore,
           enforceDnsValidation: true,
           ...(dnsResolver ? { dnsResolver } : {})
@@ -5920,24 +8373,38 @@ export function createAppServer(options = {}) {
 
     // ── API: GET /api/asm/sbom (Zero-Touch Runtime SCA SBOM & CVE Drift) ────
     if (method === 'GET' && pathname === '/api/asm/sbom') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       try {
         const records = [];
-        try {
-          const histList = listHistory();
-          if (Array.isArray(histList)) {
-            for (const item of histList) {
-              if (!item?.id) continue;
-              const rec = loadHistoryById(item.id);
-              if (rec) records.push(rec);
+        if (!(authEnabled && useInMemory)) {
+          try {
+            const histFilter = {
+              tenantId: callerTenantId,
+              authEnabled,
+              ...(options.historyDir || authEnabled ? { historyDir } : {})
+            };
+            const histList = listHistory(histFilter);
+            if (Array.isArray(histList)) {
+              for (const item of histList) {
+                if (!item?.id) continue;
+                const rec = loadHistoryById(item.id, histFilter);
+                if (rec) records.push(rec);
+              }
             }
+          } catch {
+            // Ignore disk history errors in memory-only mode
           }
-        } catch {
-          // Ignore disk history errors in memory-only mode
         }
         for (const job of jobs.values()) {
+          if (authEnabled && normalizeTenantId(job?.tenantId) !== callerTenantId) {
+            continue;
+          }
           if (job?.status === 'completed' && job.result) {
             records.push({
               id: job.id,
+              tenantId: normalizeTenantId(job.tenantId),
               timestamp: job.result.completedAt || new Date().toISOString(),
               targets: job.targets,
               stacks: job.result.stacks,
@@ -5956,6 +8423,9 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/asm/rbac-audit (Multi-Role RBAC & BFLA Matrix Audit) ──
     if (method === 'POST' && pathname === '/api/asm/rbac-audit') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
@@ -5990,7 +8460,15 @@ export function createAppServer(options = {}) {
             : [];
         } else if (typeof body.scanId === 'string' && body.scanId.trim()) {
           const job = jobs.get(body.scanId.trim());
-          if (!job || !job.result) {
+          if (!job) {
+            sendJson(res, 404, { error: 'Scan job not found or not yet completed' });
+            return;
+          }
+          if (authEnabled && normalizeTenantId(job.tenantId) !== callerTenantId) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+          if (!job.result) {
             sendJson(res, 404, { error: 'Scan job not found or not yet completed' });
             return;
           }
@@ -6002,7 +8480,12 @@ export function createAppServer(options = {}) {
             sendJson(res, 400, { error: 'Invalid historyId format' });
             return;
           }
-          const record = loadHistoryById(hid);
+          const histOutcome = loadTenantScanOrHistoryRecord(hid, callerTenantId);
+          if (histOutcome.forbidden) {
+            sendJson(res, 403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+          const record = histOutcome.record;
           if (!record) {
             sendJson(res, 404, { error: 'History record not found' });
             return;
@@ -6054,7 +8537,7 @@ export function createAppServer(options = {}) {
           allowPrivate,
           sourceIp: cleanSourceIp,
           scopeRules,
-          trafficStore,
+          trafficStore: createTenantTrafficStore(callerTenantId),
           targetPinStore,
           enforceDnsValidation: true,
           ...(dnsResolver ? { dnsResolver } : {})
@@ -6091,6 +8574,8 @@ export function createAppServer(options = {}) {
 
     // ── API: GET /api/auth/sessions (List Recorded Sessions) ────────────────
     if (method === 'GET' && pathname === '/api/auth/sessions') {
+      const authz = requirePrincipalAuthz(req, res, 'vault:read');
+      if (!authz) return;
       const includeArtifactsParam = (parsedUrl.searchParams.get('includeArtifactValues') || '').trim().toLowerCase();
       const includeArtifactValues = includeArtifactsParam === '1' || includeArtifactsParam === 'true';
       const rawOriginFilter = (parsedUrl.searchParams.get('origin') || parsedUrl.searchParams.get('targetUrl') || '').trim();
@@ -6105,8 +8590,14 @@ export function createAppServer(options = {}) {
 
       const sessions = [];
       for (const s of recordedSessions.values()) {
+        if (authEnabled && (s.tenantId || 'default') !== authz.tenantId) {
+          continue;
+        }
         const mgr = AuthSessionManager.fromRecordedSession(s);
         const safeSession = mgr.getRecordedSession({ includeSecrets: false });
+        if (authEnabled) {
+          safeSession.tenantId = s.tenantId || 'default';
+        }
         if (filterOrigin) {
           const candidates = [safeSession.targetUrl, safeSession.loginUrl, safeSession.postLoginUrl].filter(Boolean);
           const matchesOrigin = candidates.some(u => {
@@ -6130,6 +8621,8 @@ export function createAppServer(options = {}) {
     // ── API: DELETE /api/auth/sessions/:id (Delete Recorded Session) ────────
     const authSessionDeleteMatch = pathname.match(/^\/api\/auth\/sessions\/([^/]+)$/);
     if (method === 'DELETE' && authSessionDeleteMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'vault:write');
+      if (!authz) return;
       let sessionId;
       try {
         sessionId = decodeURIComponent(authSessionDeleteMatch[1]);
@@ -6137,8 +8630,13 @@ export function createAppServer(options = {}) {
         sendJson(res, 400, { error: 'Invalid session ID' });
         return;
       }
-      if (!recordedSessions.has(sessionId)) {
+      const existingSession = recordedSessions.get(sessionId);
+      if (!existingSession) {
         sendJson(res, 404, { error: 'Recorded session not found' });
+        return;
+      }
+      if (authEnabled && (existingSession.tenantId || 'default') !== authz.tenantId) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       recordedSessions.delete(sessionId);
@@ -6148,22 +8646,38 @@ export function createAppServer(options = {}) {
 
     // ── API: Target Systems Registry, Clone & Delta Re-Scan ─────────────────
     if (method === 'GET' && pathname === '/api/target-systems') {
-      const systems = Array.from(targetSystems.values()).map(s =>
-        exportTargetSystem(s, { includeSecrets: false })
-      );
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
+      const systems = [];
+      for (const s of targetSystems.values()) {
+        if (authEnabled && normalizeTenantId(s?.tenantId) !== callerTenantId) {
+          continue;
+        }
+        systems.push(exportTargetSystem(s, { includeSecrets: false }));
+      }
       sendJson(res, 200, { systems });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/target-systems') {
+      const initialAuthz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!initialAuthz) return;
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
         return;
       }
+      const requestedTenant = (authEnabled && typeof body.tenantId === 'string' && body.tenantId.trim())
+        ? body.tenantId.trim()
+        : undefined;
+      const authz = requestedTenant ? requirePrincipalAuthz(req, res, 'scans:write', requestedTenant) : initialAuthz;
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       try {
         const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
         const sys = normalizeTargetSystem({ ...body, allowPrivate });
+        sys.tenantId = callerTenantId;
         const validated = await validateTargetSystemUrls(sys, { checkDns: false });
         if (!validated.ok) {
           sendJson(res, validated.status, validated.payload);
@@ -6183,6 +8697,9 @@ export function createAppServer(options = {}) {
 
     const targetSystemCloneMatch = pathname.match(/^\/api\/target-systems\/([^/]+)\/clone$/);
     if (method === 'POST' && targetSystemCloneMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       let sysId;
       try {
         sysId = decodeURIComponent(targetSystemCloneMatch[1]).trim();
@@ -6194,6 +8711,11 @@ export function createAppServer(options = {}) {
         sendJson(res, 404, { error: 'Target system not found' });
         return;
       }
+      const source = targetSystems.get(sysId);
+      if (authEnabled && normalizeTenantId(source?.tenantId) !== callerTenantId) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
       if (typeof body !== 'object' || Array.isArray(body)) {
@@ -6201,8 +8723,8 @@ export function createAppServer(options = {}) {
         return;
       }
       try {
-        const source = targetSystems.get(sysId);
         const cloned = cloneTargetSystemConfig(source, body);
+        cloned.tenantId = callerTenantId;
         const validated = await validateTargetSystemUrls(cloned, { checkDns: false });
         if (!validated.ok) {
           sendJson(res, validated.status, validated.payload);
@@ -6225,6 +8747,9 @@ export function createAppServer(options = {}) {
 
     const targetSystemRunMatch = pathname.match(/^\/api\/target-systems\/([^/]+)\/run$/);
     if (method === 'POST' && targetSystemRunMatch) {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       let sysId;
       try {
         sysId = decodeURIComponent(targetSystemRunMatch[1]).trim();
@@ -6236,17 +8761,25 @@ export function createAppServer(options = {}) {
         sendJson(res, 404, { error: 'Target system not found' });
         return;
       }
+      const sys = targetSystems.get(sysId);
+      if (authEnabled && normalizeTenantId(sys?.tenantId) !== callerTenantId) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
       if (typeof body !== 'object' || Array.isArray(body)) {
         sendJson(res, 400, { error: 'Request body must be a JSON object' });
         return;
       }
-      const sys = targetSystems.get(sysId);
       const runMode = body.mode === 'open_issues_only' ? 'open_issues_only' : 'full_profile';
       const { checks, fallbackToFullProfile } = resolveChecksForTargetSystemRun(sys, runMode, body.checks);
 
-      const launched = await launchTargetSystemScan(sys, { runMode, checks });
+      const launched = await launchTargetSystemScan(sys, {
+        runMode,
+        checks,
+        tenantId: callerTenantId
+      });
       if (!launched.ok) {
         sendJson(res, launched.status, launched.payload);
         return;
@@ -6280,6 +8813,9 @@ export function createAppServer(options = {}) {
 
     const targetSystemItemMatch = pathname.match(/^\/api\/target-systems\/([^/]+)$/);
     if (targetSystemItemMatch && (method === 'GET' || method === 'PUT' || method === 'DELETE')) {
+      const authz = requirePrincipalAuthz(req, res, method === 'GET' ? 'scans:read' : 'scans:write');
+      if (!authz) return;
+      const callerTenantId = authEnabled ? authz.tenantId : 'default';
       let sysId;
       try {
         sysId = decodeURIComponent(targetSystemItemMatch[1]).trim();
@@ -6291,9 +8827,14 @@ export function createAppServer(options = {}) {
         sendJson(res, 404, { error: 'Target system not found' });
         return;
       }
+      const existing = targetSystems.get(sysId);
+      if (authEnabled && normalizeTenantId(existing?.tenantId) !== callerTenantId) {
+        sendJson(res, 403, { error: 'Cross-tenant access denied' });
+        return;
+      }
 
       if (method === 'GET') {
-        sendJson(res, 200, { system: exportTargetSystem(targetSystems.get(sysId), { includeSecrets: false }) });
+        sendJson(res, 200, { system: exportTargetSystem(existing, { includeSecrets: false }) });
         return;
       }
 
@@ -6304,15 +8845,18 @@ export function createAppServer(options = {}) {
           return;
         }
         try {
-          const existing = targetSystems.get(sysId);
           const updated = normalizeTargetSystem(body, existing);
+          updated.tenantId = authEnabled ? normalizeTenantId(existing.tenantId) : 'default';
           const validated = await validateTargetSystemUrls(updated, { checkDns: false });
           if (!validated.ok) {
             sendJson(res, validated.status, validated.payload);
             return;
           }
           if (updated.sequenceId && savedSequences.has(updated.sequenceId) && (body.sequenceId !== undefined || !updated.sequenceName)) {
-            updated.sequenceName = savedSequences.get(updated.sequenceId)?.name || updated.sequenceName;
+            const seqCandidate = savedSequences.get(updated.sequenceId);
+            if (!authEnabled || normalizeTenantId(seqCandidate?.tenantId) === updated.tenantId) {
+              updated.sequenceName = seqCandidate?.name || updated.sequenceId;
+            }
           }
           storeTargetSystem(targetSystems, updated);
           if (!useInMemory) {
@@ -6352,6 +8896,8 @@ export function createAppServer(options = {}) {
     systemVariables,
     targetSystems,
     runDueScheduledTargetSystems,
+    getCveDbSyncState: () => cveDbSyncState,
+    runDueCveDbSyncSchedule,
     graphStore,
     trafficStore,
     evidenceStore,
@@ -6363,7 +8909,12 @@ export function createAppServer(options = {}) {
     skillRegistry,
     agentEngine,
     getScopeRules: () => scopeRules,
-    getInterceptRules: () => interceptRules
+    getInterceptRules: () => interceptRules,
+    authEnabled,
+    authStore,
+    secretVault,
+    runnerBroker,
+    easmHistoryDir
   };
 
   server.on('close', () => {

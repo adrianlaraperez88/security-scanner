@@ -1059,8 +1059,53 @@ function initNewScanForm() {
   if (allowPrivateEl) {
     allowPrivateEl.addEventListener('change', () => {
       validateInputUrl(urlInput.value.trim());
+      updateActiveScanConfigSummary();
     });
   }
+
+  const optAgentModeEl = document.getElementById('opt-agent-mode');
+  const agentGoalWrapEl = document.getElementById('agentic-goal-wrap');
+  if (optAgentModeEl && agentGoalWrapEl) {
+    const syncAgentGoalVisibility = () => {
+      agentGoalWrapEl.classList.toggle('hidden', !optAgentModeEl.checked);
+      updateActiveScanConfigSummary();
+    };
+    optAgentModeEl.addEventListener('change', syncAgentGoalVisibility);
+    syncAgentGoalVisibility();
+  }
+
+  urlInput.addEventListener('input', updateActiveScanConfigSummary);
+  urlInput.addEventListener('change', updateActiveScanConfigSummary);
+  document.getElementById('opt-noise-profile')?.addEventListener('change', updateActiveScanConfigSummary);
+  document.getElementById('adv-depth')?.addEventListener('input', updateActiveScanConfigSummary);
+  document.getElementById('adv-depth')?.addEventListener('change', updateActiveScanConfigSummary);
+  document.getElementById('adv-auth')?.addEventListener('input', updateActiveScanConfigSummary);
+
+  const workflowStepperEl = document.getElementById('scan-workflow-stepper');
+  if (workflowStepperEl) {
+    workflowStepperEl.addEventListener('click', e => {
+      const stepBtn = e.target.closest('[data-workflow-step]');
+      if (!stepBtn) return;
+      const step = stepBtn.getAttribute('data-workflow-step') || '';
+      workflowStepperEl.querySelectorAll('.workflow-step-chip').forEach(ch => {
+        ch.classList.toggle('active', ch === stepBtn);
+      });
+      if (step === 'target') {
+        urlInput?.focus();
+        urlInput?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      } else if (step === 'auth') {
+        const authBar = document.getElementById('top-auth-token-bar');
+        authBar?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+        document.getElementById('top-lsr-select')?.focus();
+      } else if (step === 'preset') {
+        document.getElementById('preset-cards')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      } else if (step === 'run') {
+        document.getElementById('btn-start-scan')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  }
+
+  updateActiveScanConfigSummary();
 
   if (btnDetect) {
     btnDetect.addEventListener('click', async () => {
@@ -1398,6 +1443,123 @@ function initNewScanForm() {
   });
 }
 
+export function updateActiveScanConfigSummary() {
+  if (typeof document === 'undefined') return;
+
+  const rawTarget = document.getElementById('target-url')?.value.trim() || '';
+  const matchedSystem = state.activeTargetSystemId
+    ? (state.targetSystems || []).find(s => s.id === state.activeTargetSystemId) || null
+    : null;
+  const presetId = state.selectedPreset || 'smart';
+  const depth = document.getElementById('adv-depth')?.value || '3';
+  const noiseProfile = document.getElementById('opt-noise-profile')?.value || 'balanced';
+  const authVal = document.getElementById('adv-auth')?.value.trim() || '';
+  const recSessionId = document.getElementById('adv-recorded-session-id')?.value.trim() || '';
+  const hasActiveLsr = Boolean(
+    !state.lsrDraftDismissed &&
+    state.loginSequence &&
+    (state.loginSequence.sequenceId || (state.loginSequence.actions?.length || 0) > 0)
+  );
+  const lsrName = hasActiveLsr ? (state.loginSequence.name || 'Sequence.lsr') : '';
+  const hasTokenOrCookie = Boolean(authVal || recSessionId || state.activeAuthArtifacts);
+
+  const pillTarget = document.getElementById('summary-pill-target');
+  if (pillTarget) {
+    pillTarget.textContent = rawTarget ? `🌐 Target: ${rawTarget}` : '🌐 Target: Not entered yet';
+    pillTarget.className = rawTarget ? 'badge badge-primary' : 'badge badge-outline';
+  }
+
+  const pillSystem = document.getElementById('summary-pill-system');
+  if (pillSystem) {
+    pillSystem.textContent = matchedSystem
+      ? `🎯 System: ${matchedSystem.name} (${matchedSystem.environment || 'production'})`
+      : '🎯 System: Ad-Hoc Target';
+    pillSystem.className = matchedSystem ? 'badge badge-info' : 'badge badge-outline';
+  }
+
+  const pillAuth = document.getElementById('summary-pill-auth');
+  const topAuthHint = document.getElementById('top-auth-plain-hint');
+  const stepAuthSub = document.getElementById('step-chip-auth-sub');
+  if (hasActiveLsr) {
+    if (pillAuth) {
+      pillAuth.textContent = `🔐 Auth: ${lsrName}`;
+      pillAuth.className = 'badge badge-primary';
+    }
+    if (topAuthHint) {
+      topAuthHint.textContent = `✅ Authenticated Scan: Will execute ${lsrName}, harvest session cookies/tokens, and crawl post-login menus & submenus.`;
+    }
+    if (stepAuthSub) stepAuthSub.textContent = lsrName;
+  } else if (hasTokenOrCookie) {
+    if (pillAuth) {
+      pillAuth.textContent = '🔐 Auth: Token / Cookie Applied';
+      pillAuth.className = 'badge badge-primary';
+    }
+    if (topAuthHint) {
+      topAuthHint.textContent = '✅ Token/Cookie Applied: Will send harvested credentials on all requests and crawl authenticated pages.';
+    }
+    if (stepAuthSub) stepAuthSub.textContent = 'Token / Cookie Applied';
+  } else {
+    if (pillAuth) {
+      pillAuth.textContent = '🔓 Auth: Public Scan';
+      pillAuth.className = 'badge badge-outline';
+    }
+    if (topAuthHint) {
+      topAuthHint.textContent = '🔓 Public Scan: Audits publicly reachable pages only — select a .lsr sequence above to scan behind a login.';
+    }
+    if (stepAuthSub) stepAuthSub.textContent = 'Public / Unauthenticated';
+  }
+
+  const pillPreset = document.getElementById('summary-pill-preset');
+  const stepPresetSub = document.getElementById('step-chip-preset-sub');
+  if (pillPreset) {
+    pillPreset.textContent = `🧠 Preset: ${presetId} (depth ${depth}, ${noiseProfile})`;
+  }
+  if (stepPresetSub) {
+    stepPresetSub.textContent = `${presetId} (depth ${depth})`;
+  }
+
+  const openIssuesCount = matchedSystem?.lastScanSummary?.unfixedCheckIds?.length || 0;
+  const stepRunSub = document.getElementById('step-chip-run-sub');
+  if (stepRunSub) {
+    stepRunSub.textContent = openIssuesCount > 0
+      ? `${openIssuesCount} Open Issue(s) Tracked`
+      : 'Full Scan or Verify Fixes';
+  }
+
+  document.getElementById('step-chip-target')?.classList.toggle('completed', Boolean(rawTarget));
+  document.getElementById('step-chip-auth')?.classList.toggle('completed', Boolean(hasActiveLsr || hasTokenOrCookie));
+  document.getElementById('step-chip-preset')?.classList.toggle('completed', Boolean(presetId));
+
+  const explainerEl = document.getElementById('active-scan-plain-explainer');
+  if (explainerEl) {
+    if (!rawTarget) {
+      explainerEl.innerHTML = 'Enter a website URL above (or select a <strong>🎯 Saved Target System</strong>) and click <strong>🚀 Start Security Scan</strong>.';
+    } else {
+      const authDesc = hasActiveLsr
+        ? ` with <strong>${escapeHtml(lsrName)}</strong> login sequence`
+        : hasTokenOrCookie
+          ? ' with <strong>harvested token/cookie credentials</strong>'
+          : ' (public unauthenticated scan)';
+      const openDesc = openIssuesCount > 0
+        ? ` · <strong>${escapeHtml(openIssuesCount)} open issue(s)</strong> tracked from last scan (click <strong>🎯 Verify Open Issues Only</strong> for a fast fix check)`
+        : '';
+      explainerEl.innerHTML = `Ready to scan <strong>${escapeHtml(rawTarget)}</strong> using the <strong>${escapeHtml(presetId)}</strong> profile${authDesc}${openDesc}.`;
+    }
+  }
+
+  const sysNameEl = document.getElementById('target-system-name');
+  if (sysNameEl && !sysNameEl.value.trim() && rawTarget) {
+    try {
+      const parsed = new URL(normalizeTargetScheme(rawTarget));
+      if (parsed.hostname) {
+        sysNameEl.placeholder = `System name (e.g. ${parsed.hostname} Prod)`;
+      }
+    } catch {
+      // Keep existing placeholder for incomplete URLs
+    }
+  }
+}
+
 function selectPreset(presetId) {
   state.selectedPreset = presetId;
   const container = document.getElementById('preset-cards');
@@ -1422,6 +1584,7 @@ function selectPreset(presetId) {
       validateInputUrl(urlInput.value.trim());
     }
   }
+  updateActiveScanConfigSummary();
 }
 
 export function handleScanOriginTrigger(rawOrigin) {
@@ -2456,6 +2619,78 @@ function initResultsToolbar() {
   document.getElementById('btn-export-sarif')?.addEventListener('click', () => exportScanFormat('sarif'));
   document.getElementById('btn-generate-ai-summary')?.addEventListener('click', generateAiSummaryRoadmap);
   document.getElementById('btn-analyze-results-api')?.addEventListener('click', generateResultsApiAiAnalysis);
+
+  const quickJumpBar = document.getElementById('results-quick-jump-bar');
+  if (quickJumpBar) {
+    quickJumpBar.addEventListener('click', async e => {
+      const jumpBtn = e.target.closest('[data-results-jump]');
+      if (jumpBtn) {
+        const jumpId = jumpBtn.getAttribute('data-results-jump') || '';
+        const targetEl = jumpId ? document.getElementById(jumpId) : null;
+        if (!targetEl) return;
+        const cur = state.currentResults;
+        if (jumpId === 'results-crawl-inventory-card') {
+          const hasCrawlContent = Boolean(
+            (Array.isArray(cur?.discoveredMenus) && cur.discoveredMenus.length > 0) ||
+            (Array.isArray(cur?.discoveredForms) && cur.discoveredForms.length > 0) ||
+            (Array.isArray(cur?.discoveredPages) && cur.discoveredPages.length > 1)
+          );
+          if (hasCrawlContent) targetEl.classList.remove('hidden');
+        } else if (jumpId === 'results-runtime-sca-card') {
+          const scaArr = Array.isArray(cur?.runtimeSca?.findings)
+            ? cur.runtimeSca.findings
+            : (Array.isArray(cur?.runtimeSca) ? cur.runtimeSca : []);
+          if (scaArr.length > 0) targetEl.classList.remove('hidden');
+        } else if (jumpId === 'results-api-card') {
+          if (cur?.apiCommunication?.usesApi) targetEl.classList.remove('hidden');
+        }
+        targetEl.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+
+      if (e.target.closest('#btn-results-verify-open-issues')) {
+        if (state.activeTargetSystemId) {
+          switchTab('new-scan');
+          await handleRunTargetSystem(state.activeTargetSystemId, 'open_issues_only');
+          return;
+        }
+        const resultsArr = Array.isArray(state.currentResults?.results) ? state.currentResults.results : [];
+        const openCheckIds = Array.from(new Set(
+          resultsArr
+            .filter(r => r && (r.status === 'VULNERABLE' || r.status === 'SUSPICIOUS'))
+            .map(r => String(r.checkId || r.id || r.check || r.name || '').trim())
+            .filter(Boolean)
+        ));
+        const checksEl = document.getElementById('adv-checks');
+        if (checksEl && openCheckIds.length > 0) {
+          checksEl.value = openCheckIds.join(', ');
+        }
+        const urlEl = document.getElementById('target-url');
+        if (urlEl && !urlEl.value.trim()) {
+          const fallbackTarget = state.currentResults?.targets?.[0] || resultsArr[0]?.target || '';
+          if (fallbackTarget) urlEl.value = fallbackTarget;
+        }
+        updateActiveScanConfigSummary();
+        switchTab('new-scan');
+        const scanForm = document.getElementById('scan-form');
+        if (scanForm && typeof scanForm.requestSubmit === 'function') {
+          scanForm.requestSubmit();
+        } else {
+          document.getElementById('btn-start-scan')?.click();
+        }
+        return;
+      }
+
+      if (e.target.closest('#btn-results-save-target-system')) {
+        const urlEl = document.getElementById('target-url');
+        if (urlEl && !urlEl.value.trim()) {
+          const fallbackTarget = state.currentResults?.targets?.[0] || state.currentResults?.results?.[0]?.target || '';
+          if (fallbackTarget) urlEl.value = fallbackTarget;
+        }
+        openSaveScanScheduleModal();
+      }
+    });
+  }
 }
 
 function initEvidenceDrawer() {
@@ -2854,6 +3089,21 @@ export function renderScanResults(resultData) {
   renderResultsCveCoverageBanner(resultData.cveCoverage);
   renderPriorityActionPlan(vulns, suspicious);
   filterAndRenderFindings();
+
+  const menusAndFormsCount =
+    (Array.isArray(resultData?.discoveredMenus) ? resultData.discoveredMenus.length : 0) +
+    (Array.isArray(resultData?.discoveredForms) ? resultData.discoveredForms.length : 0);
+  const scaCount = Array.isArray(runtimeSca?.findings)
+    ? runtimeSca.findings.length
+    : (Array.isArray(runtimeSca) ? runtimeSca.length : 0);
+  const openFindingsCount = results.filter(r => r && (r.status === 'VULNERABLE' || r.status === 'SUSPICIOUS')).length;
+
+  const jumpMenusEl = document.getElementById('jump-count-menus');
+  const jumpScaEl = document.getElementById('jump-count-sca');
+  const jumpFindingsEl = document.getElementById('jump-count-findings');
+  if (jumpMenusEl) jumpMenusEl.textContent = String(menusAndFormsCount);
+  if (jumpScaEl) jumpScaEl.textContent = String(scaCount);
+  if (jumpFindingsEl) jumpFindingsEl.textContent = String(openFindingsCount);
 }
 
 function renderAccessControlBadge(item, { isMenu = false } = {}) {
@@ -4802,21 +5052,21 @@ function normalizeAuthArtifactsBundle(raw = {}, fallbackTargetUrl = '') {
 function updateTopAuthActiveBadge({ applied = false } = {}) {
   if (typeof document === 'undefined') return;
   const badge = document.getElementById('top-auth-active-badge');
-  if (!badge) return;
-  const authVal = document.getElementById('adv-auth')?.value.trim() || '';
-  const recSessionId = document.getElementById('adv-recorded-session-id')?.value.trim() || '';
-  if (applied || (state.activeAuthArtifacts && (authVal || recSessionId))) {
-    badge.textContent = '🔐 Token/Cookie Applied';
-    badge.className = 'badge badge-primary';
-    return;
+  if (badge) {
+    const authVal = document.getElementById('adv-auth')?.value.trim() || '';
+    const recSessionId = document.getElementById('adv-recorded-session-id')?.value.trim() || '';
+    if (applied || (state.activeAuthArtifacts && (authVal || recSessionId))) {
+      badge.textContent = '🔐 Token/Cookie Applied';
+      badge.className = 'badge badge-primary';
+    } else if (!state.lsrDraftDismissed && state.loginSequence && (state.loginSequence.sequenceId || (state.loginSequence.actions?.length || 0) > 0)) {
+      badge.textContent = `🎬 Active: ${state.loginSequence.name || 'Sequence.lsr'}`;
+      badge.className = 'badge badge-outline';
+    } else {
+      badge.textContent = 'Public Scan';
+      badge.className = 'badge badge-outline';
+    }
   }
-  if (!state.lsrDraftDismissed && state.loginSequence && (state.loginSequence.sequenceId || (state.loginSequence.actions?.length || 0) > 0)) {
-    badge.textContent = `🎬 Active: ${state.loginSequence.name || 'Sequence.lsr'}`;
-    badge.className = 'badge badge-outline';
-    return;
-  }
-  badge.textContent = 'Public Scan';
-  badge.className = 'badge badge-outline';
+  updateActiveScanConfigSummary();
 }
 
 function showTopAuthFeedback(message, isError = false) {
@@ -5993,6 +6243,50 @@ export function renderLsrInlineStepsSummary() {
   `).join('');
 }
 
+export function findLinkedTargetSystemForSequence(seq, primaryTargetUrl = '') {
+  if (!seq || typeof seq !== 'object') return null;
+  const systems = Array.isArray(state.targetSystems) ? state.targetSystems : [];
+  if (systems.length === 0) return null;
+
+  if (seq.sequenceId) {
+    const byId = systems.find(sys => sys.sequenceId && sys.sequenceId === seq.sequenceId);
+    if (byId) return byId;
+  }
+
+  const firstNav = (Array.isArray(seq.actions) ? seq.actions : []).find(a => a.type === 'navigate' && a.url)?.url || '';
+  const urlCandidate = primaryTargetUrl || seq.targetUrl || firstNav || '';
+  const seqOrigin = getCanonicalOrigin(urlCandidate);
+  if (seqOrigin) {
+    const byOrigin = systems.find(sys => getCanonicalOrigin(sys.targetUrl) === seqOrigin);
+    if (byOrigin) return byOrigin;
+  }
+  return null;
+}
+
+export function populateStudioSavedTargetSelect(selectedSystemId = undefined) {
+  if (typeof document === 'undefined') return;
+  const sel = document.getElementById('studio-saved-target-select');
+  if (!sel) return;
+  const systems = Array.isArray(state.targetSystems) ? state.targetSystems : [];
+  const currentVal = selectedSystemId !== undefined ? String(selectedSystemId || '') : (sel.value || '');
+  const opts = ['<option value="">-- Custom / Standalone Target URL --</option>'];
+  for (const sys of systems) {
+    const isSel = sys.id === currentVal ? 'selected' : '';
+    opts.push(
+      `<option value="${escapeHtml(sys.id)}" ${isSel}>${escapeHtml(sys.name)} [${escapeHtml(sys.environment || 'production')}] — ${escapeHtml(sys.targetUrl)}</option>`
+    );
+  }
+  sel.innerHTML = opts.join('');
+}
+
+export function syncReusableMenusAndOptions() {
+  renderLsrReuseSelect();
+  populateTsEditorLsrSelect();
+  populateStudioSavedTargetSelect();
+  renderLsrSequenceCards();
+  updateActiveScanConfigSummary();
+}
+
 export async function openLsrStudioDetailView(seqToLoad = null, { isNew = false } = {}) {
   state.lsrDetailViewOpen = true;
   state.lsrDraftDismissed = false;
@@ -6034,6 +6328,10 @@ export async function openLsrStudioDetailView(seqToLoad = null, { isNew = false 
 
   applyLsrStateToInputs();
   renderLsrInlineStepsSummary();
+  const matchedSys = !isNew
+    ? findLinkedTargetSystemForSequence(state.loginSequence, resolvedTarget)
+    : null;
+  populateStudioSavedTargetSelect(matchedSys?.id || '');
 
   const detailView = document.getElementById('lsr-studio-detail-config-view');
   if (detailView) {
@@ -6081,6 +6379,7 @@ function renderLsrSequenceCards() {
     const primaryTargetUrl = seq.targetUrl || firstNavUrl || '';
     const targetHostLabel = primaryTargetUrl || seq.name || 'Unconfigured Target';
     const isBeingEdited = Boolean(state.lsrDetailViewOpen && isActive);
+    const linkedSys = findLinkedTargetSystemForSequence(seq, primaryTargetUrl);
 
     return `
       <div class="lsr-sequence-card lsr-target-row-card ${isActive ? 'active' : ''} ${isBeingEdited ? 'editing' : ''}" data-lsr-seq-idx="${escapeHtml(idx)}">
@@ -6089,6 +6388,7 @@ function renderLsrSequenceCards() {
             <span class="lsr-seq-icon">🌐</span>
             <strong class="lsr-target-primary-label">${escapeHtml(targetHostLabel)}</strong>
             <code class="lsr-seq-name">${escapeHtml(seq.name || 'WrapperSequence.lsr')}</code>
+            ${linkedSys ? `<span class="badge badge-info" title="Linked to Saved Target System">🎯 System: ${escapeHtml(linkedSys.name)}</span>` : ''}
             ${isActive ? '<span class="badge badge-primary">Active for Scan ✅</span>' : ''}
             ${isBeingEdited ? '<span class="badge badge-primary">✏️ Editing</span>' : ''}
             <span class="badge badge-outline">${escapeHtml(stepCount)} step${stepCount === 1 ? '' : 's'}</span>
@@ -6099,6 +6399,13 @@ function renderLsrSequenceCards() {
           <div class="lsr-seq-card-meta">Sequence: ${escapeHtml(seq.name || 'WrapperSequence.lsr')} · Updated: ${escapeHtml(updatedText)}</div>
         </div>
         <div class="lsr-seq-card-actions">
+          <button
+            type="button"
+            class="btn-secondary btn-small"
+            data-lsr-card-action="open-scan"
+            data-lsr-seq-idx="${escapeHtml(idx)}"
+            title="Activate this target login and switch to New Scan"
+          >🚀 Open in Scan</button>
           <button
             type="button"
             ${idx === 0 ? 'id="btn-edit-lsr-sequence"' : ''}
@@ -7300,6 +7607,25 @@ function showLsrPlayOutput(html, variant = 'info') {
   out.classList.remove('hidden');
 }
 
+function deduplicateClientSequences(list = []) {
+  const seenIds = new Set();
+  const seenKeys = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const norm = normalizeClientLoginSequence(item);
+    const idKey = String(norm.sequenceId || '').trim();
+    const firstNav = (Array.isArray(norm.actions) ? norm.actions : []).find(a => a.type === 'navigate' && a.url)?.url || '';
+    const nameTargetKey = `${String(norm.name || '').trim().toLowerCase()}|${String(norm.targetUrl || firstNav || '').trim().toLowerCase()}`;
+    if (idKey && seenIds.has(idKey)) continue;
+    if (seenKeys.has(nameTargetKey)) continue;
+    if (idKey) seenIds.add(idKey);
+    seenKeys.add(nameTargetKey);
+    out.push(norm);
+  }
+  return out;
+}
+
 async function loadSavedLoginSequences() {
   let localSequences = [];
   let localActiveId = '';
@@ -7309,7 +7635,7 @@ async function loadSavedLoginSequences() {
       if (rawSeqs) {
         const parsed = JSON.parse(rawSeqs);
         if (Array.isArray(parsed)) {
-          localSequences = parsed.map(s => normalizeClientLoginSequence(s));
+          localSequences = deduplicateClientSequences(parsed);
         }
       }
       localActiveId = localStorage.getItem(LSR_ACTIVE_SEQ_STORAGE_KEY) || '';
@@ -7323,10 +7649,11 @@ async function loadSavedLoginSequences() {
     const activeMatch = localActiveId
       ? localSequences.find(s => s.sequenceId === localActiveId)
       : null;
-    if (activeMatch || (state.loginSequence.actions.length === 0 && !state.loginSequence.sequenceId)) {
-      state.loginSequence = normalizeClientLoginSequence(activeMatch || localSequences[0]);
+    if (activeMatch) {
+      state.loginSequence = normalizeClientLoginSequence(activeMatch);
       applyLsrStateToInputs();
     } else {
+      state.lsrDraftDismissed = true;
       renderLsrSequenceCards();
     }
   }
@@ -7356,20 +7683,18 @@ async function loadSavedLoginSequences() {
         }
         return s;
       });
-      state.savedSequences = merged;
+      state.savedSequences = deduplicateClientSequences(merged);
       persistSequencesToLocal();
 
-      const preferredId = state.loginSequence.sequenceId || localActiveId;
+      const preferredId = (!state.lsrDraftDismissed && state.loginSequence.sequenceId) || localActiveId;
       const activeSeq = preferredId
         ? state.savedSequences.find(s => s.sequenceId === preferredId)
         : null;
       if (activeSeq) {
         state.loginSequence = normalizeClientLoginSequence(activeSeq);
         applyLsrStateToInputs();
-      } else if (state.savedSequences.length > 0 && state.loginSequence.actions.length === 0 && !state.loginSequence.sequenceId) {
-        state.loginSequence = normalizeClientLoginSequence(state.savedSequences[0]);
-        applyLsrStateToInputs();
       } else {
+        state.lsrDraftDismissed = true;
         renderLsrSequenceCards();
       }
     }
@@ -8199,6 +8524,24 @@ function initLoginSequenceRecorder() {
         return;
       }
 
+      if (action === 'open-scan') {
+        const firstNav = (Array.isArray(targetSeq.actions) ? targetSeq.actions : []).find(a => a.type === 'navigate' && a.url)?.url || '';
+        const primaryTargetUrl = targetSeq.targetUrl || firstNav || '';
+        const linkedSys = findLinkedTargetSystemForSequence(targetSeq, primaryTargetUrl);
+        if (linkedSys) {
+          applyTargetSystemToForm(linkedSys);
+        } else if (primaryTargetUrl) {
+          const targetUrlEl = document.getElementById('target-url');
+          if (targetUrlEl) {
+            targetUrlEl.value = getCanonicalOrigin(primaryTargetUrl) || primaryTargetUrl;
+            validateInputUrl(targetUrlEl.value.trim());
+          }
+        }
+        activateSequenceForScan(targetSeq);
+        switchTab('new-scan');
+        return;
+      }
+
       if (action === 'play') {
         await executePlayLsrSequence({ seqOverride: targetSeq, openModalOnPlay: true });
         return;
@@ -8832,6 +9175,20 @@ function initLoginSequenceRecorder() {
         inlineDiagnosticsEl.classList.remove('hidden');
       }
       showLsrPlayOutput(`💾 Saved sequence <strong>${escapeHtml(saved.name)}</strong> (${escapeHtml(saved.actions.length)} step(s)).`, 'success');
+
+      const linkedSystemId = document.getElementById('studio-saved-target-select')?.value.trim() || '';
+      if (linkedSystemId && saved.sequenceId && state.targetSystems.some(sys => sys.id === linkedSystemId)) {
+        try {
+          await apiPut(`/api/target-systems/${encodeURIComponent(linkedSystemId)}`, {
+            sequenceId: saved.sequenceId,
+            sequenceName: saved.name
+          });
+          await loadTargetSystems();
+        } catch {
+          // Ignore non-fatal target system link errors
+        }
+      }
+
       if (closeDetailOnSuccess) {
         closeLsrStudioDetailView();
       }
@@ -8927,6 +9284,52 @@ function initLoginSequenceRecorder() {
       state.loginSequence.name = nextName;
       const modalNameEl = document.getElementById('lsr-sequence-name');
       if (modalNameEl) modalNameEl.value = nextName || 'WrapperSequence.lsr';
+    });
+  }
+
+  const studioSavedTargetSelectEl = document.getElementById('studio-saved-target-select');
+  if (studioSavedTargetSelectEl) {
+    studioSavedTargetSelectEl.addEventListener('change', async () => {
+      const sysId = studioSavedTargetSelectEl.value.trim();
+      if (!sysId) return;
+      const sys = (state.targetSystems || []).find(s => s.id === sysId);
+      if (!sys) return;
+
+      const targetUrl = sys.targetUrl || '';
+      if (studioTargetUrlEl) studioTargetUrlEl.value = targetUrl;
+      state.loginSequence.targetUrl = targetUrl;
+
+      const currentSeqName = studioSeqNameEl ? studioSeqNameEl.value.trim() : (state.loginSequence.name || '');
+      if (!currentSeqName || currentSeqName === 'WrapperSequence.lsr') {
+        const derivedName = `${sys.name.replace(/[^a-zA-Z0-9_.-]+/g, '_')}.lsr`;
+        if (studioSeqNameEl) studioSeqNameEl.value = derivedName;
+        state.loginSequence.name = derivedName;
+        const modalNameEl = document.getElementById('lsr-sequence-name');
+        if (modalNameEl) modalNameEl.value = derivedName;
+      }
+
+      if (Array.isArray(state.loginSequence.actions) && state.loginSequence.actions.length === 0 && targetUrl) {
+        state.loginSequence.actions.push({
+          step: 1,
+          type: 'navigate',
+          url: targetUrl,
+          label: formatLsrStepLabel({ type: 'navigate', url: targetUrl })
+        });
+        state.selectedLsrStepIndex = 0;
+        renderLsrInlineStepsSummary();
+        renderLsrActionsList();
+      }
+
+      const detailTitleEl = document.getElementById('lsr-studio-detail-title');
+      if (detailTitleEl && state.lsrDetailViewOpen) {
+        detailTitleEl.textContent = targetUrl || sys.name || 'Target Login Configuration';
+      }
+
+      try {
+        await checkLocalStoreForTargetAuth({ targetUrlOverride: targetUrl });
+      } catch {
+        // Graceful no-op
+      }
     });
   }
 
@@ -9036,7 +9439,7 @@ function showTargetSystemsStatus(message, isError = false) {
     el.className = `ts-status-msg ${isError ? 'error' : 'success'}`;
     el.classList.remove('hidden');
   }
-  showInlineBanner('url-validation-banner', message, isError);
+  setUrlValidationBannerMessage(message, isError ? 'validation-banner' : 'validation-banner info');
 }
 
 function populateTsEditorLsrSelect(selectedSeqId = undefined) {
@@ -9068,6 +9471,101 @@ export async function loadTargetSystems() {
   }
 }
 
+function setUrlValidationBannerMessage(message, bannerClass = 'validation-banner') {
+  if (typeof document === 'undefined') return;
+  const banner = document.getElementById('url-validation-banner');
+  if (!banner) return;
+  const bannerText = document.getElementById('url-validation-text');
+  banner.className = bannerClass;
+  if (bannerText) {
+    bannerText.textContent = message;
+  } else {
+    banner.textContent = message;
+  }
+  banner.classList.remove('hidden');
+}
+
+export function openSaveScanScheduleModal() {
+  if (typeof document === 'undefined') return false;
+  const urlEl = document.getElementById('target-url');
+  if (urlEl && !urlEl.value.trim()) {
+    const resultTarget =
+      state.currentResults?.results?.[0]?.target ||
+      state.currentResults?.targets?.[0] ||
+      state.currentResults?.target ||
+      '';
+    if (resultTarget) urlEl.value = resultTarget;
+  }
+
+  const rawUrl = urlEl?.value.trim() || '';
+  if (!rawUrl) {
+    urlEl?.focus?.();
+    setUrlValidationBannerMessage('Enter a website address first before saving a scan configuration.', 'validation-banner');
+    return false;
+  }
+
+  const normalizedUrl = preserveBareIpOrNormalize(rawUrl);
+  if (urlEl) urlEl.value = normalizedUrl;
+
+  const activeSys = state.activeTargetSystemId
+    ? (state.targetSystems || []).find(s => s.id === state.activeTargetSystemId) || null
+    : null;
+
+  const nameEl = document.getElementById('target-system-name');
+  if (nameEl) {
+    if (activeSys?.name) {
+      nameEl.value = activeSys.name;
+    } else if (!nameEl.value.trim()) {
+      let derivedName = normalizedUrl;
+      try {
+        derivedName = new URL(normalizedUrl).hostname || normalizedUrl;
+      } catch {
+        derivedName = normalizedUrl;
+      }
+      nameEl.value = derivedName;
+    }
+  }
+
+  const envEl = document.getElementById('target-system-env');
+  if (envEl) envEl.value = activeSys?.environment || 'production';
+
+  const intervalEl = document.getElementById('save-scan-modal-schedule-interval');
+  if (intervalEl) {
+    intervalEl.value = activeSys?.schedule?.enabled ? (activeSys.schedule.interval || 'daily') : 'manual';
+  }
+
+  const modeEl = document.getElementById('save-scan-modal-schedule-mode');
+  if (modeEl) {
+    modeEl.value = activeSys?.schedule?.mode || 'open_issues_only';
+  }
+
+  const summaryEl = document.getElementById('save-scan-modal-summary');
+  if (summaryEl) {
+    const presetId = state.selectedPreset || 'smart';
+    const depth = document.getElementById('adv-depth')?.value || '3';
+    const noise = document.getElementById('opt-noise-profile')?.value || 'balanced';
+    const hasLsr = Boolean(!state.lsrDraftDismissed && state.loginSequence && (state.loginSequence.sequenceId || (state.loginSequence.actions?.length || 0) > 0));
+    const authDesc = hasLsr ? `🔐 ${state.loginSequence.name || 'Sequence.lsr'}` : '🔓 Public / Unauthenticated';
+    summaryEl.innerHTML = `
+      <div class="save-scan-summary-row">
+        <span><strong>Target:</strong> <code>${escapeHtml(normalizedUrl)}</code></span>
+        <span><strong>Preset:</strong> <span class="badge badge-primary">${escapeHtml(presetId)}</span> (depth ${escapeHtml(depth)}, ${escapeHtml(noise)})</span>
+        <span><strong>Auth:</strong> <span class="badge badge-outline">${escapeHtml(authDesc)}</span></span>
+      </div>
+    `;
+  }
+
+  document.getElementById('save-scan-modal-feedback')?.classList.add('hidden');
+  document.getElementById('save-scan-schedule-modal')?.classList.remove('hidden');
+  nameEl?.focus?.();
+  return true;
+}
+
+export function closeSaveScanScheduleModal() {
+  if (typeof document === 'undefined') return;
+  document.getElementById('save-scan-schedule-modal')?.classList.add('hidden');
+}
+
 export function renderTargetSystemsUi(overrideSystems = null) {
   if (Array.isArray(overrideSystems)) {
     state.targetSystems = overrideSystems;
@@ -9078,6 +9576,10 @@ export function renderTargetSystemsUi(overrideSystems = null) {
   if (state.activeTargetSystemId && !systems.some(s => s.id === state.activeTargetSystemId)) {
     state.activeTargetSystemId = '';
   }
+
+  const hasActiveSystem = Boolean(state.activeTargetSystemId);
+  document.getElementById('btn-run-target-system-fixes')?.classList.toggle('hidden', !hasActiveSystem);
+  document.getElementById('btn-clone-target-system')?.classList.toggle('hidden', !hasActiveSystem);
 
   const selectEl = document.getElementById('target-system-select');
   if (selectEl) {
@@ -9103,21 +9605,26 @@ export function renderTargetSystemsUi(overrideSystems = null) {
     return sum + unfixed;
   }, 0);
 
+  const tabBadgeEl = document.getElementById('saved-scans-tab-badge');
   const countBadgeEl = document.getElementById('target-systems-count-badge');
   const totalPillEl = document.getElementById('ts-summary-total-pill');
   const schedPillEl = document.getElementById('ts-summary-scheduled-pill');
   const openPillEl = document.getElementById('ts-summary-open-issues-pill');
+  if (tabBadgeEl) tabBadgeEl.textContent = String(systems.length);
   if (countBadgeEl) countBadgeEl.textContent = String(systems.length);
   if (totalPillEl) totalPillEl.textContent = `${systems.length} System${systems.length === 1 ? '' : 's'}`;
   if (schedPillEl) schedPillEl.textContent = `${scheduledCount} Scheduled`;
   if (openPillEl) openPillEl.textContent = `${totalOpenIssues} Open Issue${totalOpenIssues === 1 ? '' : 's'} Tracked`;
 
   populateTsEditorLsrSelect();
+  populateStudioSavedTargetSelect();
+  renderLsrSequenceCards();
+  updateActiveScanConfigSummary();
 
   const listEl = document.getElementById('target-systems-list');
   if (!listEl) return;
   if (systems.length === 0) {
-    listEl.innerHTML = '<div class="ts-empty-state">No saved Target Systems yet. Enter a URL above and click <strong>💾 Save System</strong> to save your target, <code>.lsr</code> login sequence, and schedule.</div>';
+    listEl.innerHTML = '<div class="ts-empty-state">No Saved Scans yet. Configure a scan in <strong>🚀 New Scan</strong> and click <strong>💾 Save Scan &amp; Schedule</strong> (or click <strong>➕ New / Edit System</strong> above) to save a target and schedule.</div>';
     return;
   }
 
@@ -9216,6 +9723,8 @@ function collectCurrentFormAsTargetSystemPayload(overrides = {}) {
   );
   const sequenceId = !explicitNone ? (state.loginSequence?.sequenceId || '') : '';
   const sequenceName = !explicitNone ? (state.loginSequence?.name || '') : '';
+  const modalInterval = document.getElementById('save-scan-modal-schedule-interval')?.value || 'manual';
+  const modalMode = document.getElementById('save-scan-modal-schedule-mode')?.value || 'open_issues_only';
 
   return {
     ...(name ? { name } : {}),
@@ -9239,6 +9748,11 @@ function collectCurrentFormAsTargetSystemPayload(overrides = {}) {
     customHeaders,
     sequenceId: sequenceId || null,
     sequenceName: sequenceName || null,
+    schedule: {
+      enabled: modalInterval !== 'manual',
+      interval: modalInterval,
+      mode: modalMode
+    },
     ...overrides
   };
 }
@@ -9288,8 +9802,8 @@ function applyTargetSystemToForm(sys) {
   if (forceAllEl) forceAllEl.checked = Boolean(sys.forceAll);
   if (agentEl) {
     agentEl.checked = Boolean(sys.agentMode);
-    const goalWrap = document.getElementById('agent-goal-wrap');
-    if (goalWrap) goalWrap.classList.toggle('hidden', !sys.agentMode);
+    const goalWrap = document.getElementById('agentic-goal-wrap');
+    if (goalWrap) goalWrap.classList.toggle('hidden', !Boolean(sys.agentMode));
   }
   if (goalEl) goalEl.value = sys.goal || '';
   if (checksEl) checksEl.value = Array.isArray(sys.checks) ? sys.checks.join(', ') : '';
@@ -9320,7 +9834,19 @@ function applyTargetSystemToForm(sys) {
     state.lsrDraftDismissed = true;
     renderLsrReuseSelect();
   }
+  const modalSchedIntEl = document.getElementById('save-scan-modal-schedule-interval');
+  const modalSchedModeEl = document.getElementById('save-scan-modal-schedule-mode');
+  if (modalSchedIntEl) {
+    modalSchedIntEl.value = sys.schedule?.enabled ? (sys.schedule.interval || 'daily') : 'manual';
+  }
+  if (modalSchedModeEl) {
+    modalSchedModeEl.value = sys.schedule?.mode || 'open_issues_only';
+  }
+  document.getElementById('btn-run-target-system-fixes')?.classList.toggle('hidden', !Boolean(state.activeTargetSystemId));
+  document.getElementById('btn-clone-target-system')?.classList.toggle('hidden', !Boolean(state.activeTargetSystemId));
+
   updateTopAuthActiveBadge();
+  updateActiveScanConfigSummary();
 }
 
 function populateTargetSystemEditor(sys = null, { mode = 'edit' } = {}) {
@@ -9422,6 +9948,7 @@ async function handleCloneTargetSystem(sourceId) {
     if (cloned) {
       applyTargetSystemToForm(cloned);
       populateTargetSystemEditor(cloned, { mode: 'clone' });
+      switchTab('saved-scans');
       showTargetSystemsStatus(`📋 Cloned "${source?.name || sourceId}" into "${cloned.name}". Tweak the URL, environment, or schedule and click Save Target System.`, false);
     }
     return cloned || null;
@@ -9443,6 +9970,7 @@ async function handleRunTargetSystem(systemId, mode = 'open_issues_only') {
           ? `Running ONLY ${launchData.checksCount || launchData.checks?.length || 0} open check(s) for fast fix verification.`
           : 'Running full profile scan.');
     showTargetSystemsStatus(`🚀 Launched "${launchData.targetSystemName || sys?.name || systemId}": ${modeNote}`, false);
+    switchTab('new-scan');
     await startScan({ target: runTarget, targetSystemId: systemId, mode }, launchData);
   } catch (err) {
     showTargetSystemsStatus(`Failed to launch Target System run: ${err.message}`, true);
@@ -9453,11 +9981,16 @@ function initTargetSystemsManager() {
   if (typeof document === 'undefined') return;
 
   const selectEl = document.getElementById('target-system-select');
+  const saveModalEl = document.getElementById('save-scan-schedule-modal');
+  const btnOpenSaveModal = document.getElementById('btn-open-save-scan-modal');
+  const btnCloseSaveModal = document.getElementById('btn-close-save-scan-modal');
+  const btnCancelSaveModal = document.getElementById('btn-cancel-save-scan-modal');
   const btnSave = document.getElementById('btn-save-target-system');
+  const btnSaveAndRun = document.getElementById('btn-save-and-run-target-system');
   const btnClone = document.getElementById('btn-clone-target-system');
   const btnRunFixes = document.getElementById('btn-run-target-system-fixes');
   const btnToggleMgr = document.getElementById('btn-toggle-target-systems-manager');
-  const mgrCard = document.getElementById('target-systems-manager-card');
+  const btnGotoNewScan = document.getElementById('btn-saved-scans-goto-new-scan');
 
   const btnNewEditor = document.getElementById('btn-new-target-system-editor');
   const editorPanel = document.getElementById('target-system-editor-panel');
@@ -9467,11 +10000,34 @@ function initTargetSystemsManager() {
   const btnEditorCancel = document.getElementById('btn-ts-editor-cancel');
   const listEl = document.getElementById('target-systems-list');
 
+  if (btnOpenSaveModal) {
+    btnOpenSaveModal.addEventListener('click', () => openSaveScanScheduleModal());
+  }
+  if (btnCloseSaveModal) {
+    btnCloseSaveModal.addEventListener('click', () => closeSaveScanScheduleModal());
+  }
+  if (btnCancelSaveModal) {
+    btnCancelSaveModal.addEventListener('click', () => closeSaveScanScheduleModal());
+  }
+  if (saveModalEl) {
+    saveModalEl.addEventListener('click', e => {
+      if (e.target === saveModalEl) closeSaveScanScheduleModal();
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !saveModalEl.classList.contains('hidden')) {
+        closeSaveScanScheduleModal();
+      }
+    });
+  }
+
   if (selectEl) {
     selectEl.addEventListener('change', () => {
       const id = selectEl.value;
       if (!id) {
         state.activeTargetSystemId = '';
+        document.getElementById('btn-run-target-system-fixes')?.classList.add('hidden');
+        document.getElementById('btn-clone-target-system')?.classList.add('hidden');
+        updateActiveScanConfigSummary();
         return;
       }
       const sys = state.targetSystems.find(s => s.id === id);
@@ -9483,7 +10039,39 @@ function initTargetSystemsManager() {
   }
 
   if (btnSave) {
-    btnSave.addEventListener('click', () => handleSaveCurrentTargetSystem());
+    btnSave.addEventListener('click', async () => {
+      const saved = await handleSaveCurrentTargetSystem();
+      if (saved) {
+        closeSaveScanScheduleModal();
+        const confirmMsg = `💾 Saved scan "${saved.name}"${saved.schedule?.enabled ? ` (Schedule: ${saved.schedule.interval})` : ''} — manage anytime in 🗓️ Saved Scans.`;
+        setUrlValidationBannerMessage(confirmMsg, 'validation-banner info');
+      } else {
+        const fbEl = document.getElementById('save-scan-modal-feedback');
+        if (fbEl) {
+          fbEl.className = 'feedback-banner error';
+          fbEl.textContent = 'Could not save scan configuration. Check the Target URL and try again.';
+          fbEl.classList.remove('hidden');
+        }
+      }
+    });
+  }
+
+  if (btnSaveAndRun) {
+    btnSaveAndRun.addEventListener('click', async () => {
+      const saved = await handleSaveCurrentTargetSystem();
+      if (saved) {
+        closeSaveScanScheduleModal();
+        switchTab('new-scan');
+        await handleRunTargetSystem(saved.id, 'full_profile');
+      } else {
+        const fbEl = document.getElementById('save-scan-modal-feedback');
+        if (fbEl) {
+          fbEl.className = 'feedback-banner error';
+          fbEl.textContent = 'Could not save scan configuration. Check the Target URL and try again.';
+          fbEl.classList.remove('hidden');
+        }
+      }
+    });
   }
 
   if (btnClone) {
@@ -9495,6 +10083,7 @@ function initTargetSystemsManager() {
       const saved = await handleSaveCurrentTargetSystem();
       if (saved?.id) {
         populateTargetSystemEditor(saved, { mode: 'clone' });
+        switchTab('saved-scans');
       }
     });
   }
@@ -9512,11 +10101,16 @@ function initTargetSystemsManager() {
     });
   }
 
-  if (btnToggleMgr && mgrCard) {
+  if (btnToggleMgr) {
     btnToggleMgr.addEventListener('click', () => {
-      const willShow = mgrCard.classList.contains('hidden');
-      mgrCard.classList.toggle('hidden', !willShow);
-      btnToggleMgr.setAttribute('aria-expanded', willShow ? 'true' : 'false');
+      switchTab('saved-scans');
+    });
+  }
+
+  if (btnGotoNewScan) {
+    btnGotoNewScan.addEventListener('click', () => {
+      switchTab('new-scan');
+      document.getElementById('target-url')?.focus?.();
     });
   }
 
@@ -9643,6 +10237,7 @@ function initTargetSystemsManager() {
       }
       if (action === 'load') {
         applyTargetSystemToForm(sys);
+        switchTab('new-scan');
         showTargetSystemsStatus(`📥 Loaded "${sys.name}" into the scan form.`, false);
         return;
       }

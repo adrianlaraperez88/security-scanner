@@ -1,0 +1,39 @@
+id: graphql-introspection
+info:
+  name: GraphQL Introspection Enabled
+  author: secscan
+  severity: medium
+  description: Detects GraphQL endpoints with introspection enabled via a passive schema root query, exposing API types, queries, and mutations.
+  remediation: Disable GraphQL introspection in production environments unless explicitly required by authenticated developer tooling.
+  reference:
+    - https://cheatsheetseries.owasp.org/cheatsheets/GraphQL_Cheat_Sheet.html
+  classification:
+    cwe-id: CWE-200
+    cvss-score: 5.3
+  tags: graphql,api,introspection,exposure
+
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/graphql"
+      - "{{BaseURL}}/api/graphql"
+    headers:
+      Content-Type: application/json
+      Accept: application/json
+    body: '{"query":"{ __schema { queryType { name } } }"}'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        part: body
+        condition: and
+        words:
+          - "__schema"
+          - "queryType"
+      - type: word
+        part: body
+        negative: true
+        words:
+          - "<!doctype html"
+          - "<html"

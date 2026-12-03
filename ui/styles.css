@@ -6432,8 +6432,37 @@ body {
 
 .lsr-detail-target-grid {
   display: grid;
-  grid-template-columns: 2fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 0.85rem;
+}
+
+/* ============================================================================
+   Unified Option Bar & Cross-Tab Control Strip Tokens
+   ============================================================================ */
+
+.unified-scan-options-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  padding: 0.6rem 0.9rem;
+  background: var(--bg-app);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.unified-bar-divider {
+  width: 1px;
+  height: 1.35rem;
+  background: var(--border-default);
+  display: inline-block;
+}
+
+.target-systems-quick-bar,
+.top-auth-token-bar {
+  border-radius: var(--radius-md);
+  padding: 0.6rem 0.9rem;
 }
 
 .lsr-target-row-card {
@@ -6500,6 +6529,446 @@ body {
   color: var(--text-main);
 }
 
+/* ============================================================================
+   4-Step Guided Scan Stepper, Live Configuration Summary Bar,
+   Scan Results Quick-Jump Bar & Login Studio 3-Step Visual Guide
+   ============================================================================ */
+
+.scan-workflow-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.9rem;
+  padding: 0.55rem 0.75rem;
+  background: var(--bg-app);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.workflow-step-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex: 1 1 180px;
+  padding: 0.45rem 0.7rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--transition), background var(--transition), transform var(--transition);
+}
+
+.workflow-step-chip:hover {
+  border-color: rgba(88, 166, 255, 0.55);
+  color: var(--text-main);
+}
+
+.workflow-step-chip.active {
+  border-color: var(--blue);
+  background: var(--blue-subtle);
+  color: var(--text-main);
+}
+
+.workflow-step-chip.completed {
+  border-color: rgba(46, 160, 67, 0.55);
+  background: rgba(46, 160, 67, 0.08);
+  color: var(--text-main);
+}
+
+.step-chip-num {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.76rem;
+  font-weight: 800;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.workflow-step-chip.active .step-chip-num {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #ffffff;
+}
+
+.workflow-step-chip.completed .step-chip-num {
+  background: var(--green);
+  border-color: var(--green);
+  color: #ffffff;
+}
+
+.step-chip-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+  line-height: 1.2;
+}
+
+.step-chip-text strong {
+  font-size: 0.8rem;
+  color: var(--text-main);
+}
+
+.step-chip-text span {
+  font-size: 0.71rem;
+  color: var(--text-muted);
+}
+
+.workflow-step-arrow {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  font-weight: 700;
+  user-select: none;
+}
+
+.top-auth-plain-hint {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.active-scan-config-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.65rem 0.9rem;
+  background: var(--bg-app);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--blue);
+  border-radius: var(--radius-md);
+}
+
+.scan-summary-pills-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.scan-summary-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  margin-right: 0.15rem;
+}
+
+.scan-summary-explainer {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.results-quick-jump-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.7rem 1rem;
+  margin-bottom: 1rem;
+  background: var(--bg-card);
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  border-radius: var(--radius-lg);
+  position: sticky;
+  top: 0.45rem;
+  z-index: 18;
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-md);
+}
+
+.results-jump-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.results-jump-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  margin-right: 0.2rem;
+}
+
+.results-jump-pill {
+  border-radius: var(--radius-full);
+}
+
+.results-jump-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.lsr-studio-how-it-works {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.75rem;
+  padding: 0.75rem 0.9rem;
+  background: var(--bg-app);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.lsr-how-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.lsr-how-step div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.lsr-how-step strong {
+  color: var(--text-main);
+  font-size: 0.82rem;
+}
+
+.lsr-how-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.74rem;
+  font-weight: 800;
+  background: var(--blue-subtle);
+  border: 1px solid rgba(88, 166, 255, 0.4);
+  color: var(--blue-hover);
+  flex-shrink: 0;
+  margin-top: 0.1rem;
+}
+
+/* ============================================================================
+   Dedicated Saved Scans Tab (#tab-saved-scans) & Save Scan & Schedule Modal
+   ============================================================================ */
+
+.saved-scans-layout {
+  max-width: 1280px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+}
+
+.saved-scans-layout .target-systems-manager-card {
+  margin-top: 0;
+}
+
+.save-scan-trigger-btn {
+  border-color: rgba(88, 166, 255, 0.45);
+  color: var(--blue-hover);
+  white-space: nowrap;
+}
+
+.save-scan-trigger-btn:hover {
+  background: var(--blue-subtle);
+  border-color: var(--blue);
+}
+
+.save-scan-modal-card {
+  max-width: 680px;
+  width: 94vw;
+}
+
+.save-scan-modal-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.75rem 0.9rem;
+  margin-bottom: 1rem;
+  background: var(--bg-app);
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  border-left: 3px solid var(--blue);
+  border-radius: var(--radius-md);
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.save-scan-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 0.85rem;
+  margin-bottom: 1rem;
+}
+
+.save-scan-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.6rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border-muted);
+}
+
+/* ============================================================================
+   CVE vs External DB Comparison & Automated Cron Monitor Card
+   ============================================================================ */
+
+.cve-db-compare-cron-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding: 1.05rem 1.2rem;
+  margin-bottom: 1rem;
+  background: linear-gradient(135deg, rgba(88, 166, 255, 0.08), rgba(163, 113, 247, 0.06));
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  border-radius: var(--radius-lg);
+}
+
+.cve-db-compare-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.cve-db-compare-title {
+  margin: 0 0 0.2rem 0;
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.cve-db-compare-subtitle {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.cve-db-cron-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.cve-db-compare-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 0.85rem;
+  background: var(--bg-app);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.cve-db-compare-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.cve-db-verdict-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.75rem 0.95rem;
+  border-radius: var(--radius-md);
+  font-size: 0.82rem;
+}
+
+.cve-db-verdict-banner.neutral {
+  background: var(--bg-app);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+}
+
+.cve-db-verdict-banner.all-covered {
+  background: rgba(46, 160, 67, 0.1);
+  border: 1px solid rgba(46, 160, 67, 0.45);
+  color: var(--text-main);
+}
+
+.cve-db-verdict-banner.has-missing {
+  background: rgba(248, 81, 73, 0.1);
+  border: 1px solid rgba(248, 81, 73, 0.5);
+  color: var(--text-main);
+}
+
+.cve-db-verdict-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+}
+
+.cve-db-verdict-badge {
+  font-size: 0.86rem;
+  font-weight: 800;
+}
+
+.cve-db-verdict-banner.all-covered .cve-db-verdict-badge {
+  color: var(--green-hover);
+}
+
+.cve-db-verdict-banner.has-missing .cve-db-verdict-badge {
+  color: var(--red-hover);
+}
+
+.cve-db-verdict-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.9rem;
+  font-size: 0.79rem;
+  color: var(--text-secondary);
+}
+
+.cve-db-missing-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: 0.25rem;
+}
+
+.cve-db-missing-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  font-size: 0.78rem;
+}
+
+.cve-db-missing-item-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.cve-db-missing-title {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
 @media (max-width: 960px) {
   .lsr-split-workspace {
     grid-template-columns: 1fr;
@@ -6511,7 +6980,9 @@ body {
   .lsr-props-grid,
   .ts-editor-grid,
   .target-systems-list,
-  .lsr-detail-target-grid {
+  .lsr-detail-target-grid,
+  .lsr-studio-how-it-works,
+  .save-scan-modal-grid {
     grid-template-columns: 1fr;
   }
   .top-auth-token-bar,
@@ -6520,8 +6991,17 @@ body {
   .target-systems-quick-bar,
   .ts-manager-header,
   .lsr-studio-master-header,
-  .lsr-detail-config-header {
+  .lsr-detail-config-header,
+  .scan-workflow-stepper,
+  .results-quick-jump-bar,
+  .save-scan-modal-actions,
+  .cve-db-compare-header,
+  .cve-db-compare-controls,
+  .cve-db-verdict-top {
     flex-direction: column;
     align-items: stretch;
+  }
+  .workflow-step-arrow {
+    display: none;
   }
 }

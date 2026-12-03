@@ -144,8 +144,11 @@ The local server binds strictly to `127.0.0.1` (`--port 4321`) with Host/Origin 
 | `POST /api/auth/inspect-page` | Governed login page DOM inspector returning sanitized forms, inputs, OTP candidates, buttons, and CSRF tokens |
 | `POST /api/auth/otp-preview` | Validate RFC 6238 TOTP MFA config (`SHA1`/`SHA256`/`SHA512`, `6`/`8` digits) and preview live code + remaining window |
 | `GET\|POST /api/auth/sequences`, `DELETE /api/auth/sequences/:id` | List, save/validate, or delete `.lsr` Login Sequence Recorder definitions (with secrets masked on export) |
-| `POST /api/auth/record-session`, `POST /api/auth/macro-test` | Execute single-step login macro or multi-step `.lsr` Login Sequence (+ System Variables & TOTP MFA), record session, and return step diagnostics |
-| `GET /api/auth/sessions`, `DELETE /api/auth/sessions/:id` | List recorded authenticated sessions (secrets redacted) or delete a stored session by ID |
+| `POST /api/auth/record-session`, `POST /api/auth/macro-test` | Execute single-step login macro or multi-step `.lsr` Login Sequence (+ System Variables & TOTP MFA), record session, harvest API tokens/cookies/`localStorage`, and return step diagnostics |
+| `GET /api/auth/sessions`, `DELETE /api/auth/sessions/:id` | List recorded authenticated sessions (supports `?includeArtifactValues=1&origin=...`) or delete a stored session by ID |
+| `GET\|POST /api/target-systems`, `GET\|PUT\|DELETE /api/target-systems/:id` | List, create, inspect, update, or delete **Saved Target Systems** (`.secscan-history/target-systems.json`, including linked `.lsr` `sequenceId`, `customHeaders` with secret redaction, recurring `schedule`, and `lastScanSummary.unfixedCheckIds`) |
+| `POST /api/target-systems/:id/clone` | 1-click clone a Saved Target System configuration (`name`, `environment`, `targetUrl`, `profile`, `sequenceId`, `checks`) with `schedule.enabled: false` by default on the clone |
+| `POST /api/target-systems/:id/run` | Launch an immediate scan for a Saved Target System in `mode: "open_issues_only"` (delta fix verification running only `unfixedCheckIds`) or `mode: "full_profile"` |
 | `POST /api/intruder/run` | Burp Intruder `§marker§` engine (`sniper`, `battering_ram`, `pitchfork`, `cluster_bomb`, grep-match/extract & anomaly scoring) |
 | `POST /api/autorize/run` | Burp Autorize 3-context (`Primary` vs. `Secondary` vs. `Unauthenticated`) BOLA/IDOR/BFLA differential matrix |
 | `POST /api/tools/decode` | Burp Decoder 17-operation pipeline, Recursive Smart Auto-Decoder, and JWT Security Inspector |
@@ -161,6 +164,7 @@ The local server binds strictly to `127.0.0.1` (`--port 4321`) with Host/Origin 
 | `GET /api/cves/coverage` | Audit built-in check CVE coverage (supports `?tech=...`, `?feed=1`, and `?provider=osv\|nvd\|ghsa\|cisa-kev`) |
 | `POST /api/cves/audit` | Evaluate custom CVE advisory JSON arrays (`{ advisories, techTags, includeFeed }`) |
 | `POST /api/cves/confirm-db` | Confirm CVE coverage against external NVD 2.0 / OSV.dev / GHSA / CISA KEV payloads & `package@version` specs |
+| `GET /api/cves/db-sync`, `PUT\|POST /api/cves/db-sync/schedule`, `POST /api/cves/db-sync/run` | Compare our scanner CVEs vs external CVE DB (`osv`, `cisa-kev`, `nvd`, `ghsa`, `custom`), check if any CVEs are missing (`hasMissingCves`, `missingCves`), and manage or trigger the recurring CVE DB comparison cron |
 | `GET /api/cves/labs`, `POST /api/cves/labs/run`, `POST /api/cves/labs/scaffold` | List, run, and scaffold Tri-State Per-CVE Docker/Emulated Labs and compute precision/recall/FPR metrics |
 | `POST /api/templates/run` | Execute declarative YAML/JSON CVE templates under SSRF & ReDoS guardrails (`core/template-loader.js`) |
 | `POST /api/fingerprint` | Tech stack fingerprinting and check selection preview |

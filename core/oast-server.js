@@ -1,11 +1,228 @@
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import http from 'node:http';
+import net from 'node:net';
+import { validateTargetUrl, resolveAndValidateTarget } from './validator.js';
+import { dialPinnedSourceIpRequest } from './fetch.js';
 
 const MAX_CALLBACK_BODY_BYTES = 8192;
 const MAX_SOCKET_DRAIN_BYTES = 65536;
 const DEFAULT_MAX_INTERACTIONS = 500;
 const DEFAULT_WAIT_TIMEOUT_MS = 800;
+const DNS_HEADER_BYTES = 12;
+const MAX_DNS_PACKET_BYTES = 512;
+const MAX_DNS_LABEL_BYTES = 63;
+const MAX_DNS_NAME_CHARS = 253;
+const MAX_DNS_COMPRESSION_JUMPS = 16;
+const MAX_REMOTE_RELAY_RESPONSE_BYTES = 256 * 1024;
 const OAST_PATH_RE = /^\/oast\/([^/]+)\/([^/]+)(?:\/.*)?$/;
+const VALID_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+const SENSITIVE_QUERY_KEYS = new Set([
+  'access_token',
+  'token',
+  'key',
+  'secret',
+  'api_key',
+  'apikey',
+  'password',
+  'sig',
+  'signature',
+  'auth'
+]);
+
+export const DNS_TYPE = Object.freeze({
+  A: 1,
+  NS: 2,
+  CNAME: 5,
+  SOA: 6,
+  PTR: 12,
+  MX: 15,
+  TXT: 16,
+  AAAA: 28,
+  ANY: 255
+});
+
+const DNS_TYPE_NAMES = Object.freeze({
+  1: 'A',
+  2: 'NS',
+  5: 'CNAME',
+  6: 'SOA',
+  12: 'PTR',
+  15: 'MX',
+  16: 'TXT',
+  28: 'AAAA',
+  255: 'ANY'
+});
+
+export const OAST_PROVIDER_MODES = Object.freeze([
+  'local-http',
+  'local-dns-http',
+  'interactsh',
+  'remote-relay'
+]);
+
+function normalizeSecretBuffer(secretInput) {
+  if (Buffer.isBuffer(secretInput) && secretInput.length > 0) {
+    return Buffer.from(secretInput);
+  }
+  if (secretInput instanceof Uint8Array && secretInput.byteLength > 0) {
+    return Buffer.from(secretInput.buffer, secretInput.byteOffset, secretInput.byteLength);
+  }
+  if (typeof secretInput === 'string' && secretInput.length > 0) {
+    return Buffer.from(secretInput, 'utf8');
+  }
+  return crypto.randomBytes(32);
+}
+
+function computeProbeHmac(secret, tokenId, checkId, target) {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`${tokenId}:${checkId}:${target}`)
+    .digest('hex')
+    .slice(0, 20);
+}
+
+function timingSafeEqualStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const aBuf = Buffer.from(a, 'utf8');
+  const bBuf = Buffer.from(b, 'utf8');
+  if (aBuf.length !== bBuf.length) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
+function normalizeStoreBounds(options = {}) {
+  const maxInt = Number(options.maxInteractions ?? DEFAULT_MAX_INTERACTIONS);
+  const maxInteractions = Number.isInteger(maxInt) && maxInt > 0
+    ? Math.min(maxInt, 10000)
+    : DEFAULT_MAX_INTERACTIONS;
+  const maxInteractionsPerToken = Math.min(
+    Number.isFinite(Number(options.maxInteractionsPerToken)) && Number(options.maxInteractionsPerToken) > 0
+      ? Math.floor(Number(options.maxInteractionsPerToken))
+      : 10,
+    50
+  );
+  const tokenTtlMs = Number.isFinite(Number(options.tokenTtlMs)) && Number(options.tokenTtlMs) > 0
+    ? Number(options.tokenTtlMs)
+    : 300_000;
+  const maxTokens = Math.max(maxInteractions * 2, 1000);
+  return { maxInteractions, maxInteractionsPerToken, tokenTtlMs, maxTokens };
+}
+
+function appendBoundedInteraction(
+  globalInteractions,
+  tokensMap,
+  tokenRecord,
+  interaction,
+  maxInteractions,
+  maxInteractionsPerToken
+) {
+  if (tokenRecord && Array.isArray(tokenRecord.interactions)) {
+    while (tokenRecord.interactions.length >= maxInteractionsPerToken) {
+      const evictedPerToken = tokenRecord.interactions.shift();
+      if (evictedPerToken) {
+        const gIdx = globalInteractions.indexOf(evictedPerToken);
+        if (gIdx !== -1) globalInteractions.splice(gIdx, 1);
+      }
+    }
+    tokenRecord.interactions.push(interaction);
+  }
+  while (globalInteractions.length >= maxInteractions) {
+    const evictedGlobal = globalInteractions.shift();
+    if (evictedGlobal && tokensMap) {
+      const owner = tokensMap.get(evictedGlobal.tokenId);
+      if (owner && Array.isArray(owner.interactions)) {
+        const oIdx = owner.interactions.indexOf(evictedGlobal);
+        if (oIdx !== -1) owner.interactions.splice(oIdx, 1);
+      }
+    }
+  }
+  globalInteractions.push(interaction);
+}
+
+function wakeTokenWaiters(waitersMap, tokenId, interaction) {
+  const waiterSet = waitersMap.get(tokenId);
+  if (!waiterSet || waiterSet.size === 0) return;
+  const remaining = new Set();
+  for (const waiter of waiterSet) {
+    if (typeof waiter.predicate === 'function' && !waiter.predicate(interaction)) {
+      remaining.add(waiter);
+      continue;
+    }
+    clearTimeout(waiter.timer);
+    waiter.resolve(interaction);
+  }
+  if (remaining.size > 0) {
+    waitersMap.set(tokenId, remaining);
+  } else {
+    waitersMap.delete(tokenId);
+  }
+}
+
+function clearAllWaiters(waitersMap) {
+  for (const [, waiterSet] of waitersMap.entries()) {
+    for (const waiter of waiterSet) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(null);
+    }
+  }
+  waitersMap.clear();
+}
+
+function registerTokenWaiter(waitersMap, tokenId, timeoutMs, predicate = null) {
+  const rawTimeout = Number(timeoutMs);
+  const boundedMs = Number.isFinite(rawTimeout)
+    ? Math.max(1, Math.min(rawTimeout, 30000))
+    : DEFAULT_WAIT_TIMEOUT_MS;
+
+  return new Promise(resolve => {
+    const waiterSet = waitersMap.get(tokenId) || new Set();
+    waitersMap.set(tokenId, waiterSet);
+
+    const waiter = {
+      resolve,
+      predicate,
+      timer: null
+    };
+
+    waiter.timer = setTimeout(() => {
+      const set = waitersMap.get(tokenId);
+      if (set) {
+        set.delete(waiter);
+        if (set.size === 0) waitersMap.delete(tokenId);
+      }
+      resolve(null);
+    }, boundedMs);
+
+    waiterSet.add(waiter);
+  });
+}
+
+function maskRelayUrlSecrets(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = '';
+    parsed.password = '';
+    let modified = false;
+    const maskedEntries = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (SENSITIVE_QUERY_KEYS.has(k.toLowerCase()) && v) {
+        maskedEntries.push([k, '__masked__']);
+        modified = true;
+      } else {
+        maskedEntries.push([k, v]);
+      }
+    }
+    if (modified) {
+      parsed.search = maskedEntries
+        .map(([k, v]) => `${encodeURIComponent(k)}=${v === '__masked__' ? v : encodeURIComponent(v)}`)
+        .join('&');
+    }
+    return parsed.toString();
+  } catch {
+    return '[invalid-url]';
+  }
+}
 
 function sanitizeControl(str, maxLen = 256) {
   return String(str ?? '')
@@ -55,30 +272,13 @@ export class OastServer {
     const rawPort = Number(options.port ?? 0);
     this.port = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 0;
 
-    if (Buffer.isBuffer(options.secret) && options.secret.length > 0) {
-      this.secret = Buffer.from(options.secret);
-    } else if (options.secret instanceof Uint8Array && options.secret.byteLength > 0) {
-      this.secret = Buffer.from(options.secret.buffer, options.secret.byteOffset, options.secret.byteLength);
-    } else if (typeof options.secret === 'string' && options.secret.length > 0) {
-      this.secret = Buffer.from(options.secret, 'utf8');
-    } else {
-      this.secret = crypto.randomBytes(32);
-    }
+    this.secret = normalizeSecretBuffer(options.secret);
 
-    const maxInt = Number(options.maxInteractions ?? DEFAULT_MAX_INTERACTIONS);
-    this.maxInteractions = Number.isInteger(maxInt) && maxInt > 0
-      ? Math.min(maxInt, 10000)
-      : DEFAULT_MAX_INTERACTIONS;
-    this.maxInteractionsPerToken = Math.min(
-      Number.isFinite(Number(options.maxInteractionsPerToken)) && Number(options.maxInteractionsPerToken) > 0
-        ? Math.floor(Number(options.maxInteractionsPerToken))
-        : 10,
-      50
-    );
-    this.tokenTtlMs = Number.isFinite(Number(options.tokenTtlMs)) && Number(options.tokenTtlMs) > 0
-      ? Number(options.tokenTtlMs)
-      : 300_000;
-    this.maxTokens = Math.max(this.maxInteractions * 2, 1000);
+    const bounds = normalizeStoreBounds(options);
+    this.maxInteractions = bounds.maxInteractions;
+    this.maxInteractionsPerToken = bounds.maxInteractionsPerToken;
+    this.tokenTtlMs = bounds.tokenTtlMs;
+    this.maxTokens = bounds.maxTokens;
 
     this.running = false;
     this.server = null;
@@ -88,6 +288,8 @@ export class OastServer {
     this.interactions = [];
     this.waiters = new Map();
     this._verifiedCount = 0;
+    this._onInteraction = typeof options.onInteraction === 'function' ? options.onInteraction : null;
+    this._onTokenEvict = typeof options.onTokenEvict === 'function' ? options.onTokenEvict : null;
   }
 
   /**
@@ -133,14 +335,7 @@ export class OastServer {
    */
   async stop() {
     this.running = false;
-
-    for (const [, waiterSet] of this.waiters.entries()) {
-      for (const waiter of waiterSet) {
-        clearTimeout(waiter.timer);
-        waiter.resolve(null);
-      }
-    }
-    this.waiters.clear();
+    clearAllWaiters(this.waiters);
 
     if (this.server) {
       const srv = this.server;
@@ -161,6 +356,7 @@ export class OastServer {
     if (this.interactions.length > 0) {
       this.interactions = this.interactions.filter(item => item.tokenId !== tokenId);
     }
+    this._onTokenEvict?.(tokenId);
   }
 
   _pruneExpiredTokens(now = Date.now()) {
@@ -186,11 +382,7 @@ export class OastServer {
     const normTarget = String(target ?? '');
     const normParam = String(parameter ?? '');
 
-    const hmacSig = crypto
-      .createHmac('sha256', this.secret)
-      .update(`${tokenId}:${normCheckId}:${normTarget}`)
-      .digest('hex')
-      .slice(0, 20);
+    const hmacSig = computeProbeHmac(this.secret, tokenId, normCheckId, normTarget);
 
     while (this.tokens.size >= this.maxTokens) {
       const oldestKey = this.tokens.keys().next().value;
@@ -235,13 +427,7 @@ export class OastServer {
       return false;
     }
 
-    const suppliedBuf = Buffer.from(suppliedSig, 'utf8');
-    const expectedBuf = Buffer.from(record.hmacSig, 'utf8');
-    if (suppliedBuf.length !== expectedBuf.length) {
-      return false;
-    }
-
-    return crypto.timingSafeEqual(suppliedBuf, expectedBuf);
+    return timingSafeEqualStrings(suppliedSig, record.hmacSig);
   }
 
   _sendResponse(res, statusCode, contentType, bodyText) {
@@ -304,35 +490,18 @@ export class OastServer {
         verified: true
       };
 
-      while (record.interactions.length >= this.maxInteractionsPerToken) {
-        const evictedPerToken = record.interactions.shift();
-        if (evictedPerToken) {
-          const gIdx = this.interactions.indexOf(evictedPerToken);
-          if (gIdx !== -1) this.interactions.splice(gIdx, 1);
-        }
-      }
-      while (this.interactions.length >= this.maxInteractions) {
-        const evictedGlobal = this.interactions.shift();
-        if (evictedGlobal) {
-          const owner = this.tokens.get(evictedGlobal.tokenId);
-          if (owner) {
-            const oIdx = owner.interactions.indexOf(evictedGlobal);
-            if (oIdx !== -1) owner.interactions.splice(oIdx, 1);
-          }
-        }
-      }
-      record.interactions.push(interaction);
-      this.interactions.push(interaction);
+      appendBoundedInteraction(
+        this.interactions,
+        this.tokens,
+        record,
+        interaction,
+        this.maxInteractions,
+        this.maxInteractionsPerToken
+      );
       this._verifiedCount++;
 
-      const waiterSet = this.waiters.get(record.tokenId);
-      if (waiterSet && waiterSet.size > 0) {
-        this.waiters.delete(record.tokenId);
-        for (const waiter of waiterSet) {
-          clearTimeout(waiter.timer);
-          waiter.resolve(interaction);
-        }
-      }
+      wakeTokenWaiters(this.waiters, record.tokenId, interaction);
+      this._onInteraction?.(interaction);
 
       this._sendResponse(res, 200, 'text/plain; charset=utf-8', `oast_ack_${record.tokenId}`);
     };
@@ -398,32 +567,7 @@ export class OastServer {
       return record.interactions[0];
     }
     if (!this.running) return null;
-
-    const rawTimeout = Number(timeoutMs);
-    const boundedMs = Number.isFinite(rawTimeout)
-      ? Math.max(1, Math.min(rawTimeout, 30000))
-      : DEFAULT_WAIT_TIMEOUT_MS;
-
-    return new Promise(resolve => {
-      const waiterSet = this.waiters.get(key) || new Set();
-      this.waiters.set(key, waiterSet);
-
-      const waiter = {
-        resolve,
-        timer: null
-      };
-
-      waiter.timer = setTimeout(() => {
-        const set = this.waiters.get(key);
-        if (set) {
-          set.delete(waiter);
-          if (set.size === 0) this.waiters.delete(key);
-        }
-        resolve(null);
-      }, boundedMs);
-
-      waiterSet.add(waiter);
-    });
+    return registerTokenWaiter(this.waiters, key, timeoutMs);
   }
 
   /**
@@ -463,5 +607,1470 @@ export async function withOastServer(options = {}, fn) {
     return await callback(server);
   } finally {
     await server.stop();
+  }
+}
+
+
+function ipv4ToBytes(ip) {
+  const clean = net.isIPv4(String(ip || '').trim()) ? String(ip).trim() : '127.0.0.1';
+  return Buffer.from(clean.split('.').map(part => Number.parseInt(part, 10) & 0xff));
+}
+
+function ipv6ToBytes(ip) {
+  let clean = net.isIPv6(String(ip || '').trim()) ? String(ip).trim().toLowerCase() : '::1';
+  const zoneIdx = clean.indexOf('%');
+  if (zoneIdx !== -1) clean = clean.slice(0, zoneIdx);
+
+  // Convert IPv4-embedded tail if present (e.g. ::ffff:127.0.0.1)
+  const lastColon = clean.lastIndexOf(':');
+  if (lastColon !== -1 && clean.slice(lastColon + 1).includes('.')) {
+    const v4 = ipv4ToBytes(clean.slice(lastColon + 1));
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    clean = `${clean.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const parts = clean.split('::');
+  if (parts.length > 2) return ipv6ToBytes('::1');
+  const left = parts[0] ? parts[0].split(':').filter(Boolean) : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return ipv6ToBytes('::1');
+  const groups = [
+    ...left,
+    ...Array.from({ length: parts.length === 2 ? missing : 0 }, () => '0'),
+    ...right
+  ];
+  if (groups.length !== 8) return ipv6ToBytes('::1');
+
+  const out = Buffer.alloc(16);
+  for (let i = 0; i < 8; i++) {
+    out.writeUInt16BE(Number.parseInt(groups[i], 16) & 0xffff, i * 2);
+  }
+  return out;
+}
+
+function encodeDnsLabels(labels) {
+  const chunks = [];
+  for (const raw of labels) {
+    const labelBuf = Buffer.from(String(raw), 'ascii');
+    if (labelBuf.length === 0 || labelBuf.length > MAX_DNS_LABEL_BYTES) {
+      return null;
+    }
+    chunks.push(Buffer.from([labelBuf.length]), labelBuf);
+  }
+  chunks.push(Buffer.from([0]));
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Hardened binary wire parser for DNS query packets (RFC 1035).
+ * Enforces 12..512 byte bounds, label <= 63B, total name <= 253 chars,
+ * and circular compression pointer protection without throwing.
+ *
+ * @param {Buffer} buf
+ * @returns {{ id: number, flags: number, opcode: number, rd: boolean, qdcount: number, qname: string, labels: string[], qtype: number, qclass: number, questionEndOffset: number } | null}
+ */
+export function parseDnsQueryPacket(buf) {
+  if (!Buffer.isBuffer(buf)) return null;
+  if (buf.length < DNS_HEADER_BYTES || buf.length > MAX_DNS_PACKET_BYTES) return null;
+
+  const id = buf.readUInt16BE(0);
+  const flags = buf.readUInt16BE(2);
+  const qr = (flags >>> 15) & 1;
+  if (qr !== 0) return null;
+
+  const opcode = (flags >>> 11) & 0x0f;
+  const rd = Boolean((flags >>> 8) & 1);
+  const qdcount = buf.readUInt16BE(4);
+  if (qdcount < 1) return null;
+
+  const labels = [];
+  const visitedOffsets = new Set();
+  let pos = DNS_HEADER_BYTES;
+  let jumped = false;
+  let jumps = 0;
+  let questionEndOffset = DNS_HEADER_BYTES;
+  let totalChars = 0;
+
+  while (true) {
+    if (pos < DNS_HEADER_BYTES || pos >= buf.length) return null;
+    if (visitedOffsets.has(pos)) return null;
+    visitedOffsets.add(pos);
+
+    const lenByte = buf[pos];
+    if (lenByte === 0) {
+      if (!jumped) {
+        questionEndOffset = pos + 1;
+      }
+      break;
+    }
+
+    const typeBits = lenByte & 0xc0;
+    if (typeBits === 0xc0) {
+      if (pos + 1 >= buf.length) return null;
+      jumps += 1;
+      if (jumps > MAX_DNS_COMPRESSION_JUMPS) return null;
+
+      const pointer = ((lenByte & 0x3f) << 8) | buf[pos + 1];
+      if (pointer < DNS_HEADER_BYTES || pointer >= buf.length) return null;
+      if (visitedOffsets.has(pointer)) return null;
+
+      if (!jumped) {
+        questionEndOffset = pos + 2;
+        jumped = true;
+      }
+      pos = pointer;
+      continue;
+    }
+
+    if (typeBits !== 0) {
+      return null;
+    }
+
+    const labelLen = lenByte;
+    if (labelLen > MAX_DNS_LABEL_BYTES) return null;
+    if (pos + 1 + labelLen >= buf.length) return null;
+
+    const nextTotal = totalChars + (labels.length > 0 ? 1 : 0) + labelLen;
+    if (nextTotal > MAX_DNS_NAME_CHARS) return null;
+
+    for (let i = pos + 1; i < pos + 1 + labelLen; i++) {
+      const b = buf[i];
+      // Reject control chars, spaces, DEL, non-ASCII, and literal '.' inside a single wire label
+      if (b <= 0x20 || b >= 0x7f || b === 0x2e) {
+        return null;
+      }
+    }
+
+    labels.push(buf.subarray(pos + 1, pos + 1 + labelLen).toString('ascii').toLowerCase());
+    totalChars = nextTotal;
+    pos += 1 + labelLen;
+  }
+
+  if (questionEndOffset + 4 > buf.length) return null;
+
+  const qtype = buf.readUInt16BE(questionEndOffset);
+  const qclass = buf.readUInt16BE(questionEndOffset + 2);
+  const qname = labels.join('.');
+  if (qname.length > MAX_DNS_NAME_CHARS) return null;
+
+  return {
+    id,
+    flags,
+    opcode,
+    rd,
+    qdcount,
+    qname,
+    labels,
+    qtype,
+    qclass,
+    questionEndOffset: questionEndOffset + 4
+  };
+}
+
+/**
+ * Builds an RFC 1035 DNS response packet (<= 512 bytes) for a parsed DNS query.
+ *
+ * @param {Buffer|null} queryBuf
+ * @param {object|null} parsed
+ * @param {{ answerIp?: string, answerIpv6?: string, txtValue?: string, cnameTarget?: string, ttl?: number, rcode?: number }} [options={}]
+ * @returns {Buffer|null}
+ */
+export function buildDnsResponsePacket(queryBuf, parsed, options = {}) {
+  const query = parsed || (Buffer.isBuffer(queryBuf) ? parseDnsQueryPacket(queryBuf) : null);
+  if (!query || typeof query !== 'object') return null;
+
+  const labels = Array.isArray(query.labels)
+    ? query.labels
+    : String(query.qname || '').split('.').filter(Boolean);
+  const qnameWire = encodeDnsLabels(labels);
+  if (!qnameWire) return null;
+
+  const qtype = Number.isInteger(query.qtype) ? query.qtype & 0xffff : DNS_TYPE.A;
+  const qclass = Number.isInteger(query.qclass) ? query.qclass & 0xffff : 1;
+  const opcode = Number.isInteger(query.opcode) ? query.opcode & 0x0f : 0;
+  const rdBit = query.rd ? 0x0100 : 0;
+  const rcode = Number.isInteger(options.rcode) && options.rcode >= 0 && options.rcode <= 15
+    ? options.rcode
+    : 0;
+  const ttl = Number.isInteger(options.ttl) && options.ttl >= 0
+    ? Math.min(options.ttl, 0x7fffffff)
+    : 60;
+
+  const questionSection = Buffer.allocUnsafe(qnameWire.length + 4);
+  qnameWire.copy(questionSection, 0);
+  questionSection.writeUInt16BE(qtype, qnameWire.length);
+  questionSection.writeUInt16BE(qclass, qnameWire.length + 2);
+
+  if (DNS_HEADER_BYTES + questionSection.length > MAX_DNS_PACKET_BYTES) {
+    return null;
+  }
+
+  let answerSection = null;
+  if (rcode === 0) {
+    let ansType = qtype;
+    let rdata = null;
+
+    if (qtype === DNS_TYPE.A || qtype === DNS_TYPE.ANY) {
+      ansType = DNS_TYPE.A;
+      rdata = ipv4ToBytes(options.answerIp || '127.0.0.1');
+    } else if (qtype === DNS_TYPE.AAAA) {
+      ansType = DNS_TYPE.AAAA;
+      rdata = ipv6ToBytes(options.answerIpv6 || '::1');
+    } else if (qtype === DNS_TYPE.TXT) {
+      ansType = DNS_TYPE.TXT;
+      const maxTxtAllowed = Math.max(0, MAX_DNS_PACKET_BYTES - (DNS_HEADER_BYTES + questionSection.length + 13));
+      const cleanTxt = sanitizeControl(options.txtValue ?? 'oast-verified', 255);
+      const txtBytes = Buffer.from(cleanTxt, 'utf8').subarray(0, Math.min(255, maxTxtAllowed));
+      rdata = Buffer.concat([Buffer.from([txtBytes.length]), txtBytes]);
+    } else if (qtype === DNS_TYPE.CNAME && options.cnameTarget) {
+      ansType = DNS_TYPE.CNAME;
+      const targetLabels = String(options.cnameTarget).trim().toLowerCase().replace(/\.+$/, '').split('.').filter(Boolean);
+      rdata = targetLabels.length > 0 ? encodeDnsLabels(targetLabels) : null;
+    }
+
+    if (rdata && DNS_HEADER_BYTES + questionSection.length + 12 + rdata.length <= MAX_DNS_PACKET_BYTES) {
+      answerSection = Buffer.allocUnsafe(12 + rdata.length);
+      // Pointer 0xC00C references QNAME at byte offset 12
+      answerSection.writeUInt16BE(0xc00c, 0);
+      answerSection.writeUInt16BE(ansType, 2);
+      answerSection.writeUInt16BE(qclass, 4);
+      answerSection.writeUInt32BE(ttl, 6);
+      answerSection.writeUInt16BE(rdata.length, 10);
+      rdata.copy(answerSection, 12);
+    }
+  }
+
+  const header = Buffer.alloc(DNS_HEADER_BYTES);
+  header.writeUInt16BE((query.id ?? 0) & 0xffff, 0);
+  // QR=1 (0x8000), AA=1 (0x0400), RD echoed, RCODE set
+  const respFlags = 0x8000 | (opcode << 11) | 0x0400 | rdBit | rcode;
+  header.writeUInt16BE(respFlags, 2);
+  header.writeUInt16BE(1, 4);
+  header.writeUInt16BE(answerSection ? 1 : 0, 6);
+  header.writeUInt16BE(0, 8);
+  header.writeUInt16BE(0, 10);
+
+  return answerSection
+    ? Buffer.concat([header, questionSection, answerSection])
+    : Buffer.concat([header, questionSection]);
+}
+
+/**
+ * Pure-Node UDP DNS Callback Receiver for HMAC-authenticated OAST DNS probing.
+ */
+export class OastDnsServer {
+  /**
+   * @param {object} [options={}]
+   * @param {string} [options.host='127.0.0.1']
+   * @param {number} [options.port=0]
+   * @param {string} [options.baseDomain='oast.local']
+   * @param {Buffer|Uint8Array|string} [options.secret]
+   * @param {string} [options.answerIp='127.0.0.1']
+   * @param {string} [options.answerIpv6='::1']
+   * @param {number} [options.maxInteractions=500]
+   * @param {number} [options.maxInteractionsPerToken=10]
+   * @param {number} [options.tokenTtlMs=300000]
+   */
+  constructor(options = {}) {
+    this.host = typeof options.host === 'string' && options.host.trim()
+      ? options.host.trim()
+      : '127.0.0.1';
+    const rawPort = Number(options.port ?? 0);
+    this.port = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 0;
+
+    const rawBase = typeof options.baseDomain === 'string'
+      ? options.baseDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
+      : '';
+    this.baseDomain = rawBase && VALID_HOSTNAME_RE.test(rawBase) ? rawBase : 'oast.local';
+    this.baseLabels = this.baseDomain.split('.').filter(Boolean);
+
+    this.secret = normalizeSecretBuffer(options.secret);
+    this.answerIp = net.isIPv4(String(options.answerIp || '').trim())
+      ? String(options.answerIp).trim()
+      : '127.0.0.1';
+    this.answerIpv6 = net.isIPv6(String(options.answerIpv6 || '').trim())
+      ? String(options.answerIpv6).trim()
+      : '::1';
+
+    const bounds = normalizeStoreBounds(options);
+    this.maxInteractions = bounds.maxInteractions;
+    this.maxInteractionsPerToken = bounds.maxInteractionsPerToken;
+    this.tokenTtlMs = bounds.tokenTtlMs;
+    this.maxTokens = bounds.maxTokens;
+
+    this.running = false;
+    this.socket = null;
+    this.actualPort = null;
+    this.tokens = new Map();
+    this.interactions = [];
+    this.waiters = new Map();
+    this._verifiedCount = 0;
+
+    this._externalVerifyToken = typeof options.tokenVerifier === 'function' ? options.tokenVerifier : null;
+    this._externalGetToken = typeof options.tokenGetter === 'function' ? options.tokenGetter : null;
+    this._onInteraction = typeof options.onInteraction === 'function' ? options.onInteraction : null;
+  }
+
+  /**
+   * Starts the UDP DNS callback socket bound to `this.host:this.port`.
+   */
+  async start() {
+    if (this.running && this.socket) {
+      return this.getStatus();
+    }
+
+    const socketType = net.isIPv6(this.host) ? 'udp6' : 'udp4';
+    const sock = dgram.createSocket(socketType);
+
+    sock.on('message', (msg, rinfo) => {
+      try {
+        this._handlePacket(msg, rinfo);
+      } catch {
+        // Ignore malformed packets safely without crashing the UDP socket
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      const onBindErr = err => {
+        sock.removeListener('listening', onListening);
+        try {
+          sock.close();
+        } catch {}
+        reject(err);
+      };
+      const onListening = () => {
+        sock.removeListener('error', onBindErr);
+        resolve();
+      };
+      sock.once('error', onBindErr);
+      sock.once('listening', onListening);
+      sock.bind(this.port, this.host);
+    });
+
+    sock.on('error', () => {
+      // Keep runtime UDP socket resilient against transient ICMP/ECONNRESET errors
+    });
+
+    const addr = sock.address();
+    this.socket = sock;
+    this.actualPort = typeof addr === 'object' && addr ? addr.port : this.port;
+    this.running = true;
+    return this.getStatus();
+  }
+
+  /**
+   * Stops the UDP DNS socket and cancels pending waiters.
+   */
+  async stop() {
+    this.running = false;
+    clearAllWaiters(this.waiters);
+
+    if (this.socket) {
+      const sock = this.socket;
+      this.socket = null;
+      this.actualPort = null;
+      await new Promise(resolve => {
+        try {
+          sock.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    }
+  }
+
+  _deleteTokenRecord(tokenId) {
+    this.tokens.delete(tokenId);
+    if (this.interactions.length > 0) {
+      this.interactions = this.interactions.filter(item => item.tokenId !== tokenId);
+    }
+  }
+
+  _pruneExpiredTokens(now = Date.now()) {
+    for (const [tid, rec] of this.tokens.entries()) {
+      if (now - rec.createdAt > this.tokenTtlMs) {
+        this._deleteTokenRecord(tid);
+      }
+    }
+  }
+
+  /**
+   * Issues a signed DNS OAST probe hostname `<tokenId>.<hmacSig>.<baseDomain>`.
+   *
+   * @param {{ checkId?: string, target?: string, parameter?: string }} [params={}]
+   * @returns {{ tokenId: string, hmacSig: string, hmacTag: string, dnsHost: string, qname: string, baseDomain: string }}
+   */
+  issueProbe({ checkId = 'unknown', target = '', parameter = '' } = {}) {
+    const now = Date.now();
+    this._pruneExpiredTokens(now);
+
+    const tokenId = crypto.randomBytes(12).toString('hex');
+    const normCheckId = String(checkId ?? 'unknown');
+    const normTarget = String(target ?? '');
+    const normParam = String(parameter ?? '');
+    const hmacSig = computeProbeHmac(this.secret, tokenId, normCheckId, normTarget);
+
+    while (this.tokens.size >= this.maxTokens) {
+      const oldestKey = this.tokens.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._deleteTokenRecord(oldestKey);
+    }
+
+    this.tokens.set(tokenId, {
+      tokenId,
+      hmacSig,
+      checkId: normCheckId,
+      target: normTarget,
+      parameter: normParam,
+      createdAt: now,
+      interactions: []
+    });
+
+    const dnsHost = `${tokenId}.${hmacSig}.${this.baseDomain}`;
+    return {
+      tokenId,
+      hmacSig,
+      hmacTag: hmacSig,
+      dnsHost,
+      qname: dnsHost,
+      baseDomain: this.baseDomain
+    };
+  }
+
+  /**
+   * Constant-time verification of a DNS `(tokenId, suppliedTag)` pair.
+   */
+  verifyToken(tokenId, suppliedTag) {
+    if (this._externalVerifyToken) {
+      return Boolean(this._externalVerifyToken(tokenId, suppliedTag));
+    }
+    if (typeof tokenId !== 'string' || !tokenId || typeof suppliedTag !== 'string' || !suppliedTag) {
+      return false;
+    }
+    const record = this.tokens.get(tokenId);
+    if (!record) return false;
+    if (Date.now() - record.createdAt > this.tokenTtlMs) {
+      this._deleteTokenRecord(tokenId);
+      return false;
+    }
+    return timingSafeEqualStrings(suppliedTag, record.hmacSig);
+  }
+
+  _extractTokenAndTag(labels) {
+    if (!Array.isArray(labels) || labels.length <= this.baseLabels.length) {
+      return null;
+    }
+    const offset = labels.length - this.baseLabels.length;
+    for (let i = 0; i < this.baseLabels.length; i++) {
+      if (labels[offset + i] !== this.baseLabels[i]) {
+        return null;
+      }
+    }
+    const prefix = labels.slice(0, offset);
+    if (prefix.length >= 2) {
+      return {
+        tokenId: prefix[prefix.length - 2],
+        hmacTag: prefix[prefix.length - 1]
+      };
+    }
+    const single = prefix[0] || '';
+    const dashIdx = single.lastIndexOf('-');
+    if (dashIdx > 0 && dashIdx < single.length - 1) {
+      return {
+        tokenId: single.slice(0, dashIdx),
+        hmacTag: single.slice(dashIdx + 1)
+      };
+    }
+    // Single label without embedded HMAC tag cannot verify
+    return { tokenId: single, hmacTag: '' };
+  }
+
+  _sendUdpResponse(respBuf, rinfo) {
+    if (!respBuf || !this.socket || !this.running || !rinfo?.address || !rinfo?.port) return;
+    try {
+      this.socket.send(respBuf, rinfo.port, rinfo.address, () => {
+        // Ignore asynchronous UDP send errors cleanly
+      });
+    } catch {
+      // Ignore closed socket races
+    }
+  }
+
+  _handlePacket(msg, rinfo) {
+    const parsed = parseDnsQueryPacket(msg);
+    if (!parsed) {
+      return;
+    }
+
+    const extracted = this._extractTokenAndTag(parsed.labels);
+    if (!extracted || !this.verifyToken(extracted.tokenId, extracted.hmacTag)) {
+      const nxdomain = buildDnsResponsePacket(msg, parsed, { rcode: 3 });
+      this._sendUdpResponse(nxdomain, rinfo);
+      return;
+    }
+
+    const { tokenId, hmacTag } = extracted;
+    const localRecord = this.tokens.get(tokenId) || this._externalGetToken?.(tokenId) || null;
+    const interaction = {
+      id: `oast_dns_${crypto.randomBytes(8).toString('hex')}`,
+      protocol: 'dns',
+      tokenId,
+      hmacSig: hmacTag,
+      qname: parsed.qname,
+      qtype: parsed.qtype,
+      qtypeName: DNS_TYPE_NAMES[parsed.qtype] || String(parsed.qtype),
+      qclass: parsed.qclass,
+      remoteAddress: sanitizeControl(rinfo?.address || '', 64),
+      remotePort: Number.isInteger(rinfo?.port) ? rinfo.port : null,
+      timestamp: Date.now(),
+      verified: true
+    };
+
+    const ownedRecord = this.tokens.get(tokenId) || null;
+    appendBoundedInteraction(
+      this.interactions,
+      this.tokens,
+      ownedRecord,
+      interaction,
+      this.maxInteractions,
+      this.maxInteractionsPerToken
+    );
+    this._verifiedCount++;
+
+    wakeTokenWaiters(this.waiters, tokenId, interaction);
+    this._onInteraction?.({
+      ...interaction,
+      ...(localRecord ? { checkId: localRecord.checkId, target: localRecord.target } : {})
+    });
+
+    const respBuf = buildDnsResponsePacket(msg, parsed, {
+      answerIp: this.answerIp,
+      answerIpv6: this.answerIpv6,
+      txtValue: `oast_ack_${tokenId}`,
+      rcode: 0
+    });
+    this._sendUdpResponse(respBuf, rinfo);
+  }
+
+  /**
+   * Returns verified DNS callback interactions for a specific `tokenId` or all tokens.
+   */
+  getInteractions(tokenId = null) {
+    if (tokenId !== null && tokenId !== undefined) {
+      const key = String(tokenId);
+      const record = this.tokens.get(key);
+      if (record) return record.interactions.slice();
+      return this.interactions.filter(item => item.tokenId === key);
+    }
+    return this.interactions.slice();
+  }
+
+  /**
+   * Waits for the first verified DNS interaction matching `tokenId` up to `timeoutMs`.
+   */
+  async waitForInteraction(tokenId, timeoutMs = DEFAULT_WAIT_TIMEOUT_MS) {
+    const key = String(tokenId || '');
+    const record = this.tokens.get(key);
+    const hasToken = Boolean(record || this._externalGetToken?.(key));
+    if (!hasToken) return null;
+
+    const existing = this.getInteractions(key);
+    if (existing.length > 0) return existing[0];
+    if (!this.running) return null;
+
+    return registerTokenWaiter(this.waiters, key, timeoutMs);
+  }
+
+  /**
+   * Returns current DNS OAST server status without exposing the HMAC secret.
+   */
+  getStatus() {
+    return {
+      running: this.running,
+      host: this.host,
+      port: this.actualPort ?? this.port,
+      baseDomain: this.baseDomain,
+      issuedTokensCount: this.tokens.size,
+      verifiedInteractionsCount: this._verifiedCount
+    };
+  }
+}
+
+function getHeaderCaseInsensitive(headers, name) {
+  if (!headers || typeof headers !== 'object') return null;
+  const target = name.toLowerCase();
+  if (typeof headers.get === 'function') {
+    return headers.get(name) ?? headers.get(target) ?? null;
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() === target && v !== undefined && v !== null) {
+      return Array.isArray(v) ? v.join(', ') : String(v);
+    }
+  }
+  return null;
+}
+
+async function readBoundedTextResponse(res, maxBytes = MAX_REMOTE_RELAY_RESPONSE_BYTES) {
+  const rawContentLen = getHeaderCaseInsensitive(res?.headers, 'content-length');
+  if (rawContentLen !== undefined && rawContentLen !== null && String(rawContentLen).trim() !== '') {
+    const parsedLen = Number(rawContentLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      try {
+        await res?.body?.cancel?.();
+      } catch {}
+      throw new Error(`OAST relay response Content-Length (${parsedLen}) exceeds limit of ${maxBytes} bytes`);
+    }
+  }
+
+  if (res?.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {}
+          throw new Error(`OAST relay response exceeded maximum size of ${maxBytes} bytes`);
+        }
+        chunks.push(chunk);
+      }
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
+  if (typeof res?.text === 'function' || typeof res?.text === 'string') {
+    const text = typeof res.text === 'function' ? await res.text() : res.text;
+    const byteLen = Buffer.byteLength(String(text ?? ''), 'utf8');
+    if (byteLen > maxBytes) {
+      throw new Error(`OAST relay response exceeded maximum size of ${maxBytes} bytes`);
+    }
+    return String(text ?? '');
+  }
+
+  if (typeof res?.json === 'function') {
+    const data = await res.json();
+    const text = JSON.stringify(data ?? null);
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`OAST relay response exceeded maximum size of ${maxBytes} bytes`);
+    }
+    return text;
+  }
+
+  return '';
+}
+
+/**
+ * Pluggable Multi-Protocol OAST Provider Manager supporting:
+ * - `'local-http'` (default, wraps `OastServer`)
+ * - `'local-dns-http'` (unified HTTP + UDP DNS sharing one HMAC secret)
+ * - `'interactsh'` / `'remote-relay'` (SSRF-hardened remote relay client)
+ */
+export class OastProviderManager {
+  /**
+   * @param {object} [options={}]
+   */
+  constructor(options = {}) {
+    const rawMode = String(options.mode || 'local-http').trim().toLowerCase();
+    if (!OAST_PROVIDER_MODES.includes(rawMode)) {
+      throw new Error(`Unsupported OAST provider mode "${options.mode}"; expected one of: ${OAST_PROVIDER_MODES.join(', ')}`);
+    }
+    this.mode = rawMode;
+    this.isRemoteMode = rawMode === 'interactsh' || rawMode === 'remote-relay';
+    this.allowPrivate = Boolean(options.allowPrivate);
+    this.secret = normalizeSecretBuffer(options.secret);
+
+    const bounds = normalizeStoreBounds(options);
+    this.maxInteractions = bounds.maxInteractions;
+    this.maxInteractionsPerToken = bounds.maxInteractionsPerToken;
+    this.tokenTtlMs = bounds.tokenTtlMs;
+    this.maxTokens = bounds.maxTokens;
+
+    this.host = typeof options.host === 'string' && options.host.trim()
+      ? options.host.trim()
+      : '127.0.0.1';
+    this.httpPort = options.httpPort ?? options.port ?? 0;
+    this.dnsHost = typeof options.dnsHost === 'string' && options.dnsHost.trim()
+      ? options.dnsHost.trim()
+      : this.host;
+    this.dnsPort = options.dnsPort ?? 0;
+
+    const rawBaseDomain = typeof options.baseDomain === 'string'
+      ? options.baseDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
+      : '';
+    this.baseDomain = rawBaseDomain && VALID_HOSTNAME_RE.test(rawBaseDomain) ? rawBaseDomain : 'oast.local';
+
+    this.running = false;
+    this.interactions = [];
+    this.probes = new Map();
+    this.waiters = new Map();
+    this._verifiedCount = 0;
+
+    this.httpServer = null;
+    this.dnsServer = null;
+
+    // Remote relay configuration
+    this.relayUrl = typeof options.relayUrl === 'string' ? options.relayUrl.trim() : '';
+    const rawPublicDomain = typeof options.publicDomain === 'string'
+      ? options.publicDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
+      : '';
+    this.publicDomain = rawPublicDomain && VALID_HOSTNAME_RE.test(rawPublicDomain) ? rawPublicDomain : '';
+    this._hasCustomFetcher = typeof options.fetcher === 'function' && options.fetcher !== globalThis.fetch;
+    this.fetcher = this._hasCustomFetcher ? options.fetcher : null;
+    this.pinnedDialer = typeof options.pinnedDialer === 'function'
+      ? options.pinnedDialer
+      : dialPinnedSourceIpRequest;
+    this.dnsResolver = options.dnsResolver ?? options.resolver ?? null;
+    this.autoRegister = options.autoRegister !== false;
+
+    const reqTimeout = Number(options.requestTimeoutMs ?? 5000);
+    this.requestTimeoutMs = Number.isFinite(reqTimeout) ? Math.max(100, Math.min(reqTimeout, 30000)) : 5000;
+    const pollMs = Number(options.pollIntervalMs ?? 250);
+    this.pollIntervalMs = Number.isFinite(pollMs) ? Math.max(25, Math.min(pollMs, 10000)) : 250;
+    const maxBytes = Number(options.maxResponseBytes ?? MAX_REMOTE_RELAY_RESPONSE_BYTES);
+    this.maxResponseBytes = Number.isFinite(maxBytes) && maxBytes > 0
+      ? Math.min(Math.floor(maxBytes), MAX_REMOTE_RELAY_RESPONSE_BYTES)
+      : MAX_REMOTE_RELAY_RESPONSE_BYTES;
+
+    const rawBearer = options.bearerToken ?? options.token ?? options.authToken;
+    if (rawBearer !== undefined && rawBearer !== null && String(rawBearer).length > 0) {
+      const bearerStr = String(rawBearer);
+      if (/[\r\n\x00-\x1f\x7f]/.test(bearerStr)) {
+        throw new Error('OAST relay bearerToken contains invalid control characters');
+      }
+      this._bearerToken = bearerStr;
+    } else {
+      this._bearerToken = '';
+    }
+
+    this.correlationId = sanitizeControl(options.correlationId || '', 64) || null;
+    this._relaySessionSecret = crypto.randomBytes(16).toString('hex');
+    this._seenRemoteIds = new Set();
+
+    if (!this.isRemoteMode) {
+      this.httpServer = new OastServer({
+        host: this.host,
+        port: this.httpPort,
+        secret: this.secret,
+        maxInteractions: this.maxInteractions,
+        maxInteractionsPerToken: this.maxInteractionsPerToken,
+        tokenTtlMs: this.tokenTtlMs,
+        onInteraction: item => this._recordUnifiedInteraction({ ...item, protocol: 'http' }),
+        onTokenEvict: tokenId => this._onLocalTokenEvicted(tokenId)
+      });
+
+      if (this.mode === 'local-dns-http') {
+        this.dnsServer = new OastDnsServer({
+          host: this.dnsHost,
+          port: this.dnsPort,
+          baseDomain: this.baseDomain,
+          secret: this.secret,
+          answerIp: options.answerIp,
+          answerIpv6: options.answerIpv6,
+          maxInteractions: this.maxInteractions,
+          maxInteractionsPerToken: this.maxInteractionsPerToken,
+          tokenTtlMs: this.tokenTtlMs,
+          tokenVerifier: (tokenId, sig) => this.httpServer.verifyToken(tokenId, sig),
+          tokenGetter: tokenId => this.httpServer.tokens.get(tokenId) || null,
+          onInteraction: item => this._recordUnifiedInteraction({ ...item, protocol: 'dns' })
+        });
+      }
+    }
+  }
+
+  _onLocalTokenEvicted(tokenId) {
+    this.probes.delete(tokenId);
+    if (this.interactions.length > 0) {
+      this.interactions = this.interactions.filter(item => item.tokenId !== tokenId);
+    }
+  }
+
+  _pruneExpiredProbes(now = Date.now()) {
+    for (const [tid, rec] of this.probes.entries()) {
+      if (now > rec.expiresAt) {
+        this.probes.delete(tid);
+        if (this.interactions.length > 0) {
+          this.interactions = this.interactions.filter(item => item.tokenId !== tid);
+        }
+      }
+    }
+  }
+
+  _recordUnifiedInteraction(interaction) {
+    const tokenId = String(interaction?.tokenId || '');
+    const probeMeta = this.probes.get(tokenId) || null;
+    if (probeMeta && Date.now() > probeMeta.expiresAt) {
+      this.probes.delete(tokenId);
+      return;
+    }
+
+    const cleanInteraction = {
+      ...interaction,
+      protocol: sanitizeControl(interaction.protocol || 'http', 16).toLowerCase(),
+      ...(this.correlationId ? { correlationId: this.correlationId } : {})
+    };
+
+    appendBoundedInteraction(
+      this.interactions,
+      this.probes,
+      probeMeta,
+      cleanInteraction,
+      this.maxInteractions,
+      this.maxInteractionsPerToken
+    );
+    this._verifiedCount++;
+    wakeTokenWaiters(this.waiters, tokenId, cleanInteraction);
+  }
+
+  async _validateAndResolveRelayUrl(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+      const err = new Error('Remote OAST relay mode requires a non-empty relayUrl');
+      err.code = 'INVALID_TARGET_URL';
+      throw err;
+    }
+
+    const baseCheck = validateTargetUrl(rawUrl, { allowPrivate: this.allowPrivate });
+    if (!baseCheck.valid) {
+      const err = new Error(`OAST relayUrl blocked by SSRF policy: ${baseCheck.error}`);
+      err.code = 'SSRF_POLICY_BLOCKED';
+      throw err;
+    }
+
+    const parsed = new URL(baseCheck.normalized || rawUrl);
+    if (!this.allowPrivate && parsed.protocol !== 'https:') {
+      const err = new Error('Remote OAST relayUrl must use https:// unless allowPrivate is enabled');
+      err.code = 'SSRF_POLICY_BLOCKED';
+      throw err;
+    }
+
+    const dnsCheck = await resolveAndValidateTarget(baseCheck.normalized || rawUrl, {
+      allowPrivate: this.allowPrivate,
+      resolver: this.dnsResolver
+    });
+    if (!dnsCheck.valid) {
+      const err = new Error(`OAST relayUrl failed DNS/SSRF validation: ${dnsCheck.reason || dnsCheck.error}`);
+      err.code = dnsCheck.code || 'DNS_REBIND_OR_PRIVATE_IP';
+      throw err;
+    }
+
+    return {
+      url: dnsCheck.normalized || baseCheck.normalized || rawUrl,
+      resolvedIps: Array.isArray(dnsCheck.resolvedIps) ? dnsCheck.resolvedIps : []
+    };
+  }
+
+  async _validateRelayUrl(rawUrl) {
+    const { url } = await this._validateAndResolveRelayUrl(rawUrl);
+    return url;
+  }
+
+  async _safeRelayFetch(endpointUrl, { method = 'GET', body = null } = {}) {
+    if (this._hasCustomFetcher && typeof this.fetcher !== 'function') {
+      throw new Error('No fetch implementation available for remote OAST relay');
+    }
+
+    const { url: validatedUrl, resolvedIps } = await this._validateAndResolveRelayUrl(endpointUrl);
+    const headers = {
+      Accept: 'application/json'
+    };
+    const serializedBody = body !== null && body !== undefined ? JSON.stringify(body) : undefined;
+    if (serializedBody !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (this._bearerToken) {
+      headers.Authorization = `Bearer ${this._bearerToken}`;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    timer.unref?.();
+    let response;
+    try {
+      if (this._hasCustomFetcher) {
+        response = await this.fetcher(validatedUrl, {
+          method,
+          headers,
+          redirect: 'manual',
+          signal: controller.signal,
+          ...(serializedBody !== undefined ? { body: serializedBody } : {})
+        });
+      } else {
+        if (!Array.isArray(resolvedIps) || resolvedIps.length === 0) {
+          const err = new Error('OAST relayUrl failed DNS/SSRF validation: no resolved IP addresses');
+          err.code = 'DNS_RESOLUTION_FAILED';
+          throw err;
+        }
+        response = await this.pinnedDialer(validatedUrl, {
+          method,
+          headers,
+          ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+          signal: controller.signal,
+          timeout: this.requestTimeoutMs,
+          maxBytes: this.maxResponseBytes + 1024,
+          resolvedIps,
+          pinnedIp: resolvedIps[0],
+          tlsRejectUnauthorized: true
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const status = Number(response?.status ?? 0);
+    if (response?.type === 'opaqueredirect' || (status >= 300 && status < 400)) {
+      const err = new Error(`OAST relay redirect (HTTP ${status}) blocked by SSRF policy`);
+      err.code = 'SSRF_POLICY_BLOCKED';
+      throw err;
+    }
+    if (!response || (response.ok === false && (status < 200 || status >= 300)) || status < 200 || status >= 300) {
+      throw new Error(`OAST relay request to ${method} failed with HTTP ${status || 'unknown'}`);
+    }
+
+    const rawText = await readBoundedTextResponse(response, this.maxResponseBytes);
+    if (!rawText.trim()) return {};
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      throw new Error('OAST relay returned malformed JSON');
+    }
+  }
+
+  _buildRelayEndpoint(normalizedBaseUrl, suffixPath, queryParams = null) {
+    const urlObj = new URL(normalizedBaseUrl);
+    const cleanBasePath = urlObj.pathname.replace(/\/+$/, '');
+    const cleanSuffix = suffixPath.startsWith('/') ? suffixPath : `/${suffixPath}`;
+    urlObj.pathname = `${cleanBasePath}${cleanSuffix}`;
+    if (queryParams && typeof queryParams === 'object') {
+      for (const [k, v] of Object.entries(queryParams)) {
+        if (v !== undefined && v !== null) {
+          urlObj.searchParams.set(k, String(v));
+        }
+      }
+    }
+    return urlObj.toString();
+  }
+
+  /**
+   * Starts the configured OAST provider(s) and registers remote sessions if applicable.
+   */
+  async start() {
+    if (this.running) {
+      return this.getStatus();
+    }
+
+    if (!this.isRemoteMode) {
+      await this.httpServer.start();
+      if (this.dnsServer) {
+        try {
+          await this.dnsServer.start();
+        } catch (err) {
+          await this.httpServer.stop();
+          throw err;
+        }
+      }
+      this.running = true;
+      return this.getStatus();
+    }
+
+    const normalizedRelay = await this._validateRelayUrl(this.relayUrl);
+    const parsedRelay = new URL(normalizedRelay);
+    if (!this.publicDomain) {
+      this.publicDomain = parsedRelay.hostname.toLowerCase();
+    }
+    if (!this.correlationId) {
+      this.correlationId = crypto.randomBytes(10).toString('hex');
+    }
+
+    if (this.autoRegister) {
+      const registerUrl = this._buildRelayEndpoint(normalizedRelay, '/register');
+      const regData = await this._safeRelayFetch(registerUrl, {
+        method: 'POST',
+        body: {
+          correlationId: this.correlationId,
+          'correlation-id': this.correlationId,
+          'secret-key': this._relaySessionSecret
+        }
+      });
+
+      const returnedCorr = sanitizeControl(
+        regData?.correlationId || regData?.['correlation-id'] || '',
+        64
+      );
+      if (returnedCorr && /^[a-z0-9_-]+$/i.test(returnedCorr)) {
+        this.correlationId = returnedCorr;
+      }
+
+      const returnedDomain = String(regData?.publicDomain || regData?.domain || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^\.+|\.+$/g, '');
+      if (returnedDomain && VALID_HOSTNAME_RE.test(returnedDomain)) {
+        this.publicDomain = returnedDomain;
+      }
+    }
+
+    this.running = true;
+    return this.getStatus();
+  }
+
+  /**
+   * Stops local listeners or deregisters remote session and cancels pending waiters.
+   */
+  async stop() {
+    this.running = false;
+    clearAllWaiters(this.waiters);
+
+    if (this.dnsServer) {
+      await this.dnsServer.stop();
+    }
+    if (this.httpServer) {
+      await this.httpServer.stop();
+    }
+
+    if (this.isRemoteMode && this.autoRegister && this.relayUrl && this.correlationId) {
+      try {
+        const normalizedRelay = await this._validateRelayUrl(this.relayUrl);
+        const deregisterUrl = this._buildRelayEndpoint(normalizedRelay, '/deregister');
+        await this._safeRelayFetch(deregisterUrl, {
+          method: 'POST',
+          body: {
+            correlationId: this.correlationId,
+            'correlation-id': this.correlationId,
+            'secret-key': this._relaySessionSecret
+          }
+        });
+      } catch {
+        // Best-effort remote deregister during shutdown
+      }
+    }
+  }
+
+  /**
+   * Generates a correlated OAST probe for HTTP and/or DNS callbacks.
+   *
+   * @param {{ checkId?: string, target?: string, parameter?: string, protocol?: string }} [params={}]
+   * @returns {{ tokenId: string, hmacSig: string, httpUrl: string|null, callbackUrl: string|null, dnsHost: string|null, correlationId: string, expiresAt: number }}
+   */
+  generateProbe({ checkId = 'unknown', target = '', parameter = '', protocol = 'any' } = {}) {
+    const now = Date.now();
+    this._pruneExpiredProbes(now);
+
+    if (!this.isRemoteMode) {
+      const httpProbe = this.httpServer.issueProbe({ checkId, target, parameter });
+      const record = this.httpServer.tokens.get(httpProbe.tokenId);
+      const expiresAt = (record?.createdAt ?? now) + this.tokenTtlMs;
+      const dnsHost = this.dnsServer
+        ? `${httpProbe.tokenId}.${httpProbe.hmacSig}.${this.dnsServer.baseDomain}`
+        : null;
+      const httpUrl = this.httpServer.baseUrl ? httpProbe.callbackUrl : null;
+
+      while (this.probes.size >= this.maxTokens) {
+        const oldestKey = this.probes.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.probes.delete(oldestKey);
+      }
+
+      this.probes.set(httpProbe.tokenId, {
+        tokenId: httpProbe.tokenId,
+        hmacSig: httpProbe.hmacSig,
+        checkId: String(checkId ?? 'unknown'),
+        target: String(target ?? ''),
+        parameter: String(parameter ?? ''),
+        protocol: String(protocol || 'any'),
+        createdAt: record?.createdAt ?? now,
+        expiresAt,
+        interactions: []
+      });
+
+      return {
+        tokenId: httpProbe.tokenId,
+        hmacSig: httpProbe.hmacSig,
+        httpUrl,
+        callbackUrl: httpUrl,
+        callbackPath: httpProbe.callbackPath,
+        dnsHost,
+        correlationId: this.correlationId || httpProbe.tokenId,
+        expiresAt
+      };
+    }
+
+    const tokenId = crypto.randomBytes(12).toString('hex');
+    const normCheckId = String(checkId ?? 'unknown');
+    const normTarget = String(target ?? '');
+    const normParam = String(parameter ?? '');
+    const hmacSig = computeProbeHmac(this.secret, tokenId, normCheckId, normTarget);
+    const expiresAt = now + this.tokenTtlMs;
+
+    let domain = this.publicDomain;
+    if (!domain && this.relayUrl) {
+      try {
+        domain = new URL(this.relayUrl).hostname.toLowerCase();
+      } catch {
+        domain = '';
+      }
+    }
+    if (!domain) {
+      throw new Error('Cannot generate remote OAST probe without publicDomain or relayUrl');
+    }
+
+    while (this.probes.size >= this.maxTokens) {
+      const oldestKey = this.probes.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.probes.delete(oldestKey);
+    }
+
+    this.probes.set(tokenId, {
+      tokenId,
+      hmacSig,
+      checkId: normCheckId,
+      target: normTarget,
+      parameter: normParam,
+      protocol: String(protocol || 'any'),
+      createdAt: now,
+      expiresAt,
+      interactions: []
+    });
+
+    const httpScheme = this.allowPrivate && this.relayUrl.startsWith('http://') ? 'http:' : 'https:';
+    const callbackPath = `/oast/${tokenId}/${hmacSig}`;
+    const httpUrl = `${httpScheme}//${domain}${callbackPath}`;
+    const signedDnsHost = `${tokenId}.${hmacSig}.${domain}`;
+    const dnsHost = signedDnsHost.length <= MAX_DNS_NAME_CHARS ? signedDnsHost : `${tokenId}.${domain}`;
+
+    return {
+      tokenId,
+      hmacSig,
+      httpUrl,
+      callbackUrl: httpUrl,
+      callbackPath,
+      dnsHost,
+      correlationId: this.correlationId || tokenId,
+      expiresAt
+    };
+  }
+
+  /**
+   * Compatibility alias for checks expecting `oastServer.issueProbe(...)`.
+   */
+  issueProbe(params = {}) {
+    return this.generateProbe(params);
+  }
+
+  _correlateRemoteItem(rawItem) {
+    let item = rawItem;
+    if (typeof item === 'string') {
+      try {
+        item = JSON.parse(item);
+      } catch {
+        return null;
+      }
+    }
+    if (!item || typeof item !== 'object') return null;
+
+    const rawProto = String(item.protocol || item.type || '').trim().toLowerCase();
+    const rawReqStr = typeof (item['raw-request'] ?? item.rawRequest) === 'string'
+      ? String(item['raw-request'] ?? item.rawRequest)
+      : '';
+
+    let proto = '';
+    if (rawProto === 'dns' || item.qname || item.qtype || item['q-type']) {
+      proto = 'dns';
+    } else if (rawProto === 'http' || rawProto === 'https' || item.method || item.path || item.url || rawReqStr) {
+      proto = 'http';
+    } else {
+      return null;
+    }
+
+    let tokenId = '';
+    let hmacSig = '';
+    let itemPath = sanitizeControl(item.path || '', 256);
+    if (!itemPath && typeof item.url === 'string') {
+      try {
+        itemPath = new URL(item.url).pathname;
+      } catch {
+        itemPath = sanitizeControl(item.url, 256);
+      }
+    }
+    if (!itemPath && rawReqStr) {
+      const reqLineMatch = /^[A-Z]+\s+(\S+)/.exec(rawReqStr);
+      if (reqLineMatch) {
+        itemPath = reqLineMatch[1].split('?')[0];
+      }
+    }
+
+    const qname = sanitizeControl(
+      item.qname || item.domain || item['full-id'] || item.fullId || '',
+      MAX_DNS_NAME_CHARS
+    ).toLowerCase().replace(/\.+$/, '');
+
+    if (proto === 'http' && itemPath) {
+      const pathMatch = OAST_PATH_RE.exec(itemPath);
+      if (pathMatch) {
+        tokenId = pathMatch[1];
+        hmacSig = pathMatch[2];
+      }
+    }
+
+    if (!tokenId) {
+      const directToken = item.tokenId || item.token || item.uniqueId || item['unique-id'];
+      if (typeof directToken === 'string' && directToken.trim()) {
+        tokenId = directToken.trim();
+        if (typeof (item.hmacSig || item.sig) === 'string') {
+          hmacSig = String(item.hmacSig || item.sig).trim();
+        }
+      }
+    }
+
+    if (!tokenId && qname) {
+      const qLabels = qname.split('.').filter(Boolean);
+      for (const candidateId of this.probes.keys()) {
+        if (qLabels.includes(candidateId) || qname.startsWith(`${candidateId}.`)) {
+          tokenId = candidateId;
+          const idx = qLabels.indexOf(candidateId);
+          if (idx !== -1 && idx + 1 < qLabels.length && qLabels[idx + 1].length === 20) {
+            const possibleSig = qLabels[idx + 1];
+            if (/^[0-9a-f]{20}$/i.test(possibleSig)) {
+              hmacSig = possibleSig;
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    if (!hmacSig && typeof (item.hmacSig || item.sig) === 'string') {
+      hmacSig = String(item.hmacSig || item.sig).trim();
+    }
+
+    if (!tokenId) return null;
+    const probe = this.probes.get(tokenId);
+    if (!probe) return null;
+    if (Date.now() > probe.expiresAt) {
+      this.probes.delete(tokenId);
+      return null;
+    }
+
+    // Unconditionally enforce constant-time HMAC verification for HTTP callbacks;
+    // for DNS callbacks, enforce constant-time match whenever an HMAC tag is supplied.
+    if (proto === 'http') {
+      if (!hmacSig || !timingSafeEqualStrings(hmacSig, probe.hmacSig)) {
+        return null;
+      }
+    } else if (hmacSig && !timingSafeEqualStrings(hmacSig, probe.hmacSig)) {
+      return null;
+    }
+
+    const remoteAddress = sanitizeControl(item.remoteAddress || item['remote-address'] || '', 64);
+    const parsedTs = Number(item.timestamp);
+    const timestamp = Number.isFinite(parsedTs) && parsedTs > 0
+      ? parsedTs
+      : (typeof item.timestamp === 'string' && !Number.isNaN(Date.parse(item.timestamp))
+        ? Date.parse(item.timestamp)
+        : Date.now());
+
+    const dedupeBasis = item.id
+      ? `id:${String(item.id)}`
+      : crypto
+          .createHash('sha256')
+          .update(`${proto}|${tokenId}|${qname}|${itemPath}|${timestamp}|${remoteAddress}`)
+          .digest('hex');
+
+    if (this._seenRemoteIds.has(dedupeBasis)) {
+      return null;
+    }
+    if (this._seenRemoteIds.size >= 5000) {
+      const oldest = this._seenRemoteIds.values().next().value;
+      if (oldest !== undefined) this._seenRemoteIds.delete(oldest);
+    }
+    this._seenRemoteIds.add(dedupeBasis);
+
+    let normMethod = 'GET';
+    if (typeof item.method === 'string' && item.method.trim()) {
+      normMethod = sanitizeControl(item.method, 16).toUpperCase();
+    } else if (rawReqStr) {
+      const mMatch = /^([A-Z]+)\s+/.exec(rawReqStr);
+      if (mMatch) normMethod = sanitizeControl(mMatch[1], 16).toUpperCase();
+    }
+
+    return {
+      id: sanitizeControl(item.id || `oast_remote_${crypto.randomBytes(8).toString('hex')}`, 64),
+      protocol: proto,
+      tokenId: probe.tokenId,
+      hmacSig: probe.hmacSig,
+      correlationId: this.correlationId,
+      ...(proto === 'dns'
+        ? {
+            qname: qname || (
+              `${probe.tokenId}.${probe.hmacSig}.${this.publicDomain}`.length <= MAX_DNS_NAME_CHARS
+                ? `${probe.tokenId}.${probe.hmacSig}.${this.publicDomain}`
+                : `${probe.tokenId}.${this.publicDomain}`
+            ),
+            qtype: item.qtype ?? item['q-type'] ?? 1
+          }
+        : {
+            method: normMethod,
+            path: itemPath || `/oast/${probe.tokenId}/${probe.hmacSig}`
+          }),
+      remoteAddress,
+      timestamp,
+      verified: true,
+      source: 'remote-relay'
+    };
+  }
+
+  /**
+   * Polls the remote relay endpoint safely (`redirect: 'manual'`, bounded <= 256 KiB)
+   * and correlates any new DNS/HTTP callbacks against issued probe tokens.
+   *
+   * @returns {Promise<Array<object>>}
+   */
+  async pollRemote() {
+    if (!this.isRemoteMode) {
+      return [];
+    }
+    if (!this.running) {
+      await this._validateRelayUrl(this.relayUrl);
+      return [];
+    }
+
+    const normalizedRelay = await this._validateRelayUrl(this.relayUrl);
+    const pollUrl = this._buildRelayEndpoint(normalizedRelay, '/poll', {
+      id: this.correlationId || ''
+    });
+    const payload = await this._safeRelayFetch(pollUrl, { method: 'GET' });
+
+    const rawItems = Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload?.data)
+        ? payload.data
+        : Array.isArray(payload?.interactions)
+          ? payload.interactions
+          : Array.isArray(payload?.events)
+            ? payload.events
+            : [];
+
+    const newlyRecorded = [];
+    for (const rawItem of rawItems) {
+      const normalized = this._correlateRemoteItem(rawItem);
+      if (normalized) {
+        this._recordUnifiedInteraction(normalized);
+        newlyRecorded.push(normalized);
+      }
+    }
+    return newlyRecorded;
+  }
+
+  /**
+   * Waits for a verified callback matching `tokenId` up to `timeoutMs`.
+   *
+   * @param {string} tokenId
+   * @param {{ timeoutMs?: number, protocol?: string|null, pollIntervalMs?: number }|number} [options={}]
+   * @returns {Promise<object|null>}
+   */
+  async waitForCallback(tokenId, options = {}) {
+    const key = String(tokenId || '');
+    const opts = typeof options === 'number' ? { timeoutMs: options } : (options || {});
+    const rawTimeout = Number(opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS);
+    const boundedMs = Number.isFinite(rawTimeout)
+      ? Math.max(1, Math.min(rawTimeout, 30000))
+      : DEFAULT_WAIT_TIMEOUT_MS;
+    const protocolFilter = opts.protocol ? String(opts.protocol).trim().toLowerCase() : null;
+
+    const matchPredicate = item => !protocolFilter || item.protocol === protocolFilter;
+
+    this._pruneExpiredProbes();
+    const probeMeta = this.probes.get(key);
+    if (!probeMeta) return null;
+
+    const existing = this.getInteractions(key).find(matchPredicate);
+    if (existing) return existing;
+    if (!this.running) return null;
+
+    if (!this.isRemoteMode) {
+      return registerTokenWaiter(this.waiters, key, boundedMs, matchPredicate);
+    }
+
+    const deadline = Date.now() + boundedMs;
+    const interval = Math.max(20, Math.min(Number(opts.pollIntervalMs ?? this.pollIntervalMs) || 250, 5000));
+    while (this.running && Date.now() < deadline) {
+      await this.pollRemote();
+      const hit = this.getInteractions(key).find(matchPredicate);
+      if (hit) return hit;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise(resolve => setTimeout(resolve, Math.min(interval, remaining)));
+    }
+    return this.getInteractions(key).find(matchPredicate) || null;
+  }
+
+  /**
+   * Compatibility alias for checks calling `waitForInteraction(tokenId, timeoutMs)`.
+   */
+  async waitForInteraction(tokenId, timeoutMs = DEFAULT_WAIT_TIMEOUT_MS) {
+    return this.waitForCallback(tokenId, { timeoutMs });
+  }
+
+  /**
+   * Returns verified interactions across HTTP and/or DNS for a specific `tokenId` or all tokens.
+   */
+  getInteractions(tokenId = null) {
+    this._pruneExpiredProbes();
+    if (tokenId !== null && tokenId !== undefined) {
+      const key = String(tokenId);
+      const probe = this.probes.get(key);
+      return probe ? probe.interactions.slice() : [];
+    }
+    return this.interactions.slice();
+  }
+
+  /**
+   * Returns provider status and metrics without ever exposing HMAC secrets or bearer tokens.
+   */
+  getStatus() {
+    return {
+      mode: this.mode,
+      running: this.running,
+      httpBaseUrl: this.httpServer ? this.httpServer.baseUrl : null,
+      httpPort: this.httpServer ? (this.httpServer.actualPort ?? this.httpServer.port) : null,
+      dnsHost: this.dnsServer ? this.dnsServer.host : null,
+      dnsPort: this.dnsServer ? (this.dnsServer.actualPort ?? this.dnsServer.port) : null,
+      baseDomain: this.dnsServer ? this.dnsServer.baseDomain : (this.publicDomain || null),
+      publicDomain: this.publicDomain || null,
+      relayUrl: this.relayUrl ? maskRelayUrlSecrets(this.relayUrl) : null,
+      correlationId: this.correlationId || null,
+      hasBearerToken: Boolean(this._bearerToken),
+      bearerToken: this._bearerToken ? '__masked__' : null,
+      hmacSecretConfigured: true,
+      issuedTokensCount: this.isRemoteMode
+        ? this.probes.size
+        : (this.httpServer ? this.httpServer.tokens.size : this.probes.size),
+      verifiedInteractionsCount: this._verifiedCount
+    };
+  }
+}
+
+/**
+ * Starts an `OastProviderManager`, invokes `fn(provider)`, and guarantees shutdown in `finally`.
+ */
+export async function withOastProvider(options = {}, fn) {
+  let opts = options;
+  let callback = fn;
+  if (typeof options === 'function') {
+    callback = options;
+    opts = {};
+  }
+  const provider = new OastProviderManager(opts || {});
+  await provider.start();
+  try {
+    return await callback(provider);
+  } finally {
+    await provider.stop();
   }
 }

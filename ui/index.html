@@ -27,6 +27,11 @@
           <span class="tab-icon">📊</span>
           <span>Scan Results &amp; Evidence</span>
         </button>
+        <button type="button" class="tab-btn" data-tab="saved-scans" role="tab" aria-selected="false" aria-controls="tab-saved-scans" tabindex="-1" id="tab-btn-saved-scans">
+          <span class="tab-icon">🗓️</span>
+          <span>Saved Scans</span>
+          <span class="tab-badge" id="saved-scans-tab-badge">0</span>
+        </button>
         <button type="button" class="tab-btn" data-tab="login-lsr" role="tab" aria-selected="false" aria-controls="tab-login-lsr" tabindex="-1" id="tab-btn-login-lsr">
           <span class="tab-icon">🔐</span>
           <span>Login &amp; LSR Studio</span>
@@ -81,39 +86,58 @@
           <!-- Target Input Form -->
           <form id="scan-form" class="scan-form" novalidate>
             <div class="input-card">
-              <!-- Saved Target Systems Quick Selector, Clone & Fix-Verification Bar -->
-              <div id="target-systems-quick-bar" class="target-systems-quick-bar" role="region" aria-label="Saved Target Systems">
+              <!-- 4-Step Guided Scan Workflow Stepper -->
+              <div id="scan-workflow-stepper" class="scan-workflow-stepper" role="navigation" aria-label="Guided Scan Workflow Steps">
+                <button type="button" class="workflow-step-chip active" data-workflow-step="target" id="step-chip-target">
+                  <span class="step-chip-num">1</span>
+                  <div class="step-chip-text">
+                    <strong>Choose Target</strong>
+                    <span>URL or Saved System</span>
+                  </div>
+                </button>
+                <span class="workflow-step-arrow" aria-hidden="true">→</span>
+                <button type="button" class="workflow-step-chip" data-workflow-step="auth" id="step-chip-auth">
+                  <span class="step-chip-num">2</span>
+                  <div class="step-chip-text">
+                    <strong>Login / Auth</strong>
+                    <span id="step-chip-auth-sub">Optional .lsr or Token</span>
+                  </div>
+                </button>
+                <span class="workflow-step-arrow" aria-hidden="true">→</span>
+                <button type="button" class="workflow-step-chip" data-workflow-step="preset" id="step-chip-preset">
+                  <span class="step-chip-num">3</span>
+                  <div class="step-chip-text">
+                    <strong>Scan Depth</strong>
+                    <span id="step-chip-preset-sub">Smart Auto-Detect</span>
+                  </div>
+                </button>
+                <span class="workflow-step-arrow" aria-hidden="true">→</span>
+                <button type="button" class="workflow-step-chip" data-workflow-step="run" id="step-chip-run">
+                  <span class="step-chip-num">4</span>
+                  <div class="step-chip-text">
+                    <strong>Launch or Schedule</strong>
+                    <span id="step-chip-run-sub">Full Scan or Verify Fixes</span>
+                  </div>
+                </button>
+              </div>
+
+              <!-- Optional Saved Scan Loader Bar (or run directly below without saving) -->
+              <div id="target-systems-quick-bar" class="target-systems-quick-bar" role="region" aria-label="Load Saved Scan or Run Ad-Hoc">
                 <div class="ts-quick-left">
-                  <span class="ts-quick-badge">🎯 Target System</span>
-                  <select id="target-system-select" class="form-select form-select-compact ts-quick-select" aria-label="Select Saved Target System">
-                    <option value="">-- New / Ad-Hoc Target (Select saved system to load...) --</option>
-                  </select>
-                  <input
-                    type="text"
-                    id="target-system-name"
-                    class="form-input form-input-compact ts-quick-name-input"
-                    placeholder="System name (e.g. FearlessBull Prod)"
-                    aria-label="Target System Name"
-                  >
-                  <select id="target-system-env" class="form-select form-select-compact ts-quick-env-select" aria-label="Target Environment">
-                    <option value="production" selected>🌐 Production</option>
-                    <option value="staging">🧪 Staging</option>
-                    <option value="development">🛠️ Development</option>
-                    <option value="qa">🔍 QA / UAT</option>
+                  <span class="ts-quick-badge">📥 Saved Scan</span>
+                  <select id="target-system-select" class="form-select form-select-compact ts-quick-select" aria-label="Load a Saved Scan Configuration (optional)">
+                    <option value="">-- Ad-Hoc Scan (Run without saving, or pick a Saved Scan to load...) --</option>
                   </select>
                 </div>
                 <div class="ts-quick-actions">
-                  <button type="button" id="btn-save-target-system" class="btn-secondary btn-small" title="Save current URL, profile, .lsr login sequence, and options as a reusable Target System">
-                    💾 Save System
-                  </button>
-                  <button type="button" id="btn-clone-target-system" class="btn-secondary btn-small" title="Clone selected Target System configuration to tweak URL or environment for a new system">
-                    📋 Clone &amp; Tweak
-                  </button>
-                  <button type="button" id="btn-run-target-system-fixes" class="btn-secondary btn-small ts-verify-btn" title="Run ONLY the open/unfixed checks from the last scan to quickly confirm an issue was fixed">
+                  <button type="button" id="btn-run-target-system-fixes" class="btn-secondary btn-small ts-verify-btn hidden" title="Run ONLY the open/unfixed checks from the last scan to quickly confirm an issue was fixed">
                     🎯 Verify Open Issues Only
                   </button>
-                  <button type="button" id="btn-toggle-target-systems-manager" class="btn-secondary btn-small" aria-expanded="false" aria-controls="target-systems-manager-card">
-                    🗓️ Schedules &amp; Systems (<span id="target-systems-count-badge">0</span>)
+                  <button type="button" id="btn-clone-target-system" class="btn-secondary btn-small hidden" title="Clone selected Saved Scan configuration">
+                    📋 Clone &amp; Tweak
+                  </button>
+                  <button type="button" id="btn-toggle-target-systems-manager" class="btn-secondary btn-small" aria-expanded="false" aria-controls="tab-saved-scans">
+                    🗓️ View Saved Scans (<span id="target-systems-count-badge">0</span>)
                   </button>
                 </div>
               </div>
@@ -139,20 +163,23 @@
                   <span class="btn-spinner hidden" id="real-ip-spinner"></span>
                   <span class="btn-text" id="real-ip-btn-text">🌐 Get Real IP</span>
                 </button>
-                <button type="submit" id="btn-start-scan" class="btn-primary btn-large">
+                <button type="button" id="btn-open-save-scan-modal" class="btn-secondary btn-large save-scan-trigger-btn" title="Save this configured scan and optionally add a recurring schedule">
+                  <span class="btn-text">💾 Save Scan &amp; Schedule</span>
+                </button>
+                <button type="submit" id="btn-start-scan" class="btn-primary btn-large" title="Run this scan immediately without saving">
                   <span class="btn-spinner hidden" id="scan-spinner"></span>
                   <span class="btn-text" id="btn-start-text">🚀 Start Security Scan</span>
                 </button>
               </div>
 
-              <!-- Optional Agentic Mode & Noise Governor Controls -->
-              <div class="agentic-options-bar">
+              <!-- Unified Scan Options Bar: Agentic Mode, Private Targets, Device Category & Noise Governor -->
+              <div class="agentic-options-bar unified-scan-options-bar" role="region" aria-label="Scan Options and Noise Governor">
                 <label class="checkbox-label agentic-toggle-label">
                   <input type="checkbox" id="opt-agent-mode">
-                  <span>🤖 Enable Agentic Verification Mode (<code>--agent</code>)</span>
+                  <span>🤖 Agentic Verification (<code>--agent</code>)</span>
                 </label>
 
-                <div class="agentic-goal-wrap">
+                <div id="agentic-goal-wrap" class="agentic-goal-wrap hidden">
                   <label for="opt-agent-goal" class="form-label-inline">
                     Goal:
                     <input
@@ -164,25 +191,13 @@
                   </label>
                 </div>
 
-                <div class="noise-profile-wrap">
-                  <label for="opt-noise-profile" class="form-label-inline">
-                    Noise Governor:
-                    <select id="opt-noise-profile" class="form-select form-select-compact">
-                      <option value="balanced" selected>balanced</option>
-                      <option value="quiet">quiet</option>
-                      <option value="aggressive">aggressive</option>
-                      <option value="off">off</option>
-                    </select>
-                  </label>
-                </div>
-              </div>
+                <span class="unified-bar-divider" aria-hidden="true"></span>
 
-              <div class="agentic-options-bar">
                 <label class="checkbox-label">
                   <input type="checkbox" id="allow-private-toggle">
-                  <span>🏢 Allow Authorized Internal / Private Targets (<code>--allow-private</code>)</span>
-                  <span class="form-hint">Permits RFC1918 &amp; internal hosts; cloud metadata stays blocked</span>
+                  <span title="Permits RFC1918 &amp; internal hosts; cloud metadata stays blocked">🏢 Allow Internal / Private Targets (<code>--allow-private</code>)</span>
                 </label>
+
                 <div id="device-category-wrap" class="device-category-wrap hidden">
                   <label for="opt-device-category" class="form-label-inline">
                     📺 Device Category:
@@ -194,18 +209,32 @@
                     </select>
                   </label>
                 </div>
+
+                <div class="noise-profile-wrap">
+                  <label for="opt-noise-profile" class="form-label-inline">
+                    🎚️ Noise Governor:
+                    <select id="opt-noise-profile" class="form-select form-select-compact">
+                      <option value="balanced" selected>balanced</option>
+                      <option value="quiet">quiet</option>
+                      <option value="aggressive">aggressive</option>
+                      <option value="off">off</option>
+                    </select>
+                  </label>
+                </div>
               </div>
 
-              <!-- Quick Auth Sequence Selector, Token/Cookie Harvester & Local Store Checker -->
-              <div id="top-auth-token-bar" class="agentic-options-bar top-auth-token-bar" role="region" aria-label="Quick Login Sequence, Token Harvester and Local Store">
+              <!-- Quick Token/Cookie Harvester & Local Store Checker (On Top) -->
+              <div id="top-auth-token-bar" class="agentic-options-bar top-auth-token-bar" role="region" aria-label="Quick Token Harvester and Local Store">
                 <div class="top-auth-select-group">
-                  <label for="top-lsr-select" class="form-label-inline">
+                  <span class="ts-quick-badge">🎟️ Auth Token &amp; Local Store</span>
+                  <span id="top-auth-active-badge" class="badge badge-outline">Public Scan</span>
+                  <label for="top-lsr-select" class="form-label-inline hidden">
                     🔐 Login Sequence (<code>.lsr</code>):
                     <select id="top-lsr-select" class="form-select form-select-compact" aria-label="Select Login Sequence for Scan">
                       <option value="">No Login Sequence (Public / Unauthenticated)</option>
                     </select>
                   </label>
-                  <span id="top-auth-active-badge" class="badge badge-outline">Public Scan</span>
+                  <span id="top-auth-plain-hint" class="form-hint top-auth-plain-hint hidden">Scans public pages only — select a .lsr sequence in Advanced Options to scan pages behind a login.</span>
                 </div>
                 <div class="top-auth-actions-group">
                   <button type="button" id="btn-top-get-auth-token" class="btn-secondary btn-small" title="Execute login process and harvest any returned API token, session cookie, or localStorage token">
@@ -214,12 +243,26 @@
                   <button type="button" id="btn-top-check-local-store" class="btn-secondary btn-small" title="Check localStorage and active session store for an existing usable token or cookie for this target">
                     🔍 Check Local Store
                   </button>
-                  <button type="button" id="btn-top-create-lsr" class="btn-secondary btn-small" title="Create a new Login Sequence (.lsr) in the Visual Recorder">
+                  <button type="button" id="btn-top-create-lsr" class="btn-secondary btn-small hidden" title="Create a new Login Sequence (.lsr) in the Visual Recorder">
                     🎬 + Create New .lsr
                   </button>
-                  <button type="button" id="btn-top-open-lsr-studio" class="btn-secondary btn-small" title="Open the dedicated Login &amp; LSR Studio section">
+                  <button type="button" id="btn-top-open-lsr-studio" class="btn-secondary btn-small hidden" title="Open the dedicated Login &amp; LSR Studio section">
                     🛠️ Open LSR Studio
                   </button>
+                </div>
+              </div>
+
+              <!-- Live Plain-English Active Scan Configuration Summary -->
+              <div id="active-scan-config-summary" class="active-scan-config-summary" role="status" aria-live="polite">
+                <div class="scan-summary-pills-row">
+                  <span class="scan-summary-label">📋 Active Plan:</span>
+                  <span id="summary-pill-target" class="badge badge-outline">🌐 Target: Not entered yet</span>
+                  <span id="summary-pill-system" class="badge badge-outline">🎯 System: Ad-Hoc Target</span>
+                  <span id="summary-pill-auth" class="badge badge-outline">🔓 Auth: Public Scan</span>
+                  <span id="summary-pill-preset" class="badge badge-primary">🧠 Preset: Smart Auto-Detect</span>
+                </div>
+                <div id="active-scan-plain-explainer" class="scan-summary-explainer">
+                  Enter a website URL above (or select a Saved Target System) and click <strong>🚀 Start Security Scan</strong>.
                 </div>
               </div>
 
@@ -331,107 +374,6 @@
               </div>
             </div>
 
-            <!-- Saved Target Systems, Cloning & Recurring Schedule Manager Card -->
-            <div id="target-systems-manager-card" class="target-systems-manager-card hidden" role="region" aria-label="Saved Target Systems and Schedules Manager">
-              <div class="ts-manager-header">
-                <div>
-                  <h3 class="ts-manager-title">🎯 Saved Target Systems, Configuration Cloner &amp; Scheduled Fix Verification</h3>
-                  <p class="ts-manager-subtitle">
-                    Save target configurations once (including <code>.lsr</code> login sequences), clone them to spin up new environments, re-run only unfixed checks to confirm fixes in seconds, or run automatically on a schedule.
-                  </p>
-                </div>
-                <div class="ts-manager-summary-pills">
-                  <span id="ts-summary-total-pill" class="badge badge-info">0 Systems</span>
-                  <span id="ts-summary-scheduled-pill" class="badge badge-safe">0 Scheduled</span>
-                  <span id="ts-summary-open-issues-pill" class="badge badge-warning">0 Open Issues Tracked</span>
-                  <button type="button" id="btn-new-target-system-editor" class="btn-secondary btn-small">➕ New / Edit System</button>
-                </div>
-              </div>
-
-              <!-- Inline Create / Edit / Clone & Schedule Configuration Panel -->
-              <div id="target-system-editor-panel" class="ts-editor-panel hidden">
-                <div class="ts-editor-header">
-                  <strong id="ts-editor-title">✏️ Configure Target System &amp; Recurring Schedule</strong>
-                  <span id="ts-editor-mode-badge" class="badge badge-info">Create / Edit</span>
-                </div>
-                <input type="hidden" id="ts-edit-id" value="">
-                <div class="ts-editor-grid">
-                  <div class="form-group">
-                    <label for="ts-edit-name" class="form-label">System Name</label>
-                    <input type="text" id="ts-edit-name" class="form-input form-input-compact" placeholder="e.g. FearlessBull Production">
-                  </div>
-                  <div class="form-group">
-                    <label for="ts-edit-env" class="form-label">Environment</label>
-                    <select id="ts-edit-env" class="form-select form-select-compact">
-                      <option value="production">🌐 Production</option>
-                      <option value="staging">🧪 Staging</option>
-                      <option value="development">🛠️ Development</option>
-                      <option value="qa">🔍 QA / UAT</option>
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label for="ts-edit-url" class="form-label">Target URL</label>
-                    <input type="text" id="ts-edit-url" class="form-input form-input-compact" placeholder="https://fearlessbull.com/">
-                  </div>
-                  <div class="form-group">
-                    <label for="ts-edit-profile" class="form-label">Scan Profile</label>
-                    <select id="ts-edit-profile" class="form-select form-select-compact">
-                      <option value="smart">🧠 Smart Adaptive</option>
-                      <option value="quick">⚡ Quick Check</option>
-                      <option value="standard">🛡️ Standard Audit</option>
-                      <option value="deep">🔬 Deep Full Scan</option>
-                      <option value="api">🔌 API &amp; Microservice</option>
-                      <option value="laravel">🧱 Laravel / PHP</option>
-                      <option value="yii">⚡ Yii 1 / Yii 2</option>
-                      <option value="wordpress">📝 WordPress</option>
-                      <option value="spa">⚛️ SPA (Vue/React/Angular)</option>
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label for="ts-edit-lsr" class="form-label">Linked Login Sequence (<code>.lsr</code>)</label>
-                    <select id="ts-edit-lsr" class="form-select form-select-compact">
-                      <option value="">-- None (Unauthenticated / Custom Header) --</option>
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label for="ts-edit-schedule-interval" class="form-label">Recurring Schedule</label>
-                    <select id="ts-edit-schedule-interval" class="form-select form-select-compact">
-                      <option value="manual" selected>⏸️ Manual Only (No Schedule)</option>
-                      <option value="hourly">⏱️ Hourly (Every 60m)</option>
-                      <option value="every_6h">🕕 Every 6 Hours</option>
-                      <option value="daily">📅 Daily (Every 24h)</option>
-                      <option value="weekly">🗓️ Weekly (Every 7d)</option>
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label for="ts-edit-schedule-mode" class="form-label">Scheduled / Re-Run Mode</label>
-                    <select id="ts-edit-schedule-mode" class="form-select form-select-compact">
-                      <option value="open_issues_only" selected>🎯 Verify Open Issues Only (Fast Delta Fix Check)</option>
-                      <option value="full_profile">🚀 Full Profile Scan (All Profile Checks)</option>
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label for="ts-edit-checks" class="form-label">Pinned / Open Check IDs (comma-separated, optional)</label>
-                    <input type="text" id="ts-edit-checks" class="form-input form-input-compact" placeholder="Auto-populated from unfixed findings (e.g. headers, cors, sqli)">
-                  </div>
-                </div>
-                <div class="ts-editor-actions">
-                  <button type="button" id="btn-ts-editor-save" class="btn-primary btn-small">💾 Save Target System</button>
-                  <button type="button" id="btn-ts-editor-save-clone" class="btn-secondary btn-small">📋 Save as New Clone</button>
-                  <button type="button" id="btn-ts-editor-load-from-form" class="btn-secondary btn-small">📥 Pull Current Form Settings</button>
-                  <button type="button" id="btn-ts-editor-cancel" class="btn-secondary btn-small">Cancel</button>
-                </div>
-              </div>
-
-              <!-- Status Banner for Target System Operations -->
-              <div id="target-systems-status-msg" class="ts-status-msg hidden" role="status" aria-live="polite"></div>
-
-              <!-- Saved Target Systems List -->
-              <div id="target-systems-list" class="target-systems-list">
-                <div class="ts-empty-state">No saved Target Systems yet. Enter a URL above and click <strong>💾 Save System</strong> to save your target, <code>.lsr</code> login sequence, and schedule.</div>
-              </div>
-            </div>
-
             <!-- 1-Click Preset Cards -->
             <div class="presets-section">
               <div class="section-header">
@@ -490,12 +432,12 @@
                   </div>
 
                   <div class="form-group full-width lsr-auth-section-card">
-                    <label for="adv-auth-method" class="form-label">
-                      🔐 Website Authentication &amp; Login Sequence Recorder
-                      <span class="form-hint">(Optional — multi-step form/API login, Secrets Vault, TOTP/MFA, &amp; session tracking)</span>
+                    <label for="adv-lsr-select" class="form-label">
+                      🔐 Login Sequence (<code>.lsr</code>)
+                      <span class="form-hint">(Select a saved login sequence or create a new one — manage all sequences in <strong>🔐 Login &amp; LSR Studio</strong>)</span>
                     </label>
 
-                    <div class="lsr-auth-method-row">
+                    <div class="lsr-auth-method-row hidden">
                       <select id="adv-auth-method" class="form-select" aria-label="Authentication Method">
                         <option value="login_sequence" selected>Login Sequence Recorder (.lsr) — Multi-Step &amp; MFA/OTP</option>
                         <option value="macro">Standard Login Macro (Username / Password &amp; Auto-CSRF)</option>
@@ -505,16 +447,15 @@
 
                     <div class="lsr-adv-compact-bar">
                       <div class="lsr-adv-compact-select-wrap">
-                        <label for="adv-lsr-select" class="form-label">Selected Login Sequence (<code>.lsr</code>)</label>
                         <select id="adv-lsr-select" class="form-select form-select-compact" aria-label="Selected Login Sequence (.lsr)">
-                          <option value="">Select a saved .lsr sequence (or none for public scan)...</option>
+                          <option value="">No Login Sequence (Public / Unauthenticated)</option>
                         </select>
                       </div>
                       <div class="lsr-adv-compact-actions">
                         <button type="button" id="btn-adv-create-lsr" class="btn-primary btn-small">🎬 + Create New .lsr</button>
-                        <button type="button" id="btn-adv-open-lsr-studio" class="btn-secondary btn-small">🛠️ Manage in LSR Studio</button>
-                        <button type="button" id="btn-adv-get-token" class="btn-secondary btn-small">🎟️ Get Token / Cookie</button>
-                        <button type="button" id="btn-adv-check-local-store" class="btn-secondary btn-small">🔍 Check Local Store</button>
+                        <button type="button" id="btn-adv-open-lsr-studio" class="btn-secondary btn-small hidden">🛠️ Manage in LSR Studio</button>
+                        <button type="button" id="btn-adv-get-token" class="btn-secondary btn-small hidden">🎟️ Get Token / Cookie</button>
+                        <button type="button" id="btn-adv-check-local-store" class="btn-secondary btn-small hidden">🔍 Check Local Store</button>
                       </div>
                     </div>
                   </div>
@@ -666,6 +607,28 @@
 
           <!-- Active Results View -->
           <div id="results-content" class="results-content hidden">
+            <!-- Executive Results Quick-Jump Navigation & 1-Click Fix Verification Bar -->
+            <div id="results-quick-jump-bar" class="results-quick-jump-bar" role="navigation" aria-label="Scan Results Quick Jump and Fix Verification">
+              <div class="results-jump-links">
+                <span class="results-jump-label">🧭 Jump to:</span>
+                <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="health-card">🏆 Grade &amp; Summary</button>
+                <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="results-stack-card">🧠 Tech Stack</button>
+                <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="results-crawl-inventory-card">🧭 Menus &amp; Forms (<span id="jump-count-menus">0</span>)</button>
+                <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="results-runtime-sca-card">📦 Libraries / SCA (<span id="jump-count-sca">0</span>)</button>
+                <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="results-api-card">🔌 APIs</button>
+                <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="action-plan-section">🎯 Priority Fixes</button>
+                <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="findings-container">🔍 All Checks (<span id="jump-count-findings">0</span>)</button>
+              </div>
+              <div class="results-jump-actions">
+                <button type="button" id="btn-results-verify-open-issues" class="btn-primary btn-small" title="Re-run ONLY the vulnerable and suspicious checks from this scan to confirm your fix worked in seconds">
+                  🎯 Verify Open Issues Only
+                </button>
+                <button type="button" id="btn-results-save-target-system" class="btn-secondary btn-small" title="Save this target and its open issues as a reusable Target System for scheduled re-runs">
+                  💾 Save as Target System
+                </button>
+              </div>
+            </div>
+
             <!-- Overall Health Card -->
             <div class="health-card" id="health-card">
               <div class="health-grade-col">
@@ -996,6 +959,124 @@
       </section>
 
       <!-- ================================================================= -->
+      <!-- TAB 2A: SAVED SCANS & SCHEDULES (Reusable Targets, Cloner & Cron) -->
+      <!-- ================================================================= -->
+      <section id="tab-saved-scans" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-saved-scans">
+        <div class="saved-scans-layout">
+          <!-- Saved Target Systems, Cloning & Recurring Schedule Manager Card -->
+          <div id="target-systems-manager-card" class="target-systems-manager-card" role="region" aria-label="Saved Scans and Schedules Manager">
+            <div class="ts-manager-header">
+              <div>
+                <h2 class="ts-manager-title">🗓️ Saved Scans, Configuration Cloner &amp; Scheduled Fix Verification</h2>
+                <p class="ts-manager-subtitle">
+                  Manage saved scan configurations (including <code>.lsr</code> login sequences), clone them for new environments, re-run only unfixed checks to confirm fixes in seconds, or run automatically on a schedule.
+                </p>
+              </div>
+              <div class="ts-manager-summary-pills">
+                <span id="ts-summary-total-pill" class="badge badge-info">0 Systems</span>
+                <span id="ts-summary-scheduled-pill" class="badge badge-safe">0 Scheduled</span>
+                <span id="ts-summary-open-issues-pill" class="badge badge-warning">0 Open Issues Tracked</span>
+                <button type="button" id="btn-new-target-system-editor" class="btn-secondary btn-small">➕ New / Edit Saved Scan</button>
+                <button type="button" id="btn-saved-scans-goto-new-scan" class="btn-primary btn-small">🚀 Configure New Scan</button>
+              </div>
+            </div>
+
+            <!-- Inline Create / Edit / Clone & Schedule Configuration Panel -->
+            <div id="target-system-editor-panel" class="ts-editor-panel hidden">
+              <div class="ts-editor-header">
+                <strong id="ts-editor-title">✏️ Configure Saved Scan &amp; Recurring Schedule</strong>
+                <span id="ts-editor-mode-badge" class="badge badge-info">Create / Edit</span>
+              </div>
+              <input type="hidden" id="ts-edit-id" value="">
+              <div class="ts-editor-grid">
+                <div class="form-group">
+                  <label for="ts-edit-name" class="form-label">Saved Scan / System Name</label>
+                  <input type="text" id="ts-edit-name" class="form-input form-input-compact" placeholder="e.g. FearlessBull Production">
+                </div>
+                <div class="form-group">
+                  <label for="ts-edit-env" class="form-label">Environment</label>
+                  <select id="ts-edit-env" class="form-select form-select-compact">
+                    <option value="production">🌐 Production</option>
+                    <option value="staging">🧪 Staging</option>
+                    <option value="development">🛠️ Development</option>
+                    <option value="qa">🔍 QA / UAT</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="ts-edit-url" class="form-label">Target URL</label>
+                  <input type="text" id="ts-edit-url" class="form-input form-input-compact" placeholder="https://fearlessbull.com/">
+                </div>
+                <div class="form-group">
+                  <label for="ts-edit-profile" class="form-label">Scan Profile</label>
+                  <select id="ts-edit-profile" class="form-select form-select-compact">
+                    <optgroup label="1-Click Scan Presets">
+                      <option value="smart" selected>🧠 Smart Auto-Detect (Recommended)</option>
+                      <option value="quick">⚡ Quick Health Check</option>
+                      <option value="full">🛡️ Full Website Audit</option>
+                      <option value="modern">⚛️ Modern Web &amp; AI App</option>
+                      <option value="cms">🧱 CMS &amp; E-Commerce</option>
+                      <option value="api">🔌 API &amp; Backend Service</option>
+                      <option value="device">📺 Smart TV, Camera, PC &amp; LAN Device</option>
+                      <option value="ops">🖥️ Server &amp; OS Hardening</option>
+                    </optgroup>
+                    <optgroup label="Framework &amp; Specialized Profiles">
+                      <option value="standard">🛡️ Standard Audit</option>
+                      <option value="deep">🔬 Deep Full Scan</option>
+                      <option value="laravel">🔺 Laravel / PHP</option>
+                      <option value="yii">⚡ Yii 1 / Yii 2</option>
+                      <option value="wordpress">📝 WordPress</option>
+                      <option value="spa">⚛️ SPA (Vue/React/Angular)</option>
+                    </optgroup>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="ts-edit-lsr" class="form-label">Linked Login Sequence (<code>.lsr</code>)</label>
+                  <select id="ts-edit-lsr" class="form-select form-select-compact">
+                    <option value="">-- None (Unauthenticated / Custom Header) --</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="ts-edit-schedule-interval" class="form-label">Recurring Schedule</label>
+                  <select id="ts-edit-schedule-interval" class="form-select form-select-compact">
+                    <option value="manual" selected>⏸️ Manual Only (No Schedule)</option>
+                    <option value="hourly">⏱️ Hourly (Every 60m)</option>
+                    <option value="every_6h">🕕 Every 6 Hours</option>
+                    <option value="daily">📅 Daily (Every 24h)</option>
+                    <option value="weekly">🗓️ Weekly (Every 7d)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="ts-edit-schedule-mode" class="form-label">Scheduled / Re-Run Mode</label>
+                  <select id="ts-edit-schedule-mode" class="form-select form-select-compact">
+                    <option value="open_issues_only" selected>🎯 Verify Open Issues Only (Fast Delta Fix Check)</option>
+                    <option value="full_profile">🚀 Full Profile Scan (All Profile Checks)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="ts-edit-checks" class="form-label">Pinned / Open Check IDs (comma-separated, optional)</label>
+                  <input type="text" id="ts-edit-checks" class="form-input form-input-compact" placeholder="Auto-populated from unfixed findings (e.g. headers, cors, sqli)">
+                </div>
+              </div>
+              <div class="ts-editor-actions">
+                <button type="button" id="btn-ts-editor-save" class="btn-primary btn-small">💾 Save Target System</button>
+                <button type="button" id="btn-ts-editor-save-clone" class="btn-secondary btn-small">📋 Save as New Clone</button>
+                <button type="button" id="btn-ts-editor-load-from-form" class="btn-secondary btn-small">📥 Pull Current Form Settings</button>
+                <button type="button" id="btn-ts-editor-cancel" class="btn-secondary btn-small">Cancel</button>
+              </div>
+            </div>
+
+            <!-- Status Banner for Target System Operations -->
+            <div id="target-systems-status-msg" class="ts-status-msg hidden" role="status" aria-live="polite"></div>
+
+            <!-- Saved Target Systems List -->
+            <div id="target-systems-list" class="target-systems-list">
+              <div class="ts-empty-state">No Saved Scans yet. Configure a scan in <strong>🚀 New Scan</strong> and click <strong>💾 Save Scan &amp; Schedule</strong> to save your target, <code>.lsr</code> login sequence, and recurring schedule.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================= -->
       <!-- TAB 2B: LOGIN & LSR STUDIO (Dedicated Auth, Token & LSR Section)  -->
       <!-- ================================================================= -->
       <section id="tab-login-lsr" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-login-lsr">
@@ -1016,6 +1097,29 @@
                 <button type="button" id="btn-load-example-lsr-inline" class="btn-secondary btn-small">⚡ Load Working Example</button>
                 <button type="button" id="btn-refresh-lsr-list" class="btn-secondary btn-small" title="Refresh targets &amp; login sequences">🔄 Refresh</button>
                 <input type="file" id="lsr-import-file-input" accept=".lsr,.json,application/json" class="hidden">
+              </div>
+            </div>
+            <div id="lsr-studio-how-it-works" class="lsr-studio-how-it-works" role="note" aria-label="How Login and LSR Studio Works">
+              <div class="lsr-how-step">
+                <span class="lsr-how-num">1</span>
+                <div>
+                  <strong>Add or Edit a Target</strong>
+                  <span>Click <strong>➕ Add Target Login</strong> or <strong>✏️ Edit</strong> on any saved target below.</span>
+                </div>
+              </div>
+              <div class="lsr-how-step">
+                <span class="lsr-how-num">2</span>
+                <div>
+                  <strong>Record Steps &amp; Harvest Tokens</strong>
+                  <span>Use the Visual Builder to record login fields/OTP and harvest cookies, JWTs &amp; <code>localStorage</code>.</span>
+                </div>
+              </div>
+              <div class="lsr-how-step">
+                <span class="lsr-how-num">3</span>
+                <div>
+                  <strong>Open in Scan (1-Click)</strong>
+                  <span>Click <strong>🚀 Open in Scan</strong> to crawl and test all post-login pages, menus &amp; submenus.</span>
+                </div>
               </div>
             </div>
             <div id="lsr-inline-diagnostics-summary" class="lsr-top-diagnostics-banner hidden" role="status"></div>
@@ -1046,6 +1150,12 @@
                 <span class="form-hint">Harvest API tokens, session cookies, CSRF headers, and <code>localStorage</code> / <code>sessionStorage</code></span>
               </div>
               <div class="lsr-detail-target-grid">
+                <div class="form-group">
+                  <label for="studio-saved-target-select" class="form-label">Link / Pull from Saved Target System</label>
+                  <select id="studio-saved-target-select" class="form-select form-select-compact" aria-label="Link or pull URL from a Saved Target System">
+                    <option value="">-- Custom / Standalone Target URL --</option>
+                  </select>
+                </div>
                 <div class="form-group">
                   <label for="studio-target-url" class="form-label">Target / Login URL</label>
                   <input
@@ -1448,7 +1558,7 @@
                 📚 Browse Catalog (<span id="total-checks-badge">0</span>)
               </button>
               <button type="button" id="btn-view-catalog-cve-coverage" class="tab-pill">
-                🎯 CVE Coverage Audit
+                🎯 CVE vs DB &amp; Coverage Audit
               </button>
               <button type="button" id="btn-view-catalog-builder" class="tab-pill">
                 ✨ New Check Builder
@@ -1668,6 +1778,77 @@
         </span>
       </div>
     </footer>
+  </div>
+
+  <!-- Save Configured Scan & Optional Recurring Schedule Modal -->
+  <div id="save-scan-schedule-modal" class="drawer-backdrop modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="save-scan-modal-title">
+    <div class="modal-card save-scan-modal-card">
+      <div class="modal-header">
+        <div>
+          <div class="evidence-eyebrow">Reusable Scan Profile &amp; Automated Verification</div>
+          <h2 id="save-scan-modal-title" class="modal-title">💾 Save Configured Scan &amp; Schedule</h2>
+        </div>
+        <button type="button" id="btn-close-save-scan-modal" class="btn-secondary btn-small" aria-label="Close Save Scan modal">✕ Close</button>
+      </div>
+      <div class="modal-body">
+        <div id="save-scan-modal-summary" class="save-scan-modal-summary">
+          <!-- Populated dynamically with Target URL, Preset, Crawl Depth, and Login Sequence (.lsr) -->
+        </div>
+
+        <div class="save-scan-modal-grid">
+          <div class="form-group">
+            <label for="target-system-name" class="form-label">Saved Scan / Target Name</label>
+            <input
+              type="text"
+              id="target-system-name"
+              class="form-input"
+              placeholder="e.g. FearlessBull Production"
+              aria-label="Target System Name"
+            >
+          </div>
+          <div class="form-group">
+            <label for="target-system-env" class="form-label">Environment</label>
+            <select id="target-system-env" class="form-select" aria-label="Target Environment">
+              <option value="production" selected>🌐 Production</option>
+              <option value="staging">🧪 Staging</option>
+              <option value="development">🛠️ Development</option>
+              <option value="qa">🔍 QA / UAT</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="save-scan-modal-schedule-interval" class="form-label">Add Recurring Schedule (Optional)</label>
+            <select id="save-scan-modal-schedule-interval" class="form-select">
+              <option value="manual" selected>⏸️ No Schedule (Save for Manual Re-Run Only)</option>
+              <option value="hourly">⏱️ Hourly (Every 60 Minutes)</option>
+              <option value="every_6h">🕕 Every 6 Hours</option>
+              <option value="daily">📅 Daily (Every 24 Hours)</option>
+              <option value="weekly">🗓️ Weekly (Every 7 Days)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="save-scan-modal-schedule-mode" class="form-label">Scheduled / Re-Run Mode</label>
+            <select id="save-scan-modal-schedule-mode" class="form-select">
+              <option value="open_issues_only" selected>🎯 Verify Open Issues Only (Fast Delta Fix Check)</option>
+              <option value="full_profile">🚀 Full Profile Scan (All Profile Checks)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="save-scan-modal-feedback" class="feedback-banner hidden" role="status"></div>
+
+        <div class="save-scan-modal-actions">
+          <button type="button" id="btn-save-target-system" class="btn-primary">
+            💾 Save Scan Configuration
+          </button>
+          <button type="button" id="btn-save-and-run-target-system" class="btn-success">
+            💾🚀 Save &amp; Run Scan Now
+          </button>
+          <button type="button" id="btn-cancel-save-scan-modal" class="btn-secondary">
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- System Doctor Diagnostic Modal -->

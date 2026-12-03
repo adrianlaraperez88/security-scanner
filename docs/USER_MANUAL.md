@@ -17,38 +17,67 @@ Welcome to the **Security Scanner v2.7** User Manual. This guide covers day-to-d
 
 Instead of re-entering a target URL, scan profile, crawl depth, custom headers, and `.lsr` login sequence every time a developer deploys a patch, save the target as a **Target System** (`core/target-systems.js`).
 
-### 2.1 Quick Target Systems Bar (`#target-systems-quick-bar`)
+### 2.1 Ad-Hoc Scanning vs. `💾 Save Scan & Schedule` (`#tab-new-scan` & `#save-scan-schedule-modal`)
 
-Located directly in **Tab 1 (`🚀 New Scan`)**:
+In **Tab 1 (`🚀 New Scan`)**, you have two clean workflows:
 
-- **Target System Selector (`#target-system-select`)**: Pick any saved system (`Name [environment] — URL (N open issues)`) to populate the scan form, or leave `-- New / Ad-Hoc Target --` for a one-off scan.
-- **System Name (`#target-system-name`) & Environment (`#target-system-env`)**: Tag the target as `production`, `staging`, `development`, or `qa`.
-- **`💾 Save System` (`#btn-save-target-system`)**: Saves the current form (URL, profile, crawl depth, concurrency, timeout, noise profile, `allowPrivate`, `sourceIp`, `techOverride`, `checks`, custom headers, and linked `.lsr` sequence). Updates the selected system if one is active, or creates a new Target System.
-- **`📋 Clone` (`#btn-clone-target-system`)**: Duplicates the selected Target System in 1 click (preserving its profile, `.lsr` sequence, headers, and scan options) and opens the editor so you can immediately tweak the URL, name, or environment (e.g., `Production` → `Staging`).
-- **`🎯 Verify Open Issues Only` (`#btn-run-target-system-fixes`)**: Runs **only** the `unfixedCheckIds` (`VULNERABLE` or `SUSPICIOUS`) from the target system's last scan for fast patch verification. If no open issues are tracked yet, it automatically falls back to `full_profile`.
-- **`🗓️ Schedules & Systems` (`#btn-toggle-target-systems-manager`)**: Expands `#target-systems-manager-card` to view all saved systems, tracked open checks, and recurring schedules.
+- **Ad-Hoc Scan (Run Without Saving)**: Enter your Target URL, pick a preset/auth option, and click **`🚀 Start Security Scan`** (`#btn-start-scan`) to run immediately without creating a persistent Saved Scan.
+- **Optional Quick Saved Scan Loader (`#target-systems-quick-bar`)**:
+  - **Saved Scan Selector (`#target-system-select`)**: Pick any saved scan (`Name [environment] — URL (N open issues)`) to populate the form, or keep `-- Ad-Hoc Scan (Run without saving, or pick a Saved Scan to load...) --`.
+  - **`🎯 Verify Open Issues Only` (`#btn-run-target-system-fixes`)** & **`📋 Clone & Tweak` (`#btn-clone-target-system`)**: Appear automatically on the quick bar when a Saved Scan is loaded. **`🎯 Verify Open Issues Only`** runs **only** the `unfixedCheckIds` (`VULNERABLE` or `SUSPICIOUS`) from the last scan (falling back to `full_profile` if none are tracked yet).
+  - **`🗓️ View Saved Scans` (`#btn-toggle-target-systems-manager`)**: Switches directly to the dedicated **`🗓️ Saved Scans`** tab (`#tab-saved-scans`).
+- **`💾 Save Scan & Schedule` (`#btn-open-save-scan-modal` → `#save-scan-schedule-modal`)**:
+  - Clicking **`💾 Save Scan & Schedule`** (next to `🚀 Start Security Scan`, or **`💾 Save as Target System`** in Scan Results) opens the **Save Configured Scan & Schedule Modal** (`#save-scan-schedule-modal`).
+  - Review the live summary (`#save-scan-modal-summary`: Target URL, Preset/Depth/Noise, and `.lsr` Auth sequence), set **Saved Scan / Target Name** (`#target-system-name`) and **Environment** (`#target-system-env`: `production`, `staging`, `development`, `qa`), and optionally attach a **Recurring Schedule** (`#save-scan-modal-schedule-interval`: `manual`, `hourly`, `every_6h`, `daily`, `weekly`) and **Scheduled / Re-Run Mode** (`#save-scan-modal-schedule-mode`: `open_issues_only` or `full_profile`).
+  - Click **`💾 Save Scan Configuration`** (`#btn-save-target-system`) to save for later, or **`💾🚀 Save & Run Scan Now`** (`#btn-save-and-run-target-system`) to save and immediately start a full-profile scan.
 
-### 2.2 Target Systems Manager & Schedule Editor (`#target-systems-manager-card`)
+### 2.2 Dedicated `🗓️ Saved Scans` Tab (`#tab-saved-scans` & `#target-systems-manager-card`)
+
+Open the dedicated **`🗓️ Saved Scans`** tab (`#tab-saved-scans`, badge `#saved-scans-tab-badge`) to manage all saved targets, clones, recurring schedules, and 1-click **`🎯 Verify Open Issues Only`** delta re-runs in one place.
 
 Each saved card in `#target-systems-list` displays:
 - **Environment & Profile Badges**: e.g., `PRODUCTION`, `STAGING`, `smart`, and linked `.lsr` sequence badge.
 - **Schedule Status Pill**: `🗓️ hourly | every_6h | daily | weekly · Open Issues Only | Full Profile · Next: <timestamp>` or `⏸️ Manual`.
 - **Delta Tracking & Open Issues**: Last security grade, count of tracked open check IDs (`🎯 N Open Check(s): headers, cors, ...`), and newly resolved checks (`🎉 N Fixed in Last Run!`) or `✅ All Verified Fixed (0 Open Issues)`.
 - **Card Actions**:
-  - **`🎯 Verify Open Issues Only`**: Launches a targeted delta scan against tracked unfixed checks.
-  - **`🚀 Run Full Profile`**: Runs the complete configured scan profile.
-  - **`📥 Load in Form`**: Loads the saved system configuration into Tab 1.
-  - **`📋 Clone & Tweak`**: Clones the system via `POST /api/target-systems/:id/clone` and opens the inline editor pre-filled with the clone.
+  - **`🎯 Verify Open Issues Only`**: Switches to `🚀 New Scan` and launches a targeted delta scan against tracked unfixed checks.
+  - **`🚀 Run Full Profile`**: Switches to `🚀 New Scan` and runs the complete configured scan profile.
+  - **`📥 Load in Form`**: Loads the saved scan configuration into `🚀 New Scan` (`#tab-new-scan`).
+  - **`📋 Clone & Tweak`**: Clones the system via `POST /api/target-systems/:id/clone` and opens the `#target-system-editor-panel` inside `🗓️ Saved Scans` pre-filled with the clone.
   - **`✏️ Schedule / Edit`**: Opens `#target-system-editor-panel` to configure system fields, linked `.lsr` sequence (`#ts-edit-lsr`), pinned check IDs (`#ts-edit-checks`), recurring schedule interval (`#ts-edit-schedule-interval`), and scheduled run mode (`#ts-edit-schedule-mode`).
   - **`🗑️ Delete`**: Removes the saved Target System.
+- Click **`🚀 Configure New Scan`** (`#btn-saved-scans-goto-new-scan`) to jump back to `🚀 New Scan`.
 
 ### 2.3 How Delta Fix Verification Works
 
 1. Run a **Full Profile** scan linked to a Target System (`targetSystemId` is automatically attached when a Target System is active in the form or launched from the manager).
 2. On completion, `mergeDeltaScanSummary()` extracts all `VULNERABLE` and `SUSPICIOUS` check IDs into `lastScanSummary.unfixedCheckIds`.
-3. After deploying a fix, click **`🎯 Verify Open Issues Only`** (`mode: "open_issues_only"`).
-4. The scanner executes only `unfixedCheckIds` (plus any pinned `checks`). Checks that now pass move into `fixedInLastRunCheckIds` (`fixedInLastRunCount`), updating `unfixedCheckIds` until the system reaches `0 Open Issues` (`✅ All Verified Fixed`).
-5. Target Systems persist automatically to `<historyDir>/target-systems.json` (when not running in `--in-memory` mode), and scheduled systems are checked automatically by the server scheduler loop.
+3. After deploying a fix, click **`🎯 Verify Open Issues Only`** (`mode: "open_issues_only"`) from either the **Top Quick Bar** (`#btn-run-target-system-fixes`), the **Target Systems Manager** (`data-ts-action="run-fixes"`), or the **Scan Results Quick-Jump Bar** (`#btn-results-verify-open-issues`).
+4. The scanner executes only `unfixedCheckIds` (plus any pinned `checks`). Checks that now pass (`SAFE` / `INFO`) are removed from `unfixedCheckIds` and recorded in `fixedInLastRunCheckIds` (`fixedInLastRunCount`), while any remaining vulnerable checks stay in `unfixedCheckIds` until the system reaches `0 Open Issues` (`✅ All Verified Fixed`).
+
+### 2.4 How the Built-In Recurring Schedule Engine Works (`runDueScheduledTargetSystems`)
+
+While the Web UI / API server (`npm run ui` or `docker compose up`) is running, `core/server.js` runs an automatic background scheduler loop (`runDueScheduledTargetSystems()`, polling every `15 seconds` via an `.unref()`'d timer):
+
+1. **Supported Intervals (`schedule.interval`)**:
+   - **`manual`** (`0` min — disabled; triggered only when you click Run)
+   - **`hourly`** (`60` min — runs every hour)
+   - **`every_6h`** (`360` min — runs every 6 hours)
+   - **`daily`** (`1440` min — runs every 24 hours)
+   - **`weekly`** (`10080` min — runs every 7 days)
+   - **`custom`** (`schedule.intervalMinutes`, from `1` to `43200` minutes)
+2. **Supported Scheduled Run Modes (`schedule.mode`)**:
+   - **`open_issues_only` (*Recommended Default — Fast Delta Fix Check*)**:
+     - Runs **only** the open `unfixedCheckIds` (`VULNERABLE` or `SUSPICIOUS`) from the last scan (or pinned `checks`) to verify whether open issues have been remediated without running all 85 checks.
+     - If a newly created Target System has never been scanned yet (`unfixedCheckIds` is empty and no pinned `checks` are set), the first scheduled run automatically falls back to `full_profile` (`fallbackToFullProfile: true`) to establish the baseline open findings.
+   - **`full_profile` (*Full Profile Scan*)**:
+     - Runs the entire configured scan profile (`smart`, `full`, `api`, `cms`, `laravel`, `yii`, etc.) on every scheduled cycle to detect both regressions and newly introduced vulnerabilities.
+3. **Authenticated Scheduled Runs (`.lsr` Login Sequences)**:
+   - If the Target System has a linked `sequenceId` (configured in **🔐 Login & LSR Studio** or the Target System Editor `#ts-edit-lsr`), every scheduled run automatically replays the `.lsr` sequence (including `{{VAR:name}}` System Variables, `{{SECRET:name}}` secrets, and live RFC 6238 TOTP MFA codes), harvests fresh session cookies and Bearer JWTs, and scans post-login pages, menus, and submenus.
+4. **Concurrency & Re-Entrancy Protection**:
+   - Before launching a due scan (`Date.parse(sys.schedule.nextRunAt) <= Date.now()`), the scheduler checks the active scan concurrency cap (`< 3` concurrent running jobs).
+   - It synchronously advances `schedule.lastTriggeredAt` and computes the next `schedule.nextRunAt = computeNextScheduleRunAt(sys.schedule, now)` **before** starting the scan job, preventing duplicate job storms and persisting the updated schedule + scan summary to `.secscan-history/target-systems.json`.
+   - When you **Clone** a Target System (`📋 Clone & Tweak`), `schedule.enabled` defaults to `false` (`manual`) on the new clone so it never triggers background scans until you finish editing the cloned URL and explicitly enable its schedule.
 
 ---
 
@@ -85,7 +114,28 @@ curl -s -X POST http://127.0.0.1:4321/api/target-systems/<id>/run \
 
 ---
 
-## 4. Related Guides
+## 4. Compare Our CVEs vs. External DB (`Click & Check` or Automated Cron)
+
+In **Tab 7 (`🛠️ Checks & System Guardrails`) → `🎯 CVE vs DB & Coverage Audit`** (`#cve-db-compare-cron-card` in `ui/components/cve-coverage.js`), you can verify at any time whether our built-in CVE catalog (`KNOWN_CVE_ADVISORIES`) and check modules (`checks/*.js`) are missing any advisories from external CVE databases (**OSV.dev**, **CISA KEV**, **NIST NVD 2.0**, or **GitHub GHSA**):
+
+1. **⚡ Click & Check vs DB Now (`#btn-cve-db-check-now` / `POST /api/cves/db-sync/run`)**:
+   - Select your External CVE DB (`osv`, `cisa-kev`, `nvd`, `ghsa`, or `custom`) and optional Tech Stack / `package@version` filter, then click **`⚡ Click & Check vs DB Now`**.
+   - Displays an immediate verdict banner (`[data-role="cve-db-verdict-container"]`):
+     - **`✅ UP TO DATE — 0 Missing CVEs`** when every compared external DB advisory is covered by our scanner.
+     - **`🚨 MISSING CVEs DETECTED: N Missing in <DB>`** when external DB advisories are missing check coverage or are newly published (`NEW IN DB`), complete with 1-click **`➕ Scaffold Check`** buttons and **`🔍 Show All Missing CVE(s) in Table`**.
+2. **🗓️ Automated Cron Schedule (`#cve-cron-interval-select` / `PUT /api/cves/db-sync/schedule`)**:
+   - Choose **`⏱️ Cron: Hourly`**, **`🕕 Cron: Every 6 Hours`**, **`📅 Cron: Daily`**, or **`🗓️ Cron: Weekly`** (or `⏸️ Manual Only`) and click **`🗓️ Save Cron Schedule`**.
+   - The server's background cron loop (`runDueCveDbSyncSchedule()` in `core/server.js`) automatically runs the comparison when `nextRunAt` is due and persists the state and latest missing-CVE report to `.secscan-history/cve-db-sync.json`.
+
+| Method & Path | Description |
+|---|---|
+| `GET /api/cves/db-sync` | Get current CVE DB cron schedule, `inFlight` status, and `lastComparison` verdict (`hasMissingCves`, `missingCount`, `missingCves`) |
+| `PUT\|POST /api/cves/db-sync/schedule` | Configure or disable the recurring CVE DB comparison cron (`{ enabled, interval, provider, techTags, packages, dbUrl }`) |
+| `POST /api/cves/db-sync/run` | Trigger an immediate on-demand CVE vs. External DB comparison (`{ provider, techTags, packages, dbUrl }`) |
+
+---
+
+## 5. Related Guides
 
 - [🔐 Authentication, Visual `.lsr` Recorder, System Variables & TOTP MFA](authentication-and-lsr.md)
 - [🖥️ 8-Tab Web UI Dashboard, Menus & Workbenches](web-ui-guide.md)

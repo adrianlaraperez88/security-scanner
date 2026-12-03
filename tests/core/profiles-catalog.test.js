@@ -4,9 +4,9 @@ import { getScanners } from '../../core/registry.js';
 import { PROFILES, listProfiles, validateProfiles } from '../../core/profiles.js';
 import { PRESETS, CHECK_CATALOG, CWE_OWASP_MAP, getCheckInfo, getCheckMeta } from '../../core/catalog.js';
 
-test('profiles: validateProfiles() passes with 0 errors and 0 unprofiled checks across all 85 scanners', async () => {
+test('profiles: validateProfiles() passes with 0 errors and 0 unprofiled checks across all 86 scanners', async () => {
   const scanners = await getScanners();
-  assert.equal(scanners.length, 85);
+  assert.equal(scanners.length, 86);
 
   const report = validateProfiles(scanners);
   assert.equal(report.valid, true, `Expected valid profiles, got errors: ${report.errors.join('; ')}`);
@@ -14,12 +14,12 @@ test('profiles: validateProfiles() passes with 0 errors and 0 unprofiled checks 
   assert.deepEqual(report.unprofiledChecks, []);
   assert.equal(report.stats.totalProfiles, 22);
   assert.equal(report.stats.explicitProfiles, 20);
-  assert.equal(report.stats.totalKnownChecks, 85);
+  assert.equal(report.stats.totalKnownChecks, 86);
 
   // Also verify no-args validateProfiles() reads checks/ synchronously
   const syncReport = validateProfiles();
   assert.equal(syncReport.valid, true);
-  assert.equal(syncReport.stats.totalKnownChecks, 85);
+  assert.equal(syncReport.stats.totalKnownChecks, 86);
 
   // Verify listProfiles() includes all 20 profiles including apache and ops
   const listed = listProfiles();
@@ -77,6 +77,7 @@ test('profiles: explicit profiles fix historical omissions and have no duplicate
     'cve-apache-httpd': ['apache', 'php', 'cms'],
     'cve-wordpress-ecosystem': ['wordpress', 'cms'],
     'cve-python-web': ['python', 'api'],
+    'cve-django-2026': ['python', 'api'],
     'cve-node-express': ['node', 'modern', 'api'],
     'cve-php-ecosystem': ['php', 'laravel', 'symfony', 'cms'],
     'cve-jdk-advisories': ['spring', 'api'],
@@ -177,6 +178,10 @@ test('catalog: getCheckInfo(res.name) resolves 100% of all 68 check return name 
     ['cve-python-web', 'Django SQL injection via JSONField HasKey (CVE-2024-53907)'],
     ['cve-python-web', 'FastAPI / Starlette Multipart Form Memory Exhaustion DoS (CVE-2024-47874)'],
     ['cve-python-web', 'Jinja2 Sandboxed Environment Format String Execution Bypass (CVE-2024-56326)'],
+    ['cve-django-2026', 'Django 2026 Security Advisories & Django4Shell (CVE-2026-132092, CVE-2026-124827, Feb–Dec 2026)'],
+    ['cve-django-2026', 'SQL injection in range and in lookups with % aliases/key transforms (CVE-2026-132092)'],
+    ['cve-django-2026', 'GeoDjango RasterField arbitrary file write / RCE (Django4Shell) (CVE-2026-124827)'],
+    ['cve-django-2026', 'cve-django-2026'],
     ['cve-spring-framework', 'Spring Boot & Spring Framework CVEs (CVE-2024-38816, CVE-2024-38819, CVE-2025-22235, CVE-2024-22262)'],
     ['cve-spring-framework', 'Spring WebMvc/WebFlux Path Traversal (CVE-2024-38816)'],
     ['cve-spring-framework', 'Spring Boot EndpointRequest Matcher Bypass (CVE-2025-22235)'],
@@ -269,9 +274,9 @@ test('catalog: resolveCweOwaspFallback uses generic CWE-94 with cveIds: [] for u
   assert.deepEqual(getCheckInfo('cve-2024-4577').cveIds, ['CVE-2024-4577']);
 });
 
-test('registry: getScanners() returns 85 deterministically sorted scanners with normalized tags and meta', async () => {
+test('registry: getScanners() returns 86 deterministically sorted scanners with normalized tags and meta', async () => {
   const scanners = await getScanners();
-  assert.equal(scanners.length, 85);
+  assert.equal(scanners.length, 86);
 
   const names = scanners.map(s => s.name);
   const sorted = [...names].sort();

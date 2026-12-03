@@ -23,6 +23,12 @@ Opening **`🩺 System Doctor`** (`#system-doctor-backdrop`) lets you:
 
 Designed for both guided quick scans and deep technical configurations:
 
+- **4-Step Guided Scan Workflow Stepper (`#scan-workflow-stepper`)**: Interactive step chips at the top of `.input-card` (`1. Choose Target` $\rightarrow$ `2. Login / Auth` $\rightarrow$ `3. Scan Depth` $\rightarrow$ `4. Launch or Schedule`) that automatically light up as completed (`✓`) and jump directly to each section on click.
+- **Ad-Hoc Scan vs. `💾 Save Scan & Schedule` (`#target-systems-quick-bar` & `#save-scan-schedule-modal`)**:
+  - Run an immediate **Ad-Hoc Scan** without saving via **`🚀 Start Security Scan`** (`#btn-start-scan`), or load an existing Saved Scan via **`#target-system-select`**.
+  - When a Saved Scan is loaded, **`🎯 Verify Open Issues Only`** (`#btn-run-target-system-fixes`) and **`📋 Clone & Tweak`** (`#btn-clone-target-system`) appear on the quick bar to re-run only unfixed `VULNERABLE`/`SUSPICIOUS` checks in seconds or clone the configuration.
+  - Click **`💾 Save Scan & Schedule`** (`#btn-open-save-scan-modal`) to open `#save-scan-schedule-modal`, review the summary (`#save-scan-modal-summary`), set the name/environment (`#target-system-name`, `#target-system-env`), optionally attach a recurring schedule (`#save-scan-modal-schedule-interval` & `#save-scan-modal-schedule-mode`), and choose **`💾 Save Scan Configuration`** (`#btn-save-target-system`) or **`💾🚀 Save & Run Scan Now`** (`#btn-save-and-run-target-system`).
+  - Click **`🗓️ View Saved Scans`** (`#btn-toggle-target-systems-manager`) to jump directly to the dedicated **`🗓️ Saved Scans`** tab (`#tab-saved-scans`).
 - **Target URL Wizard (`#target-url`)**: Bare IPs default to `http://`; inline validation (`#url-validation-banner`) warns on blocked private/metadata targets unless `--allow-private` is enabled.
 - **`🔎 Detect Tech Stack` (`#detect-stack-btn`)**: Fingerprints 27 technologies without running active exploits and renders `#tech-detect-banner` with:
   - Detected ecosystem badges (`#tech-detect-badges`) & smart check selection count (`#tech-detect-counter`).
@@ -30,11 +36,12 @@ Designed for both guided quick scans and deep technical configurations:
   - **SPA & Backend API Communication Preview (`#tech-detect-api-row`)** + **`🤖 Ask AI About APIs`** (`#btn-analyze-detect-api`).
   - **Device Discovery Preview (`#tech-detect-device-row`)** when scanning LAN/IoT/TV/Camera/PC targets.
 - **`🌐 Get Real IP` (`#get-real-ip-btn`)**: Discovers origin IPs behind Cloudflare, CloudFront, Fastly, Akamai, Imperva, or Sucuri via DNS, SPF, MX, subdomains, and origin headers (`#real-ip-banner`), with 1-click **`📌 Pin as --source-ip`** and **`🎯 Switch Target to http://<IP>`**.
-- **Agentic Mode, Noise Governor & Internal/Device Controls**:
-  - **`🤖 Enable Agentic Verification Mode (--agent)`** (`#opt-agent-mode`) + optional Goal (`#opt-agent-goal`).
-  - **Noise Governor (`#opt-noise-profile`)**: `balanced` (default), `quiet`, `aggressive`, or `off`.
-  - **`🏢 Allow Authorized Internal / Private Targets (--allow-private)`** (`#allow-private-toggle`), which reveals the **📺 Device Category** selector (`#opt-device-category`: `All Devices`, `Smart TV & Streaming Media`, `IP Camera / NVR / Surveillance`, `PC / Workstation / Local Server`).
-  - **Quick Auth Sequence Selector, Token Harvester & Local Store Bar (`#top-auth-token-bar`)**: Right below the Target URL bar, select a saved `.lsr` sequence (`#top-lsr-select`), click **`🎟️ Get Token / Cookie`** (`#btn-top-get-auth-token`) to run the login sequence and harvest any returned API/Bearer token, `Set-Cookie` session cookie, or `localStorage`/`sessionStorage` token into `#top-auth-artifacts-card`, click **`🔍 Check Local Store`** (`#btn-top-check-local-store`) to inspect origin-scoped cached tokens/cookies and JWT expiry (`exp`), or click **`🎬 + Create New .lsr`** (`#btn-top-create-lsr`) / **`🛠️ Open LSR Studio`** (`#btn-top-open-lsr-studio`).
+- **Unified Scan Options Bar (`.unified-scan-options-bar`)**:
+  - **`🤖 Agentic Verification (--agent)`** (`#opt-agent-mode`) + auto-expanding Goal input (`#agentic-goal-wrap` / `#opt-agent-goal`).
+  - **`🏢 Allow Internal / Private Targets (--allow-private)`** (`#allow-private-toggle`) + **📺 Device Category** selector (`#opt-device-category`: `All Devices`, `Smart TV & Streaming Media`, `IP Camera / NVR / Surveillance`, `PC / Workstation / Local Server`).
+  - **🎚️ Noise Governor (`#opt-noise-profile`)**: `balanced` (default), `quiet`, `aggressive`, or `off`.
+- **Quick Auth Sequence Selector, Token Harvester & Local Store Bar (`#top-auth-token-bar`)**: Select a saved `.lsr` sequence (`#top-lsr-select`), read the plain-English authentication explainer (`#top-auth-plain-hint`), click **`🎟️ Get Token / Cookie`** (`#btn-top-get-auth-token`) to run the login sequence and harvest any returned API/Bearer token, `Set-Cookie` session cookie, or `localStorage`/`sessionStorage` token into `#top-auth-artifacts-card`, click **`🔍 Check Local Store`** (`#btn-top-check-local-store`) to inspect origin-scoped cached tokens/cookies and JWT expiry (`exp`), or click **`🎬 + Create New .lsr`** (`#btn-top-create-lsr`) / **`🛠️ Open LSR Studio`** (`#btn-top-open-lsr-studio`).
+- **Live Plain-English Active Scan Configuration Summary (`#active-scan-config-summary`)**: Displays live status pills (`#summary-pill-target`, `#summary-pill-system`, `#summary-pill-auth`, `#summary-pill-preset`) and a plain-English summary sentence (`#active-scan-plain-explainer`) describing the exact scan plan and tracked open issues before launch.
 - **1-Click Scan Presets (`#preset-cards`)**: Fast profile selection populated from `/api/meta`.
 - **`⚙️ Advanced Options` Drawer (`#advanced-drawer`)**:
   - Max Crawl Depth (`1–5`), Concurrency Limit (`1–10`), Request Timeout (`5000–30000 ms`), Custom `Authorization` header (`#adv-auth`).
@@ -44,18 +51,34 @@ Designed for both guided quick scans and deep technical configurations:
 
 ---
 
+## Dedicated Section: `🗓️ Saved Scans` (`#tab-saved-scans`)
+
+Dedicated workspace (`#tab-saved-scans`, count badge `#saved-scans-tab-badge`, manager card `#target-systems-manager-card`) for managing all saved scan profiles, clones, recurring schedules, and 1-click **`🎯 Verify Open Issues Only`** runs:
+- **Summary KPIs & Quick Controls**: Shows total saved systems (`#ts-summary-total-pill`), active schedules (`#ts-summary-scheduled-pill`), tracked open issues (`#ts-summary-open-issues-pill`), **`➕ New / Edit Saved Scan`** (`#btn-new-target-system-editor`), and **`🚀 Configure New Scan`** (`#btn-saved-scans-goto-new-scan`).
+- **Saved Scan Cards (`#target-systems-list`)**: Each card displays the target URL, environment/profile badges, linked `.lsr` badge, schedule status (`Hourly`, `Every 6 Hours`, `Daily`, `Weekly`, or `Manual`), last grade, tracked open checks, and 1-click actions: **`🎯 Verify Open Issues Only`**, **`🚀 Run Full Profile`**, **`📥 Load in Form`** (loads into `#tab-new-scan`), **`📋 Clone & Tweak`**, **`✏️ Schedule / Edit`** (opens `#target-system-editor-panel`), and **`🗑️ Delete`**.
+
+---
+
 ## Dedicated Section: `🔐 Login & LSR Studio` (`#tab-login-lsr`)
 
-Dedicated workspace for creating, testing, and managing Login Sequence Recorder (`.lsr`) flows, credentials, and harvested authentication artifacts:
-- **Harvested Auth Tokens, Cookies & Local Store Vault (`#lsr-studio-token-vault-card`)**: Enter a Target / Login URL (`#studio-target-url`), click **`🎟️ Get Token / Cookie from Login`** (`#btn-studio-get-token`) or **`🔍 Check Local Store`** (`#btn-studio-check-local-store`), inspect captured Bearer JWTs (with live `exp` TTL status), session & CSRF cookies (`Cookie: ...`), and `localStorage`/`sessionStorage` tokens, and apply them to scans in 1 click.
-- **Saved Login Sequences (`.lsr`) Reuse Bar & Cards Grid (`#lsr-reuse-select`, `#lsr-sequence-cards-list`)**: Launch **`🎬 New sequence / Open Visual Login Sequence Recorder`** (`#btn-new-lsr-sequence`), **`⚡ Load Working Example`**, **`📂 Import .lsr`**, or **`▶️ Quick Play / Verify`**.
-- **System Variables (`#sys-vars-panel`), Per-Sequence Secrets (`#lsr-secrets-chips`), TOTP MFA (`#lsr-otp-config-panel`), & Standard Login Macro (`#adv-standard-macro-box`)**. See [Authentication & LSR Guide](./authentication-and-lsr.md).
+Follows a clean **Targets-First Master-Detail workflow**:
+- **Master View — Configured Targets Only (`#lsr-studio-targets-master-card`)**:
+  - Displays the **3-Step Visual How-It-Works Guide** (`#lsr-studio-how-it-works`), top action toolbar (`➕ Add Target Login` `#btn-lsr-studio-add-target`, `🎬 Visual Sequence Recorder`, `📂 Import .lsr`, `⚡ Load Working Example`), and the **Configured Targets List (`#lsr-sequence-cards-list`)**.
+  - Each target card highlights the **Target URL / Origin**, `.lsr` sequence name, linked Saved Target System badge (`🎯 System: <Name>`), step/secret/OTP badges, and 1-click actions: **`✏️ Edit`**, **`🎬 Visual Builder`**, **`▶️ Play`**, **`🚀 Open in Scan`** (`data-lsr-card-action="open-scan"`), **`✅ Use in Scan`**, **`📋 Duplicate`**, **`📥 Export`**, and **`🗑️ Delete`**.
+- **Detail Configuration View (`#lsr-studio-detail-config-view` — shown on `✏️ Edit` or `➕ Add Target Login`)**:
+  - **Link / Pull from Saved Target System (`#studio-saved-target-select`)**: Select any Saved Target System to auto-populate `#studio-target-url`, default `#studio-sequence-name-input`, and Step 1 `Navigate`, and automatically link `sequenceId` back to that Target System on save (`#btn-lsr-studio-save-detail`).
+  - **Inline Recorded Login Steps Summary (`#lsr-studio-inline-steps-list`)** with 1-click **`🎬 Record / Edit Steps in Visual Builder`**.
+  - **Harvested Auth Tokens, Cookies & Local Store Vault (`#lsr-studio-token-vault-card`)**, **System Variables (`#sys-vars-panel`)**, **Per-Sequence Secrets (`#lsr-secrets-chips`)**, **TOTP MFA (`#lsr-otp-config-panel`)**, and **Standard Login Macro (`#adv-standard-macro-box`)**. See [Authentication & LSR Guide](./authentication-and-lsr.md).
 
 ---
 
 ## Tab 2: `📊 Scan Results & Evidence` (`#tab-scan-results`)
 
 Inspect executive summaries, technical proofs, and export reports:
+
+- **Executive Results Quick-Jump Navigation & 1-Click Fix Verification Bar (`#results-quick-jump-bar`)**:
+  - Jump directly to `🏆 Grade & Summary`, `🧠 Tech Stack`, `🧭 Menus & Forms (N)`, `📦 Libraries / SCA (N)`, `🔌 APIs`, `🎯 Priority Fixes`, or `🔍 All Checks (N)`.
+  - Click **`🎯 Verify Open Issues Only`** (`#btn-results-verify-open-issues`) to immediately re-run only the `VULNERABLE` and `SUSPICIOUS` checks from the current report to verify a fix, or **`💾 Save as Target System`** (`#btn-results-save-target-system`) to open `#save-scan-schedule-modal` and save the audited target, open issues, and optional schedule.
 
 - **Overall Health Card (`#health-card`)**: **A+ to F** Security Grade, risk pill (`LOW` / `MEDIUM` / `HIGH` / `CRITICAL`), score (`0–60+`), target metadata, and archive status.
 - **Detected Tech Stack & Audit Strategy (`#results-stack-card`)**: Shows executed vs. skipped framework checks.

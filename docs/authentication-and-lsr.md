@@ -104,9 +104,10 @@ After running **`▶️ Play / Test Sequence`**, `#lsr-visual-canvas` switches i
 6. **`custom_request`**: Executes a direct `GET`/`POST`/`PUT`/`PATCH`/`DELETE` request with custom headers and JSON/form/raw payload supporting `{{VAR:...}}`, `{{SECRET:...}}`, and `{{OTP}}` template interpolation.
 
 ### Top-of-Scan Token, Cookie & `localStorage` Harvester + Local Store Checker (`#top-auth-token-bar` & `#tab-login-lsr`)
-- **Dedicated `🔐 Login & LSR Studio` Tab (`#tab-login-lsr`) vs. Compact Scan Selector**:
-  - Manage all `.lsr` sequences, System Variables (`{{VAR:name}}`), Secrets (`{{SECRET:name}}`), and TOTP MFA inside the dedicated **`🔐 Login & LSR Studio`** navigation tab (`#tab-btn-login-lsr`).
-  - Inside **Tab 1 (`New Scan`)**, both the top quick bar (`#top-auth-token-bar` -> `#top-lsr-select`) and `⚙️ Advanced Options` (`#adv-lsr-select`) provide a clean dropdown to select an existing `.lsr` sequence or click **`🎬 + Create New .lsr`**.
+- **Targets-First Master-Detail `🔐 Login & LSR Studio` Tab (`#tab-login-lsr`) vs. Compact Scan Selector**:
+  - Opening **`🔐 Login & LSR Studio`** displays **only** the configured Targets list (`#lsr-studio-targets-master-card` / `#lsr-sequence-cards-list`) and the **`➕ Add Target Login`** toolbar by default.
+  - Clicking **`✏️ Edit`** on a target card or **`➕ Add Target Login`** (`#btn-lsr-studio-add-target`) opens the Detail Configuration View (`#lsr-studio-detail-config-view`) where you can link a Saved Target System (`#studio-saved-target-select`), view inline recorded steps (`#lsr-studio-inline-steps-list`), harvest tokens/cookies, and configure Secrets, TOTP MFA, and System Variables—or click **`🚀 Open in Scan`** (`data-lsr-card-action="open-scan"`) on any target card to jump directly to **Tab 1 (`New Scan`)** ready to run.
+  - Inside **Tab 1 (`New Scan`)**, both the top quick bar (`#top-auth-token-bar` -> `#top-lsr-select`) and `⚙️ Advanced Options` (`#adv-lsr-select`) provide a synchronized dropdown to select an existing `.lsr` sequence or click **`🎬 + Create New .lsr`**.
 - **`🎟️ Get Token / Cookie` (`harvestAuthTokensAndCookies`)**:
   - Executes the selected `.lsr` sequence (or login macro) via `POST /api/auth/record-session` (`includeArtifactValues: true`) and harvests all returned authentication artifacts via `extractWebStorageAndTokensFromResponse()`:
     1. **API / Bearer Tokens** from JSON bodies (`access_token`, `accessToken`, `token`, `jwt`, `id_token`, `apiKey`), response headers (`Authorization`, `X-Auth-Token`, `X-Access-Token`, `X-Api-Token`), and OAuth redirect URL hashes/queries,

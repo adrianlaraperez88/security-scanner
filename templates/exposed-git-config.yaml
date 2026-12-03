@@ -1,0 +1,34 @@
+id: exposed-git-config
+info:
+  name: Exposed Git Configuration (.git/config)
+  author: secscan
+  severity: medium
+  description: Detects publicly accessible .git/config files leaking repository configuration, branches, and remote URLs.
+  remediation: Remove the .git directory from the public web root and block all requests to /.git/* at the web server or reverse proxy.
+  reference:
+    - https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/05-Enumerate_Infrastructure_and_Application_Admin_Interfaces
+  classification:
+    cwe-id: CWE-200
+    cvss-score: 5.3
+  tags: config,git,exposure,misconfig
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.git/config"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        part: body
+        condition: and
+        words:
+          - "[core]"
+          - "[remote"
+      - type: word
+        part: body
+        negative: true
+        words:
+          - "<!doctype html"
+          - "<html"

@@ -5,12 +5,46 @@ import { calculateRisk } from './severity.js';
 
 const HISTORY_DIR = '.secscan-history';
 
+const NON_SCAN_HISTORY_FILES = new Set([
+  'advisory-cache.json',
+  'auth-sequences.json',
+  'system-variables.json',
+  'target-systems.json',
+  'cve-db-sync.json',
+  'tenant-ownership.json'
+]);
+
 function safeHostname(target) {
   try {
     return new URL(target).hostname.replace(/[^a-z0-9.-]/gi, '_');
   } catch {
     return 'unknown';
   }
+}
+
+function resolveHistoryDir(historyDir = null) {
+  return typeof historyDir === 'string' && historyDir.trim()
+    ? path.resolve(historyDir.trim())
+    : path.join(process.cwd(), HISTORY_DIR);
+}
+
+function normalizeHistoryOptions(optionsOrTenantId = {}) {
+  if (typeof optionsOrTenantId === 'string') {
+    const trimmed = optionsOrTenantId.trim();
+    return {
+      tenantId: trimmed || null,
+      authEnabled: false,
+      historyDir: null
+    };
+  }
+  const opts = optionsOrTenantId && typeof optionsOrTenantId === 'object' ? optionsOrTenantId : {};
+  const tenantId = typeof opts.tenantId === 'string' && opts.tenantId.trim() ? opts.tenantId.trim() : null;
+  const historyDir = typeof opts.historyDir === 'string' && opts.historyDir.trim() ? opts.historyDir.trim() : null;
+  return {
+    tenantId,
+    authEnabled: Boolean(opts.authEnabled),
+    historyDir
+  };
 }
 
 function historyPath(target, timestamp) {
@@ -21,12 +55,14 @@ function historyPath(target, timestamp) {
 }
 
 // ── Save ───────────────────────────────────────────────────────────────────────
-export function saveHistory(targets, results, risk, stacks = null) {
-  const dir = path.join(process.cwd(), HISTORY_DIR);
+export function saveHistory(targets, results, risk, stacks = null, optionsOrTenantId = {}) {
+  const { tenantId, historyDir } = normalizeHistoryOptions(optionsOrTenantId);
+  const dir = resolveHistoryDir(historyDir);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
   const timestamp = new Date().toISOString();
   const record    = {
+    ...(tenantId ? { tenantId } : {}),
     timestamp,
     targets,
     risk,
@@ -37,40 +73,55 @@ export function saveHistory(targets, results, risk, stacks = null) {
   // One file per unique target hostname group
   const key       = targets.map(safeHostname).join('_');
   const ts        = timestamp.replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
-  const filePath  = path.join(dir, `${ts}_${key}.json`);
+  let filePath    = path.join(dir, `${ts}_${key}.json`);
+  if (fs.existsSync(filePath)) {
+    const ms = timestamp.slice(20, 23).padEnd(3, '0');
+    filePath = path.join(dir, `${ts}-${ms}_${key}.json`);
+  }
 
   fs.writeFileSync(filePath, JSON.stringify(record, null, 2));
   return filePath;
 }
 
 // ── Load last scan for given targets ─────────────────────────────────────────
-export function loadLastHistory(targets) {
-  const dir = path.join(process.cwd(), HISTORY_DIR);
+export function loadLastHistory(targets, options = {}) {
+  const { tenantId, authEnabled, historyDir } = normalizeHistoryOptions(options);
+  if (authEnabled && !tenantId) return null;
+
+  const dir = resolveHistoryDir(historyDir);
   if (!fs.existsSync(dir)) return null;
 
   const key   = targets.map(safeHostname).join('_');
   const files = fs.readdirSync(dir)
-    .filter(f => f.endsWith(`_${key}.json`) && f.endsWith('.json'))
+    .filter(f => f.endsWith(`_${key}.json`) && f.endsWith('.json') && !NON_SCAN_HISTORY_FILES.has(f))
     .sort()
     .reverse();
 
-  if (!files.length) return null;
-
-  try {
-    const raw = fs.readFileSync(path.join(dir, files[0]), 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return null;
+  for (const file of files) {
+    try {
+      const raw = fs.readFileSync(path.join(dir, file), 'utf8');
+      const record = JSON.parse(raw);
+      if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+      if (authEnabled && (record.tenantId || 'default') !== tenantId) continue;
+      return record;
+    } catch {
+      // Try earlier file
+    }
   }
+  return null;
 }
 
 // ── List scan history (newest first) ─────────────────────────────────────────
-export function listHistory() {
-  const dir = path.join(process.cwd(), HISTORY_DIR);
+export function listHistory(options = {}) {
+  const { tenantId, authEnabled, historyDir } = normalizeHistoryOptions(options);
+  if (authEnabled && !tenantId) return [];
+
+  const dir = resolveHistoryDir(historyDir);
   if (!fs.existsSync(dir)) return [];
 
   try {
-    const files = fs.readdirSync(dir).filter(f => f.endsWith('.json'));
+    const files = fs.readdirSync(dir)
+      .filter(f => f.endsWith('.json') && !NON_SCAN_HISTORY_FILES.has(f));
     const list = [];
 
     for (const file of files) {
@@ -78,6 +129,9 @@ export function listHistory() {
         const filePath = path.join(dir, file);
         const raw = fs.readFileSync(filePath, 'utf8');
         const record = JSON.parse(raw);
+        if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+        if (authEnabled && (record.tenantId || 'default') !== tenantId) continue;
+
         const results = Array.isArray(record.results) ? record.results : [];
         const grouped = groupFindings(results);
 
@@ -87,6 +141,7 @@ export function listHistory() {
 
         list.push({
           id: file,
+          ...(authEnabled ? { tenantId: record.tenantId || 'default' } : {}),
           timestamp: record.timestamp || file.slice(0, 19).replace(/_/g, 'T'),
           targets: Array.isArray(record.targets) ? record.targets : [],
           risk: normalizedRisk,
@@ -113,12 +168,16 @@ export function listHistory() {
 }
 
 // ── Load scan history by ID ──────────────────────────────────────────────────
-export function loadHistoryById(id) {
-  if (typeof id !== 'string' || !/^[a-zA-Z0-9._-]+\.json$/.test(id)) {
+export function loadHistoryById(id, options = {}) {
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9._-]+\.json$/.test(id) || NON_SCAN_HISTORY_FILES.has(id)) {
+    return null;
+  }
+  const { tenantId, authEnabled, historyDir } = normalizeHistoryOptions(options);
+  if (authEnabled && !tenantId) {
     return null;
   }
 
-  const dir = path.join(process.cwd(), HISTORY_DIR);
+  const dir = resolveHistoryDir(historyDir);
   const resolvedDir = path.resolve(dir);
   const resolvedPath = path.resolve(dir, id);
 
@@ -133,7 +192,13 @@ export function loadHistoryById(id) {
   try {
     const raw = fs.readFileSync(resolvedPath, 'utf8');
     const record = JSON.parse(raw);
-    if (record && Array.isArray(record.results) && record.results.length > 0) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      return null;
+    }
+    if (authEnabled && (record.tenantId || 'default') !== tenantId) {
+      return null;
+    }
+    if (Array.isArray(record.results) && record.results.length > 0) {
       record.risk = calculateRisk(record.results);
     }
     return record;

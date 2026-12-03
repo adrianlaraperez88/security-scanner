@@ -9,7 +9,7 @@
  *  - Non-mutating finding confidence tier & score classification
  */
 
-const MAX_BODY_CHARS = 65536;
+const MAX_BODY_CHARS = 131072;
 const MAX_SIMILARITY_CHARS = 32768;
 const MAX_DETAIL_CHARS = 8192;
 const MIN_EVIDENCE_QUOTE_LEN = 8;
@@ -34,6 +34,7 @@ const PASSIVE_VERSION_CHECK_IDS = new Set([
   'cve-jdk-advisories',
   'cve-node-express',
   'cve-python-web',
+  'cve-django-2026',
   'cve-wordpress-ecosystem',
   'php-version',
   'server-disclosure',
@@ -300,7 +301,7 @@ function extractHeaderLines(trace) {
 function buildTraceCorpus(trace) {
   const headerLines = extractHeaderLines(trace);
   const rawBody = String(
-    trace.responseSnippet || trace.responseBody || trace.resBody || trace.text || ''
+    trace.responseBody || trace.resBody || trace.text || trace.responseSnippet || ''
   ).slice(0, MAX_BODY_CHARS);
   const rawCorpus = `${headerLines.map(h => h.line).join('\n')}\n${rawBody}`.slice(0, MAX_BODY_CHARS);
   return {
@@ -346,7 +347,7 @@ function pickVerbatimTraceSnippet(trace, headerLines, existingQuotes) {
   const existingNorm = new Set(existingQuotes.map(q => normalizeQuoteWhitespace(q)));
 
   const rawBody = String(
-    trace.responseSnippet || trace.responseBody || trace.resBody || trace.text || ''
+    trace.responseBody || trace.resBody || trace.text || trace.responseSnippet || ''
   ).slice(0, MAX_BODY_CHARS);
   const cleanBody = rawBody.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
   if (cleanBody.length >= MIN_EVIDENCE_QUOTE_LEN) {

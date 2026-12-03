@@ -7,6 +7,7 @@ const DEFAULT_SCANNER_ACCEPT_VALUES = new Set(['*/*', 'text/html,application/jso
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
 const MAX_TRACES_PER_CHECK = 200;
 const MAX_SNIPPET_LEN = 240;
+const MAX_TRACE_BODY_LEN = 131072;
 const MAX_BODY_PREVIEW = 512;
 const NON_HTTP_PROTOCOLS = new Set(['rtsp:', 'rtsps:', 'tcp:', 'udp:', 'ssh:', 'rdp:', 'smb:', 'vnc:', 'telnet:', 'ftp:', 'mqtt:']);
 
@@ -324,6 +325,7 @@ export function createTrackedFetch(baseFetch) {
           status: null,
           error: stripControlChars(err?.message || 'Request failed').slice(0, 160),
           responseSnippet: '',
+          responseBody: '',
           trafficId: null
         });
       }
@@ -332,6 +334,8 @@ export function createTrackedFetch(baseFetch) {
 
     if (traces.length < MAX_TRACES_PER_CHECK) {
       const text = typeof res?.text === 'string' ? res.text : '';
+      const rawWindow = text.length > MAX_TRACE_BODY_LEN ? text.trimStart().slice(0, MAX_TRACE_BODY_LEN + 256) : text;
+      const cleanText = stripControlChars(rawWindow);
       const reqUrl = normalizeHttpUrl(url) || stripControlChars(url);
       const finalUrl = normalizeHttpUrl(res?.finalUrl || res?.url) || reqUrl;
       traces.push({
@@ -342,7 +346,8 @@ export function createTrackedFetch(baseFetch) {
         headers: reqHeaders,
         bodyPreview,
         status: Number.isFinite(Number(res?.status)) ? Number(res.status) : null,
-        responseSnippet: stripControlChars(text).slice(0, MAX_SNIPPET_LEN),
+        responseSnippet: cleanText.slice(0, MAX_SNIPPET_LEN),
+        responseBody: cleanText.slice(0, MAX_TRACE_BODY_LEN),
         trafficId: res?.trafficId || null,
         ...(res?.resolvedIp ? { resolvedIp: stripControlChars(res.resolvedIp) } : {}),
         ...(res?.sourceIp ? { sourceIp: stripControlChars(res.sourceIp) } : {}),

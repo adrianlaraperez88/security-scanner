@@ -1,0 +1,38 @@
+id: exposed-env-file
+info:
+  name: Exposed Environment Variables File (.env)
+  author: secscan
+  severity: critical
+  description: Detects publicly exposed .env configuration files leaking application keys, database credentials, and API secrets.
+  remediation: Move .env files outside the web root, deny dotfile access in web server rules, and rotate all exposed secrets immediately.
+  reference:
+    - https://cwe.mitre.org/data/definitions/540.html
+  classification:
+    cwe-id: CWE-200
+    cvss-score: 9.1
+  tags: config,env,secrets,exposure
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.env"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        part: body
+        condition: or
+        words:
+          - "APP_KEY="
+          - "DB_PASSWORD="
+          - "SECRET_KEY="
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && len(body) > 0'
+      - type: word
+        part: body
+        negative: true
+        words:
+          - "<!doctype html"
+          - "<html"

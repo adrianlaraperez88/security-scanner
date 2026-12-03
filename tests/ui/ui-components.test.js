@@ -27,14 +27,19 @@ import {
   renderTargetSystemsUi,
   openLsrStudioDetailView,
   closeLsrStudioDetailView,
-  renderLsrInlineStepsSummary
+  renderLsrInlineStepsSummary,
+  updateActiveScanConfigSummary,
+  openSaveScanScheduleModal,
+  closeSaveScanScheduleModal
 } from '../../ui/app.js';
 import {
   renderCveCoveragePanel,
   buildCoverageQueryUrl,
   flattenAuditRows,
   filterCveRows,
-  parseCustomAdvisoriesInput
+  parseCustomAdvisoriesInput,
+  formatCveDbComparisonVerdictHtml,
+  MAX_CUSTOM_JSON_FILE_BYTES
 } from '../../ui/components/cve-coverage.js';
 import { buildAiFixHtml } from '../../ui/components/evidence-viewer.js';
 import {
@@ -994,7 +999,11 @@ describe('UI Components, Accessibility, CSP Hygiene & CVE Coverage (M5)', () => 
     assert.match(html, /id="btn-lsr-studio-open-visual-builder"/);
     assert.match(html, /id="btn-lsr-studio-save-detail"/);
     assert.match(html, /id="studio-sequence-name-input"/);
+    assert.match(html, /id="studio-saved-target-select"/);
     assert.match(html, /id="lsr-studio-inline-steps-list"/);
+    assert.match(html, /class="[^"]*unified-scan-options-bar"/);
+    assert.match(html, /id="agentic-goal-wrap"[^>]*class="[^"]*hidden"/);
+    assert.match(html, /<optgroup label="1-Click Scan Presets">/);
 
     const prevDocument = globalThis.document;
     const makeEl = (initialHidden = false) => ({
@@ -1063,6 +1072,382 @@ describe('UI Components, Accessibility, CSP Hygiene & CVE Coverage (M5)', () => 
       assert.match(getEl('lsr-studio-detail-mode-badge').textContent, /Add New Target/);
       renderLsrInlineStepsSummary();
       assert.match(getEl('lsr-studio-inline-steps-list').innerHTML, /No login steps recorded yet/);
+    } finally {
+      globalThis.document = prevDocument;
+    }
+  });
+
+  test('4-Step Guided Scan Stepper, Live Plain-English Summary Bar, Results Quick-Jump Bar & Login Studio Visual Guide', () => {
+    const html = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
+
+    for (const id of [
+      'scan-workflow-stepper',
+      'step-chip-target',
+      'step-chip-auth',
+      'step-chip-preset',
+      'step-chip-run',
+      'top-auth-plain-hint',
+      'active-scan-config-summary',
+      'summary-pill-target',
+      'summary-pill-system',
+      'summary-pill-auth',
+      'summary-pill-preset',
+      'active-scan-plain-explainer',
+      'results-quick-jump-bar',
+      'jump-count-menus',
+      'jump-count-sca',
+      'jump-count-findings',
+      'btn-results-verify-open-issues',
+      'btn-results-save-target-system',
+      'lsr-studio-how-it-works'
+    ]) {
+      assert.match(html, new RegExp(`id="${id}"`), `Expected id="${id}" in ui/index.html`);
+    }
+
+    const prevDocument = globalThis.document;
+    const makeEl = () => ({
+      classList: {
+        hidden: false,
+        completed: false,
+        add(c) { if (c === 'hidden') this.hidden = true; if (c === 'completed') this.completed = true; },
+        remove(c) { if (c === 'hidden') this.hidden = false; if (c === 'completed') this.completed = false; },
+        toggle(c, force) {
+          if (c === 'hidden') this.hidden = Boolean(force);
+          if (c === 'completed') this.completed = Boolean(force);
+        }
+      },
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      value: '',
+      placeholder: '',
+      checked: false,
+      dataset: {},
+      querySelectorAll: () => []
+    });
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl());
+      return elements.get(id);
+    };
+    globalThis.document = {
+      getElementById: getEl,
+      querySelectorAll: () => []
+    };
+
+    try {
+      getEl('target-url').value = 'https://fearlessbull.com/<script>alert(1)</script>';
+      getEl('adv-depth').value = '3';
+      getEl('opt-noise-profile').value = 'balanced';
+
+      updateActiveScanConfigSummary();
+
+      assert.match(getEl('summary-pill-target').textContent, /https:\/\/fearlessbull\.com\//);
+      assert.equal(getEl('step-chip-target').classList.completed, true);
+      assert.match(getEl('active-scan-plain-explainer').innerHTML, /Ready to scan/);
+      assert.equal(getEl('active-scan-plain-explainer').innerHTML.includes('<script>alert(1)</script>'), false);
+    } finally {
+      globalThis.document = prevDocument;
+    }
+  });
+
+  test('Save Scan & Schedule Modal (#save-scan-schedule-modal) & Dedicated Saved Scans Navigation Tab (#tab-saved-scans)', () => {
+    const html = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
+
+    for (const id of [
+      'tab-btn-saved-scans',
+      'saved-scans-tab-badge',
+      'tab-saved-scans',
+      'btn-open-save-scan-modal',
+      'save-scan-schedule-modal',
+      'save-scan-modal-summary',
+      'save-scan-modal-schedule-interval',
+      'save-scan-modal-schedule-mode',
+      'btn-save-and-run-target-system',
+      'btn-close-save-scan-modal'
+    ]) {
+      assert.match(html, new RegExp(`id="${id}"`), `Expected id="${id}" in ui/index.html`);
+    }
+
+    const prevDocument = globalThis.document;
+    const makeEl = (initialHidden = false) => ({
+      classList: {
+        hidden: initialHidden,
+        add(c) { if (c === 'hidden') this.hidden = true; },
+        remove(c) { if (c === 'hidden') this.hidden = false; },
+        toggle(c, force) { if (c === 'hidden') this.hidden = Boolean(force); }
+      },
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      value: '',
+      checked: false,
+      dataset: {},
+      focus: () => {},
+      querySelectorAll: () => []
+    });
+    const elements = new Map();
+    elements.set('save-scan-schedule-modal', makeEl(true));
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(false));
+      return elements.get(id);
+    };
+    globalThis.document = {
+      getElementById: getEl,
+      querySelectorAll: () => []
+    };
+
+    try {
+      // 1. Open Save Scan & Schedule Modal when #target-url has a URL
+      getEl('target-url').value = 'https://fearlessbull.com/portal?x=<script>alert(1)</script>';
+      getEl('target-system-name').value = '';
+      getEl('adv-depth').value = '3';
+      getEl('opt-noise-profile').value = 'balanced';
+
+      const opened = openSaveScanScheduleModal();
+      assert.equal(opened, true);
+      assert.equal(getEl('save-scan-schedule-modal').classList.hidden, false);
+      assert.equal(getEl('target-system-name').value, 'fearlessbull.com');
+      assert.match(getEl('save-scan-modal-summary').innerHTML, /fearlessbull\.com\/portal/);
+      assert.equal(getEl('save-scan-modal-summary').innerHTML.includes('<script>alert(1)</script>'), false);
+
+      // 2. Close Save Scan & Schedule Modal hides modal
+      closeSaveScanScheduleModal();
+      assert.equal(getEl('save-scan-schedule-modal').classList.hidden, true);
+
+      // 3. renderTargetSystemsUi updates #saved-scans-tab-badge with saved count
+      renderTargetSystemsUi([
+        {
+          id: 'ts_1',
+          name: 'FearlessBull Prod',
+          environment: 'production',
+          targetUrl: 'https://fearlessbull.com',
+          profile: 'smart'
+        },
+        {
+          id: 'ts_2',
+          name: 'BroadbandAdmin Prod',
+          environment: 'production',
+          targetUrl: 'https://satprocess.com/broadbandAdmin/index.php',
+          profile: 'smart'
+        }
+      ]);
+      assert.equal(getEl('saved-scans-tab-badge').textContent, '2');
+    } finally {
+      globalThis.document = prevDocument;
+    }
+  });
+
+  test('formatCveDbComparisonVerdictHtml renders neutral awaiting-check, all-covered, and missing-CVEs detected states with NEW IN DB badge, scaffold action & XSS escaping', () => {
+    // 1. Neutral awaiting-check state (null)
+    const neutralHtml = formatCveDbComparisonVerdictHtml(null, {
+      enabled: true,
+      interval: 'daily',
+      nextRunAt: '2026-11-27T00:00:00.000Z'
+    });
+    assert.match(neutralHtml, /cve-db-verdict-banner neutral/);
+    assert.match(neutralHtml, /Not Compared Yet/);
+    assert.match(neutralHtml, /Automated Cron: <strong>daily<\/strong>/);
+
+    // 2. All-covered state
+    const allCoveredHtml = formatCveDbComparisonVerdictHtml({
+      provider: 'osv',
+      hasMissingCves: false,
+      missingCount: 0,
+      totalCompared: 99,
+      coveredCount: 99,
+      coveragePercent: 100,
+      trigger: 'manual'
+    });
+    assert.match(allCoveredHtml, /cve-db-verdict-banner all-covered/);
+    assert.match(allCoveredHtml, /UP TO DATE — 0 Missing CVEs vs OSV/);
+    assert.match(allCoveredHtml, /100%<\/strong> coverage/);
+
+    // 3. Missing-CVEs detected state with NEW IN DB badge, scaffold button & XSS escaping
+    const missingHtml = formatCveDbComparisonVerdictHtml({
+      provider: 'osv',
+      hasMissingCves: true,
+      missingCount: 1,
+      newInExternalDbCount: 1,
+      totalOurCatalogCves: 99,
+      totalCompared: 100,
+      coveredCount: 99,
+      partialCount: 0,
+      trigger: 'cron',
+      missingCves: [
+        {
+          cveId: 'CVE-2099-12345',
+          title: 'Test <script>alert(1)</script>',
+          ecosystem: 'laravel',
+          severity: 'CRITICAL',
+          cvssScore: 9.8,
+          missingFromCatalog: true
+        }
+      ]
+    });
+    assert.match(missingHtml, /cve-db-verdict-banner has-missing/);
+    assert.match(missingHtml, /MISSING CVEs DETECTED: 1 Missing in OSV/);
+    assert.match(missingHtml, /NEW IN DB/);
+    assert.match(missingHtml, /data-cve-scaffold="CVE-2099-12345"/);
+    assert.match(missingHtml, /Test &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    assert.equal(missingHtml.includes('<script>alert(1)</script>'), false);
+  });
+
+  test('FINDING-8: cve-coverage.js binds explicit label/id/aria-label to custom JSON textarea and enforces 2 MiB file upload limit', async () => {
+    assert.equal(MAX_CUSTOM_JSON_FILE_BYTES, 2 * 1024 * 1024);
+
+    const makeMockNode = (tag = 'div', classNames = []) => {
+      const listeners = new Map();
+      const children = [];
+      const classSet = new Set(classNames);
+      const classList = {
+        add: (...cls) => cls.forEach(c => classSet.add(c)),
+        remove: (...cls) => cls.forEach(c => classSet.delete(c)),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (classSet.has(c)) classSet.delete(c);
+            else classSet.add(c);
+          } else if (force) {
+            classSet.add(c);
+          } else {
+            classSet.delete(c);
+          }
+        },
+        contains: c => classSet.has(c)
+      };
+      return {
+        tagName: tag.toUpperCase(),
+        type: '',
+        set className(val) {
+          classSet.clear();
+          String(val || '').split(/\s+/).filter(Boolean).forEach(c => classSet.add(c));
+        },
+        get className() {
+          return Array.from(classSet).join(' ');
+        },
+        classList,
+        textContent: '',
+        value: '',
+        files: [],
+        children,
+        set innerHTML(val) {
+          this._innerHTML = String(val);
+          children.length = 0;
+        },
+        get innerHTML() {
+          return this._innerHTML || '';
+        },
+        appendChild(child) {
+          children.push(child);
+          return child;
+        },
+        addEventListener(evt, fn) {
+          if (!listeners.has(evt)) listeners.set(evt, []);
+          listeners.get(evt).push(fn);
+        },
+        async dispatchEvent(evt) {
+          const handlers = listeners.get(evt) || [];
+          for (const fn of handlers) {
+            await fn({ target: this });
+          }
+        },
+        getAttribute() {
+          return '';
+        },
+        querySelectorAll: () => []
+      };
+    };
+
+    const roles = {
+      'cve-feedback': makeMockNode('div', ['feedback-banner', 'hidden']),
+      'cve-feed-status': makeMockNode('span'),
+      'cve-tech-input': makeMockNode('input'),
+      'cve-db-provider': makeMockNode('select'),
+      'cve-packages-input': makeMockNode('input'),
+      'cve-db-url-wrap': makeMockNode('label', ['hidden']),
+      'cve-db-url-input': makeMockNode('input'),
+      'cve-feed-toggle': makeMockNode('input'),
+      'cve-kpi-grid': makeMockNode('div'),
+      'cve-eco-grid': makeMockNode('div'),
+      'cve-tbody': makeMockNode('tbody'),
+      'cve-search-input': makeMockNode('input'),
+      'cve-custom-json': makeMockNode('textarea'),
+      'cve-file-input': makeMockNode('input'),
+      'cve-cron-provider': makeMockNode('select'),
+      'cve-cron-interval': makeMockNode('select'),
+      'cve-cron-status-pill': makeMockNode('span'),
+      'cve-verdict-pill': makeMockNode('span'),
+      'cve-db-verdict-container': makeMockNode('div'),
+      'cve-status-pills': makeMockNode('div')
+    };
+
+    const container = {
+      innerHTML: '',
+      querySelector(selector) {
+        const roleMatch = selector.match(/^\[data-role="([^"]+)"\]$/);
+        if (roleMatch) return roles[roleMatch[1]] || null;
+        return null;
+      },
+      querySelectorAll: () => []
+    };
+
+    const prevDocument = globalThis.document;
+    globalThis.document = {
+      createElement: tag => makeMockNode(tag)
+    };
+
+    try {
+      await renderCveCoveragePanel(container, {
+        initialData: {
+          summary: { totalAdvisories: 0, coveredCount: 0, partialCount: 0, missingCount: 0, kevMissing: 0, coveragePercent: 100 },
+          source: { feedStatus: 'offline', customAdvisoriesCount: 0 },
+          byEcosystem: {},
+          missing: [],
+          partial: [],
+          covered: []
+        }
+      });
+
+      // Verify explicit <label for="cve-custom-json-input">, id, aria-label, and zero inline styles/handlers
+      assert.match(container.innerHTML, /<label\s+for="cve-custom-json-input"[^>]*>Custom CVE Advisories JSON:<\/label>/);
+      assert.match(container.innerHTML, /<textarea[^>]*id="cve-custom-json-input"[^>]*data-role="cve-custom-json"/);
+      assert.match(container.innerHTML, /<textarea[^>]*aria-label="Custom CVE advisories JSON"/);
+      assert.equal(/\sstyle\s*=/i.test(container.innerHTML), false, 'Panel HTML must not contain inline style=');
+      assert.equal(/\son[a-z]+\s*=/i.test(container.innerHTML), false, 'Panel HTML must not contain inline on* handlers');
+
+      // Verify >2 MiB file is rejected BEFORE file.text() is called, resetting input & showing feedback
+      let textCalled = false;
+      roles['cve-custom-json'].value = '[]';
+      roles['cve-file-input'].value = 'C:\\fakepath\\huge.json';
+      roles['cve-file-input'].files = [
+        {
+          size: MAX_CUSTOM_JSON_FILE_BYTES + 1,
+          async text() {
+            textCalled = true;
+            return 'should not read';
+          }
+        }
+      ];
+
+      await roles['cve-file-input'].dispatchEvent('change');
+      assert.equal(textCalled, false, 'file.text() must NOT be called when file.size > 2 MiB');
+      assert.equal(roles['cve-file-input'].value, '');
+      assert.equal(roles['cve-custom-json'].value, '[]');
+      assert.equal(roles['cve-feedback'].classList.contains('hidden'), false);
+      assert.equal(roles['cve-feedback'].classList.contains('error'), true);
+      assert.equal(roles['cve-feedback'].children[0]?.textContent, 'Selected JSON file exceeds the 2 MB limit.');
+
+      // Verify <= 2 MiB file reads normally
+      roles['cve-file-input'].files = [
+        {
+          size: 32,
+          async text() {
+            return '[{"cveId":"CVE-2025-29927"}]';
+          }
+        }
+      ];
+      await roles['cve-file-input'].dispatchEvent('change');
+      assert.equal(roles['cve-custom-json'].value, '[{"cveId":"CVE-2025-29927"}]');
     } finally {
       globalThis.document = prevDocument;
     }

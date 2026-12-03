@@ -67,6 +67,9 @@ function printUsage() {
     '  --force-all               Run all security checks regardless of detected tech stack',
     '  --pc-local                Run deep local host PC security audit (ports, firewall, AV/EDR, unquoted services)',
     '  --oast                    Start local HMAC-tokenized OAST callback server for blind SSRF/XXE verification',
+    '  --oast-mode <mode>        OAST provider mode: local-http|local-dns-http|interactsh|remote-relay',
+    '  --oast-relay <url>        Remote OAST relay URL for interactsh/remote-relay mode',
+    '  --spa                     Run headless/fallback SPA crawler & DOM sink discovery',
     '  --templates <path>        Run declarative YAML/JSON CVE templates from file or directory',
     '  --json                    Save JSON report (or stdout JSON in --cve-audit / --doctor mode)',
     '  --html                    Save HTML report (dark-mode, self-contained)',
@@ -110,6 +113,22 @@ function printUsage() {
     '  --save-session <file>     Record and save the authenticated session (cookies/JWT/CSRF) to a JSON file',
     '  --load-session <file>     Load a previously recorded session JSON file for authenticated scanning',
     '  --record-session          Test login with --username & --password, print recorded session, and exit',
+    '',
+    'Code/SBOM, CI/CD Gate & Advisory Sync:',
+    '  --repo <path>             Scan local repository manifests & framework configs for dependencies/flags',
+    '  --sbom <file>             Parse CycloneDX JSON SBOM and correlate CVEs against DAST signals',
+    '  --baseline <file>         Baseline SecScan JSON report file for differential CI/CD comparison',
+    '  --fail-on-new <level>     Fail CI gate on new findings >= critical|high|medium|low|any|none',
+    '  --pr-comment [file]       Generate PR Markdown comment from baseline diff (optionally write to file)',
+    '  --sync-advisories [list]  Sync CVE advisory cache (.secscan-history/advisory-cache.json; default: osv,cisa-kev)',
+    '  --sync-issues <provider>  Reconcile findings with tracker: jira|linear|github (uses SECSCAN_TRACKER_* env)',
+    '  --dry-run                 Preview --sync-issues changes without mutating remote tickets',
+    '',
+    'Enterprise EASM, Executive Reporting & VPC Runner:',
+    '  --easm <domain>           Run passive CT subdomain discovery, asset inventory & drift snapshot diff',
+    '  --executive-report [file] Generate printable /web-standards HTML executive posture & SLA report',
+    '  --runner-agent <url>      Start outbound HMAC-signed VPC runner agent polling broker URL (uses SECSCAN_RUNNER_* env)',
+    '  --once                    Run a single VPC runner poll/execute cycle and exit',
     '',
     'Examples:',
     '  secscan --ui',
@@ -167,7 +186,22 @@ const cli = {
   listChecks       : false,
   pcLocal          : false,
   oast             : false,
+  oastMode         : null,
+  oastRelay        : null,
+  spa              : false,
   templates        : null,
+  repo             : null,
+  sbom             : null,
+  baseline         : null,
+  failOnNew        : null,
+  prComment        : false,
+  syncAdvisories   : null,
+  syncIssues       : null,
+  dryRun           : false,
+  easm             : null,
+  executiveReport  : null,
+  runnerAgent      : null,
+  once             : false,
   detect           : false,
   forceAll         : false,
   agent            : false,
@@ -290,7 +324,22 @@ for (let i = 0; i < args.length; i++) {
   else if (a === '--agent')       cli.agent      = true;
   else if (a === '--pc-local')    cli.pcLocal    = true;
   else if (a === '--oast')        cli.oast       = true;
+  else if (a === '--oast-mode')   cli.oastMode   = requireArgValue('--oast-mode');
+  else if (a === '--oast-relay')  cli.oastRelay  = requireArgValue('--oast-relay');
+  else if (a === '--spa')         cli.spa        = true;
   else if (a === '--templates')   cli.templates  = requireArgValue('--templates');
+  else if (a === '--repo')        cli.repo       = requireArgValue('--repo');
+  else if (a === '--sbom')        cli.sbom       = requireArgValue('--sbom');
+  else if (a === '--baseline')    cli.baseline   = requireArgValue('--baseline');
+  else if (a === '--fail-on-new') cli.failOnNew  = requireArgValue('--fail-on-new');
+  else if (a === '--pr-comment')  cli.prComment  = isOptionalFileArg(args[i + 1]) ? args[++i] : true;
+  else if (a === '--sync-advisories') cli.syncAdvisories = isOptionalFileArg(args[i + 1]) ? args[++i] : true;
+  else if (a === '--sync-issues') cli.syncIssues = requireArgValue('--sync-issues');
+  else if (a === '--dry-run')     cli.dryRun     = true;
+  else if (a === '--easm')        cli.easm       = requireArgValue('--easm');
+  else if (a === '--executive-report') cli.executiveReport = isOptionalFileArg(args[i + 1]) ? args[++i] : true;
+  else if (a === '--runner-agent') cli.runnerAgent = requireArgValue('--runner-agent');
+  else if (a === '--once')        cli.once       = true;
   else if (a === '--new-cve-lab') cli.newCveLab  = requireArgValue('--new-cve-lab');
   else if (a === '--list-checks') cli.listChecks = true;
   else if (a === '--cve-lab')     cli.cveLab     = isOptionalFileArg(args[i + 1]) ? args[++i] : 'all';
@@ -467,8 +516,23 @@ const options = {
   headers: Object.keys(cli.headers).length ? cli.headers : (config.headers ?? {}),
   allowPrivate: Boolean(cli.allowPrivate || config.allowPrivate),
   pcLocal: Boolean(cli.pcLocal || config.pcLocal),
-  oast: Boolean(cli.oast || config.oast),
+  oast: Boolean(cli.oast || config.oast || cli.oastMode || config.oastMode || cli.oastRelay || config.oastRelay),
+  oastMode: cli.oastMode ?? config.oastMode ?? null,
+  oastRelay: cli.oastRelay ?? config.oastRelay ?? null,
+  spa: Boolean(cli.spa || config.spa),
   templates: cli.templates ?? config.templates ?? null,
+  repo: cli.repo ?? config.repo ?? null,
+  sbom: cli.sbom ?? config.sbom ?? null,
+  baseline: cli.baseline ?? config.baseline ?? null,
+  failOnNew: cli.failOnNew ?? config.failOnNew ?? null,
+  prComment: cli.prComment || config.prComment || false,
+  syncAdvisories: cli.syncAdvisories ?? config.syncAdvisories ?? null,
+  syncIssues: cli.syncIssues ?? config.syncIssues ?? null,
+  dryRun: Boolean(cli.dryRun || config.dryRun),
+  easm: cli.easm ?? config.easm ?? null,
+  executiveReport: cli.executiveReport ?? config.executiveReport ?? null,
+  runnerAgent: cli.runnerAgent ?? config.runnerAgent ?? null,
+  once: Boolean(cli.once),
   cveLab: cli.cveLab ?? config.cveLab ?? null,
   cveLabMode: cli.cveLabMode ?? config.cveLabMode ?? 'emulated',
   cveAudit: Boolean(cli.cveAudit || (cli.cveDb && cli.targets.length === 0)),
@@ -517,6 +581,38 @@ if (options.loginType !== null && options.loginType !== undefined) {
     process.exit(1);
   }
   options.loginType = normLoginType;
+}
+
+const VALID_OAST_MODES = new Set(['local-http', 'local-dns-http', 'interactsh', 'remote-relay']);
+if (options.oastMode !== null && options.oastMode !== undefined) {
+  const normOastMode = String(options.oastMode).trim().toLowerCase();
+  if (!VALID_OAST_MODES.has(normOastMode)) {
+    console.error(`❌  Invalid --oast-mode "${options.oastMode}". Expected: local-http, local-dns-http, interactsh, or remote-relay`);
+    process.exit(1);
+  }
+  options.oastMode = normOastMode;
+} else if (options.oastRelay) {
+  options.oastMode = 'remote-relay';
+}
+
+const VALID_FAIL_ON_NEW = new Set(['critical', 'high', 'medium', 'low', 'any', 'none']);
+if (options.failOnNew !== null && options.failOnNew !== undefined) {
+  const normFailOnNew = String(options.failOnNew).trim().toLowerCase();
+  if (!VALID_FAIL_ON_NEW.has(normFailOnNew)) {
+    console.error(`❌  Invalid --fail-on-new "${options.failOnNew}". Expected: critical, high, medium, low, any, or none`);
+    process.exit(1);
+  }
+  options.failOnNew = normFailOnNew;
+}
+
+const VALID_ISSUE_PROVIDERS = new Set(['jira', 'linear', 'github']);
+if (options.syncIssues !== null && options.syncIssues !== undefined) {
+  const normSyncProvider = String(options.syncIssues).trim().toLowerCase();
+  if (!VALID_ISSUE_PROVIDERS.has(normSyncProvider)) {
+    console.error(`❌  Invalid --sync-issues provider "${options.syncIssues}". Expected: jira, linear, or github`);
+    process.exit(1);
+  }
+  options.syncIssues = normSyncProvider;
 }
 
 const PROFILE_DEVICE_CATEGORY_MAP = new Map([
@@ -878,6 +974,327 @@ if (cli.autorizeUrl) {
   }
 }
 
+async function runRepoSbomCorrelation({ repoPath = null, sbomPath = null, dastFindings = [], dastContext = null } = {}) {
+  const {
+    scanRepositoryDependencies,
+    parseCycloneDxSbom,
+    correlateCodeWithDast
+  } = await import('../core/repo-sbom-correlator.js');
+
+  const repoInventory = repoPath ? scanRepositoryDependencies(repoPath) : null;
+  const sbomInventory = sbomPath ? parseCycloneDxSbom(sbomPath) : null;
+  const combinedInventory = repoInventory && sbomInventory
+    ? { repo: repoInventory, sbom: sbomInventory }
+    : (repoInventory || sbomInventory);
+
+  const correlation = correlateCodeWithDast(
+    combinedInventory,
+    dastFindings,
+    dastContext ? { dastContext } : {}
+  );
+
+  return {
+    ...(repoInventory ? { repo: repoInventory } : {}),
+    ...(sbomInventory ? { sbom: sbomInventory } : {}),
+    ...correlation
+  };
+}
+
+function printRepoSbomSummary(correlResult) {
+  const s = correlResult.summary;
+  const ff = correlResult.inventorySummary?.featureFlags || {};
+  const enabledFlags = Object.entries(ff)
+    .filter(([k, v]) => v === true && k !== 'repoScanned')
+    .map(([k]) => k);
+  const bar = '─'.repeat(60);
+  console.log('\n📦 Code / SBOM & CVE Reachability Correlation');
+  console.log(bar);
+  console.log(`  Packages Analyzed  : ${s.totalPackages}`);
+  console.log(`  Matched CVEs       : ${s.matchedCves}`);
+  console.log(`  Reachable Confirmed: ${s.reachableConfirmed} | Installed Exposed: ${s.installedExposed} | Unverified: ${s.installedUnverifiedExposure} | Range: ${s.potentialRange}`);
+  if (enabledFlags.length > 0) {
+    console.log(`  Feature Flags      : ${enabledFlags.join(', ')}`);
+  }
+  for (const f of correlResult.findings.slice(0, 20)) {
+    console.log(`  • [${f.severity}] ${f.cveId} (${f.package}@${f.installedVersion || '*'}) -> ${f.reachabilityTier}`);
+  }
+  console.log(bar + '\n');
+}
+
+function loadScanRecordsFromHistory(historyDir, baselinePath = null, extraRecord = null) {
+  const NON_SCAN_FILES = new Set([
+    'advisory-cache.json',
+    'auth-sequences.json',
+    'system-variables.json',
+    'target-systems.json',
+    'cve-db-sync.json'
+  ]);
+  const records = [];
+  if (historyDir && fs.existsSync(historyDir)) {
+    const files = fs.readdirSync(historyDir)
+      .filter(f => f.endsWith('.json') && !NON_SCAN_FILES.has(f))
+      .sort();
+    for (const file of files) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(historyDir, file), 'utf8'));
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.results)) {
+          records.push(parsed);
+        }
+      } catch {}
+    }
+  }
+  if (baselinePath) {
+    const resolvedBase = path.resolve(baselinePath);
+    const raw = JSON.parse(fs.readFileSync(resolvedBase, 'utf8'));
+    const results = Array.isArray(raw)
+      ? raw
+      : (Array.isArray(raw?.results) ? raw.results : (Array.isArray(raw?.findings) ? raw.findings : []));
+    records.push({
+      timestamp: (!Array.isArray(raw) && raw?.generatedAt) || new Date().toISOString(),
+      targets: (!Array.isArray(raw) && Array.isArray(raw?.targets)) ? raw.targets : [],
+      results
+    });
+  }
+  if (extraRecord && typeof extraRecord === 'object' && Array.isArray(extraRecord.results)) {
+    records.push(extraRecord);
+  }
+  return records;
+}
+
+async function generateExecutiveReportOutput({ historyDir, baselinePath = null, extraRecord = null, outputPath = null, asJson = false } = {}) {
+  const { computeExecutiveMetrics, renderExecutiveHtmlReport } = await import('../core/executive-report.js');
+  const records = loadScanRecordsFromHistory(historyDir, baselinePath, extraRecord);
+  const metrics = computeExecutiveMetrics(records);
+  const html = renderExecutiveHtmlReport(metrics);
+
+  let savedHtmlPath = null;
+  if (typeof outputPath === 'string' && outputPath.trim()) {
+    savedHtmlPath = path.resolve(outputPath.trim());
+    fs.mkdirSync(path.dirname(savedHtmlPath), { recursive: true });
+    fs.writeFileSync(savedHtmlPath, html, 'utf8');
+  } else if (!asJson) {
+    savedHtmlPath = path.resolve(process.cwd(), 'executive-report.html');
+    fs.mkdirSync(path.dirname(savedHtmlPath), { recursive: true });
+    fs.writeFileSync(savedHtmlPath, html, 'utf8');
+  }
+
+  if (asJson) {
+    console.log(JSON.stringify(metrics, null, 2));
+  } else {
+    console.log(`\n📊 Executive Security Report generated → ${savedHtmlPath}`);
+    console.log(`   Scans: ${metrics.totalScans} | Grade: ${metrics.latestGrade} (Score ${metrics.latestRiskScore}) | Trend: ${metrics.riskTrend} | SLA Compliance: ${metrics.slaCompliancePct}%\n`);
+  }
+  return { metrics, savedHtmlPath };
+}
+
+function buildTrackerAdapterFromEnv(provider, allowPrivateFlag = false) {
+  const p = String(provider || '').trim().toLowerCase();
+  const baseUrlEnv = process.env.SECSCAN_TRACKER_URL || '';
+  const tokenEnv = process.env.SECSCAN_TRACKER_TOKEN || '';
+  const projectEnv = process.env.SECSCAN_TRACKER_PROJECT || '';
+
+  if (p === 'jira') {
+    return {
+      baseUrl: baseUrlEnv || process.env.JIRA_BASE_URL || '',
+      projectKey: projectEnv || process.env.JIRA_PROJECT_KEY || '',
+      email: process.env.SECSCAN_TRACKER_EMAIL || process.env.JIRA_EMAIL || '',
+      apiToken: tokenEnv || process.env.JIRA_API_TOKEN || '',
+      allowPrivate: Boolean(allowPrivateFlag)
+    };
+  }
+  if (p === 'linear') {
+    return {
+      apiUrl: baseUrlEnv || process.env.LINEAR_API_URL || 'https://api.linear.app/graphql',
+      teamId: process.env.SECSCAN_TRACKER_TEAM_ID || projectEnv || process.env.LINEAR_TEAM_ID || '',
+      apiKey: tokenEnv || process.env.LINEAR_API_KEY || '',
+      allowPrivate: Boolean(allowPrivateFlag)
+    };
+  }
+  const slashIdx = projectEnv.indexOf('/');
+  const fallbackOwner = slashIdx > 0 ? projectEnv.slice(0, slashIdx) : '';
+  const fallbackRepo = slashIdx > 0 ? projectEnv.slice(slashIdx + 1) : projectEnv;
+  return {
+    apiUrl: baseUrlEnv || process.env.GITHUB_API_URL || 'https://api.github.com',
+    owner: process.env.SECSCAN_TRACKER_OWNER || process.env.GITHUB_OWNER || fallbackOwner,
+    repo: process.env.SECSCAN_TRACKER_REPO || process.env.GITHUB_REPO || fallbackRepo,
+    token: tokenEnv || process.env.GITHUB_TOKEN || '',
+    allowPrivate: Boolean(allowPrivateFlag)
+  };
+}
+
+async function runCliIssueTrackerSync(provider, findingsInput, { scannedTargets = [], dryRun = false, allowPrivateFlag = false, asJson = false } = {}) {
+  const { createIssueTrackerAdapter, reconcileFindingsWithTracker } = await import('../core/issue-tracker.js');
+  const cfg = buildTrackerAdapterFromEnv(provider, allowPrivateFlag);
+  const adapter = createIssueTrackerAdapter(provider, cfg);
+  const syncRes = await reconcileFindingsWithTracker(adapter, findingsInput, {
+    scannedTargets,
+    dryRun: Boolean(dryRun)
+  });
+  if (asJson) {
+    console.log(JSON.stringify(syncRes, null, 2));
+  } else {
+    const s = syncRes.summary;
+    console.log(`\n🎫 Issue Tracker Sync (${s.provider}${s.dryRun ? ' [DRY-RUN]' : ''})`);
+    console.log(`   Created: ${s.createdCount} | Updated: ${s.updatedCount} | Closed: ${s.closedCount} | Unchanged: ${s.unchangedCount} | Errors: ${s.errorCount}\n`);
+  }
+  return syncRes;
+}
+
+function printSpaDiscoverySummary(spaReports) {
+  const list = Array.isArray(spaReports) ? spaReports : [spaReports];
+  const bar = '─'.repeat(60);
+  console.log('\n🕸️  SPA Browser / Bundle Discovery');
+  console.log(bar);
+  for (const r of list) {
+    console.log(`  Target          : ${r.target} (backend: ${r.backend})`);
+    console.log(`  Pages / Routes  : ${r.pages?.length ?? 0} page(s), ${r.routes?.length ?? 0} route(s)`);
+    if (Array.isArray(r.routes) && r.routes.length > 0) {
+      console.log(`    ↳ Routes      : ${r.routes.slice(0, 10).map(rt => rt.path || rt.url).join(', ')}`);
+    }
+    console.log(`  API Endpoints   : ${r.apiEndpoints?.length ?? 0}`);
+    if (Array.isArray(r.apiEndpoints) && r.apiEndpoints.length > 0) {
+      console.log(`    ↳ Endpoints   : ${r.apiEndpoints.slice(0, 10).map(ep => `${ep.method} ${ep.path || ep.url}`).join(', ')}`);
+    }
+    console.log(`  GraphQL Ops     : ${r.graphqlOperations?.length ?? 0}`);
+    if (Array.isArray(r.graphqlOperations) && r.graphqlOperations.length > 0) {
+      console.log(`    ↳ Operations  : ${r.graphqlOperations.slice(0, 10).map(op => `${op.operationType} ${op.operationName}`).join(', ')}`);
+    }
+    console.log(`  DOM Findings    : ${r.domFindings?.length ?? 0}`);
+    for (const df of (r.domFindings || []).slice(0, 10)) {
+      console.log(`    ↳ [${df.sourceType}] ${df.sink}: ${df.valuePreview}`);
+    }
+  }
+  console.log(bar + '\n');
+}
+
+// ── Advisory Feed Sync (--sync-advisories [providers]) ─────────────────────
+if (options.syncAdvisories) {
+  try {
+    const { syncAdvisoryFeeds } = await import('../core/cve-feed-sync.js');
+    const providers = typeof options.syncAdvisories === 'string'
+      ? options.syncAdvisories.split(',').map(s => s.trim()).filter(Boolean)
+      : ['osv', 'cisa-kev'];
+    const result = await syncAdvisoryFeeds({
+      providers: providers.length ? providers : ['osv', 'cisa-kev'],
+      historyDir: path.resolve(process.cwd(), '.secscan-history'),
+      allowPrivate,
+      continueOnError: true
+    });
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`\n🔄 Advisory Feed Sync → ${result.cachePath}`);
+      console.log(`   Synced ${result.advisories.length} batch advisories (${result.totalCached} total cached)`);
+      for (const p of result.providers) {
+        console.log(`   - ${p.provider}: ${p.status} (${p.count})${p.error ? ` — ${p.error}` : ''}`);
+      }
+      console.log('');
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error(`❌  Advisory feed sync failed: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+// ── External Attack Surface Management (--easm <domain>) ───────────────────
+if (options.easm) {
+  try {
+    const {
+      validateRootDomain,
+      discoverSubdomainsViaCt,
+      buildAssetInventory,
+      diffAssetInventories,
+      saveEasmSnapshot,
+      loadLatestEasmSnapshot
+    } = await import('../core/easm-monitor.js');
+    const domain = validateRootDomain(options.easm);
+    const baseline = loadLatestEasmSnapshot(domain);
+    const ctResult = await discoverSubdomainsViaCt(domain, { allowPrivate });
+    const inventory = await buildAssetInventory(domain, { subdomains: ctResult.subdomains });
+    const drift = diffAssetInventories(inventory, baseline);
+    const snapshotPath = saveEasmSnapshot(inventory);
+    const payload = { domain, snapshotPath, ct: ctResult, inventory, diff: drift };
+    if (options.json) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(`\n🌐 EASM Surface Monitor: ${domain}`);
+      console.log(`   Assets: ${inventory.summary.totalAssets} total (${inventory.summary.aliveCount} live, ${inventory.summary.danglingCount} dangling)`);
+      console.log(`   Drift : ${drift.hasDrift ? 'YES' : 'NO'} | Added: ${drift.addedAssets.length} | Removed: ${drift.removedAssets.length} | New Ports: ${drift.newExposedPorts.length} | Alerts: ${drift.alerts.length}`);
+      console.log(`   Saved : ${snapshotPath}\n`);
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error(`❌  EASM monitor failed: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+// ── Outbound VPC Runner Agent (--runner-agent <brokerUrl>) ─────────────────
+if (options.runnerAgent) {
+  try {
+    const { VpcRunnerAgent } = await import('../core/runner-agent.js');
+    const runnerId = process.env.SECSCAN_RUNNER_ID;
+    const runnerSecret = process.env.SECSCAN_RUNNER_SECRET;
+    if (!runnerId || !runnerSecret) {
+      console.error('❌  --runner-agent requires SECSCAN_RUNNER_ID and SECSCAN_RUNNER_SECRET environment variables.');
+      process.exit(1);
+    }
+    const agent = new VpcRunnerAgent({
+      runnerId,
+      secret: runnerSecret,
+      brokerUrl: options.runnerAgent,
+      allowPrivate,
+      executeScan: async (job) => {
+        const { runScanner } = await import('../scan.js');
+        return runScanner({
+          targets: [job.target],
+          profile: job.profile || 'smart',
+          checks: Array.isArray(job.checks) && job.checks.length > 0 ? job.checks : null,
+          allowPrivate: Boolean(job.allowPrivate || allowPrivate),
+          noHistory: true,
+          silent: true,
+          setExitCode: false,
+          returnFull: true
+        });
+      }
+    });
+
+    if (options.once) {
+      const outcome = await agent.runOnce();
+      if (options.json) {
+        console.log(JSON.stringify(outcome, null, 2));
+      } else {
+        console.log(`\n🤖 VPC Runner Agent (${agent.runnerId}) --once → ${outcome.status}${outcome.jobId ? ` (${outcome.jobId})` : ''}\n`);
+      }
+      process.exit(outcome.status === 'failed' ? 1 : 0);
+    }
+
+    let stopping = false;
+    const stopHandler = () => { stopping = true; };
+    process.once('SIGINT', stopHandler);
+    process.once('SIGTERM', stopHandler);
+    console.log(`🤖 VPC Runner Agent (${agent.runnerId}) polling ${agent.brokerUrl}...`);
+    while (!stopping) {
+      try {
+        const outcome = await agent.runOnce();
+        if (outcome.status !== 'idle') {
+          console.log(`   Job ${outcome.jobId}: ${outcome.status}`);
+        }
+      } catch (pollErr) {
+        console.error(`⚠️  Runner poll error: ${pollErr.message}`);
+      }
+      if (!stopping) {
+        await new Promise(resolve => setTimeout(resolve, 5000));
+      }
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error(`❌  VPC Runner Agent failed: ${err.message}`);
+    process.exit(1);
+  }
+}
+
 if (options.ui) {
   const { startServer } = await import('../core/server.js');
   const normalizedScopeRules = options.scopeRules?.length
@@ -995,6 +1412,91 @@ if (options.ui) {
       }
     } else if (loadedSession?.targetUrl) {
       options.targets = [loadedSession.targetUrl];
+    }
+  }
+
+  // ── Standalone no-target modes (--repo/--sbom, --executive-report, --sync-issues) ──
+  if (!options.targets.length && (options.repo || options.sbom)) {
+    try {
+      const correlResult = await runRepoSbomCorrelation({
+        repoPath: options.repo,
+        sbomPath: options.sbom
+      });
+      if (options.json) {
+        console.log(JSON.stringify(correlResult, null, 2));
+      } else {
+        printRepoSbomSummary(correlResult);
+      }
+      if (options.baseline && options.failOnNew) {
+        const { diffScanAgainstBaseline, evaluateCiGate, formatPrCommentMarkdown } = await import('../core/ci-gate.js');
+        const synthFindings = correlResult.findings.map(f => ({
+          checkId: 'repo-sbom-correlator',
+          name: f.title || f.cveId,
+          cveIds: [f.cveId],
+          severity: f.severity,
+          status: f.reachabilityTier === 'POTENTIAL_RANGE' ? 'SUSPICIOUS' : 'VULNERABLE',
+          target: f.sourceFile || 'repository'
+        }));
+        const diff = diffScanAgainstBaseline(synthFindings, options.baseline);
+        const gate = evaluateCiGate(diff, { failOnNew: options.failOnNew });
+        if (options.prComment) {
+          const md = formatPrCommentMarkdown(diff, gate);
+          if (typeof options.prComment === 'string' && options.prComment.trim()) {
+            fs.writeFileSync(path.resolve(options.prComment.trim()), md, 'utf8');
+          } else if (!options.json) {
+            console.log(md);
+          }
+        }
+        process.exit(gate.exitCode);
+      }
+      process.exit(0);
+    } catch (err) {
+      console.error(`❌  Code/SBOM correlation failed: ${err.message}`);
+      process.exit(1);
+    }
+  }
+
+  if (!options.targets.length && options.executiveReport) {
+    try {
+      await generateExecutiveReportOutput({
+        historyDir: path.resolve(process.cwd(), '.secscan-history'),
+        baselinePath: options.baseline,
+        outputPath: options.executiveReport,
+        asJson: Boolean(options.json)
+      });
+      process.exit(0);
+    } catch (err) {
+      console.error(`❌  Executive report generation failed: ${err.message}`);
+      process.exit(1);
+    }
+  }
+
+  if (!options.targets.length && options.syncIssues) {
+    try {
+      const historyDir = path.resolve(process.cwd(), '.secscan-history');
+      let findingsInput = null;
+      if (options.baseline) {
+        const { loadBaselineReport } = await import('../core/ci-gate.js');
+        findingsInput = loadBaselineReport(options.baseline).findings;
+      } else {
+        const records = loadScanRecordsFromHistory(historyDir);
+        if (records.length > 0) {
+          findingsInput = records[records.length - 1];
+        }
+      }
+      if (!findingsInput) {
+        console.error('❌  --sync-issues without target URLs requires --baseline <file> or existing scan history in .secscan-history/.');
+        process.exit(1);
+      }
+      const syncRes = await runCliIssueTrackerSync(options.syncIssues, findingsInput, {
+        dryRun: options.dryRun,
+        allowPrivateFlag: allowPrivate,
+        asJson: Boolean(options.json)
+      });
+      process.exit(syncRes.errors.length > 0 ? 1 : 0);
+    } catch (err) {
+      console.error(`❌  Issue tracker sync failed: ${err.message}`);
+      process.exit(1);
     }
   }
 
@@ -1191,6 +1693,98 @@ if (options.ui) {
         console.error(`❌  Session recording failed: ${err.message}`);
       }
       process.exit(1);
+    }
+  }
+
+  async function createCliSpaContext(scanOpts, allowPrivateFlag) {
+    const [{ crawlSpaWithBrowser }, { TargetPinStore }, { createGovernedFetch }] = await Promise.all([
+      import('../core/spa-crawler.js'),
+      import('../core/guard.js'),
+      import('../core/fetch.js'),
+    ]);
+    const customHeaders = scanOpts.headers && typeof scanOpts.headers === 'object' ? scanOpts.headers : {};
+    const authHeaders = scanOpts.auth ? { Authorization: scanOpts.auth } : {};
+    const headers = { ...customHeaders, ...authHeaders };
+    const normalizedScopeRules = scanOpts.scopeRules?.length
+      ? (await loadNormalizeScopeRules())(scanOpts.scopeRules)
+      : [];
+    const targetPinStore = new TargetPinStore({ allowPrivate: allowPrivateFlag });
+    const governedFetch = createGovernedFetch({
+      ...(normalizedScopeRules.length ? { scopeRules: normalizedScopeRules } : {}),
+      ...(scanOpts.sourceIp ? { sourceIp: scanOpts.sourceIp } : {}),
+      ...(scanOpts.sourceIpMap ? { sourceIpMap: scanOpts.sourceIpMap } : {}),
+      enforceDnsValidation: !allowPrivateFlag,
+      allowPrivate: allowPrivateFlag,
+      targetPinStore,
+      retries: 2,
+      timeout: scanOpts.timeout || 10000
+    });
+    const spaFetch = (url, opts = {}, ...rest) => governedFetch(url, {
+      ...opts,
+      headers: { ...headers, ...(opts?.headers || {}) }
+    }, ...rest);
+    spaFetch.governance = governedFetch.governance;
+    spaFetch.tlsAlpnProbe = governedFetch.tlsAlpnProbe;
+    spaFetch.targetPinStore = governedFetch.targetPinStore;
+    spaFetch.resolveCache = governedFetch.resolveCache;
+    spaFetch.sourceIp = governedFetch.sourceIp;
+    spaFetch.sourceIpMap = governedFetch.sourceIpMap;
+    spaFetch.hasCustomFetcher = governedFetch.hasCustomFetcher;
+
+    return {
+      crawlSpaWithBrowser,
+      governedFetch,
+      crawlerOptions: {
+        maxDepth: scanOpts.maxDepth ?? 3,
+        allowPrivate: allowPrivateFlag,
+        enforceDnsValidation: !allowPrivateFlag,
+        scopeRules: normalizedScopeRules,
+        targetPinStore,
+        ...(scanOpts.sourceIp ? { sourceIp: scanOpts.sourceIp } : {}),
+        ...(scanOpts.sourceIpMap ? { sourceIpMap: scanOpts.sourceIpMap } : {}),
+        governedFetch: spaFetch,
+        headers
+      }
+    };
+  }
+
+  // ── Standalone SPA Crawler Mode (--spa without --scan/--checks/--detect/etc.) ──
+  const isStandaloneSpa = Boolean(
+    options.spa &&
+    !options.scan &&
+    !(options.checks && options.checks.length > 0) &&
+    !options.detect &&
+    !options.recordSession &&
+    !options.baseline &&
+    !options.failOnNew &&
+    !options.prComment &&
+    !options.repo &&
+    !options.sbom &&
+    !options.syncIssues &&
+    !options.executiveReport
+  );
+  if (isStandaloneSpa) {
+    const { crawlSpaWithBrowser, governedFetch, crawlerOptions } = await createCliSpaContext(options, allowPrivate);
+
+    try {
+      const spaReports = [];
+      for (const target of validation.targets) {
+        const spaRes = await crawlSpaWithBrowser(target, crawlerOptions);
+        spaReports.push(spaRes);
+      }
+      if (options.json) {
+        console.log(JSON.stringify(spaReports.length === 1 ? spaReports[0] : { targets: spaReports }, null, 2));
+      } else {
+        printSpaDiscoverySummary(spaReports);
+      }
+      process.exit(0);
+    } catch (err) {
+      console.error(`❌  SPA discovery failed: ${err.message}`);
+      process.exit(1);
+    } finally {
+      try {
+        governedFetch.destroyAgents?.();
+      } catch {}
     }
   }
 
@@ -1457,30 +2051,169 @@ if (options.ui) {
       import('../scan.js'),
       buildCliAuthManager(validation.targets[0], options, loadedSession),
     ]);
-    await runScanner({
-      ...options,
-      targets: validation.targets,
-      allowPrivate,
-      deviceMode,
-      deviceCategory: options.deviceCategory,
-      oast: Boolean(options.oast),
-      ...(options.templates ? { templates: options.templates } : {}),
-      ...(authMgr ? { authSession: authMgr } : {})
-    })
-      .then(() => {
-        if (authMgr) {
-          if (options.saveSession) {
-            const savedPath = saveRecordedSessionFile(options.saveSession, authMgr);
-            console.log(`💾  Session saved     → ${savedPath}`);
+
+    let managedOast = null;
+    if (options.oastMode || options.oastRelay) {
+      const { OastProviderManager } = await import('../core/oast-server.js');
+      managedOast = new OastProviderManager({
+        mode: options.oastMode || 'remote-relay',
+        ...(options.oastRelay ? { relayUrl: options.oastRelay } : {}),
+        ...(process.env.SECSCAN_OAST_TOKEN ? { bearerToken: process.env.SECSCAN_OAST_TOKEN } : {}),
+        allowPrivate
+      });
+      await managedOast.start();
+    }
+
+    const needsFullScanOutput = Boolean(
+      options.repo ||
+      options.sbom ||
+      options.baseline ||
+      options.failOnNew ||
+      options.prComment ||
+      options.syncIssues ||
+      options.executiveReport ||
+      options.spa
+    );
+    const hasCiGate = Boolean(options.baseline || options.failOnNew || options.prComment);
+
+    try {
+      const spaReports = [];
+      if (options.spa) {
+        const { crawlSpaWithBrowser, governedFetch, crawlerOptions } = await createCliSpaContext(options, allowPrivate);
+        try {
+          for (const target of validation.targets) {
+            try {
+              const spaRes = await crawlSpaWithBrowser(target, crawlerOptions);
+              spaReports.push(spaRes);
+            } catch {}
           }
-          if (options.recordSession) {
-            printRecordedSessionDetails(authMgr.getRecordedSession({ includeSecrets: false }));
+          if (spaReports.length > 0 && !options.json) {
+            printSpaDiscoverySummary(spaReports);
+          }
+        } finally {
+          try {
+            governedFetch.destroyAgents?.();
+          } catch {}
+        }
+      }
+
+      const scanOutput = await runScanner({
+        ...options,
+        targets: validation.targets,
+        allowPrivate,
+        deviceMode,
+        deviceCategory: options.deviceCategory,
+        oast: Boolean(options.oast || managedOast),
+        ...(managedOast ? { oastServer: managedOast } : {}),
+        ...(options.templates ? { templates: options.templates } : {}),
+        ...(authMgr ? { authSession: authMgr } : {}),
+        ...(needsFullScanOutput ? { returnFull: true } : {}),
+        ...(hasCiGate ? { setExitCode: false } : {})
+      });
+
+      if (authMgr) {
+        if (options.saveSession) {
+          const savedPath = saveRecordedSessionFile(options.saveSession, authMgr);
+          console.log(`💾  Session saved     → ${savedPath}`);
+        }
+        if (options.recordSession) {
+          printRecordedSessionDetails(authMgr.getRecordedSession({ includeSecrets: false }));
+        }
+      }
+
+      if (options.repo || options.sbom) {
+        const dastFindings = Array.isArray(scanOutput?.results) ? scanOutput.results : (Array.isArray(scanOutput) ? scanOutput : []);
+        const detectedStacks = [];
+        if (scanOutput?.stacks && typeof scanOutput.stacks === 'object') {
+          for (const fp of Object.values(scanOutput.stacks)) {
+            if (fp?.primary && fp.primary !== 'unknown') detectedStacks.push(fp.primary);
+            if (Array.isArray(fp?.detectedTags)) detectedStacks.push(...fp.detectedTags);
           }
         }
-      })
-      .catch(e => {
-        console.error('Fatal:', e.message);
-        process.exitCode = 1;
-      });
+        const discoveredRoutes = [
+          ...(Array.isArray(scanOutput?.discoveredPages) ? scanOutput.discoveredPages : []),
+          ...spaReports.flatMap(r => (r.routes || []).map(rt => rt.url || rt.path).filter(Boolean)),
+          ...spaReports.flatMap(r => (r.apiEndpoints || []).map(ep => ep.url || ep.path).filter(Boolean))
+        ];
+        const correlResult = await runRepoSbomCorrelation({
+          repoPath: options.repo,
+          sbomPath: options.sbom,
+          dastFindings,
+          dastContext: {
+            target: validation.targets[0],
+            detectedStacks,
+            discoveredRoutes
+          }
+        });
+        if (options.json) {
+          console.log(JSON.stringify(correlResult, null, 2));
+        } else {
+          printRepoSbomSummary(correlResult);
+        }
+      }
+
+      if (hasCiGate) {
+        const {
+          diffScanAgainstBaseline,
+          evaluateCiGate,
+          formatPrCommentMarkdown
+        } = await import('../core/ci-gate.js');
+        const currentFindings = Array.isArray(scanOutput?.results) ? scanOutput.results : (Array.isArray(scanOutput) ? scanOutput : []);
+        const diff = diffScanAgainstBaseline(currentFindings, options.baseline || []);
+        const gate = evaluateCiGate(diff, {
+          failOnNew: options.failOnNew || 'high'
+        });
+        const md = formatPrCommentMarkdown(diff, gate);
+        if (typeof options.prComment === 'string' && options.prComment.trim()) {
+          const prPath = path.resolve(options.prComment.trim());
+          fs.mkdirSync(path.dirname(prPath), { recursive: true });
+          fs.writeFileSync(prPath, md, 'utf8');
+          console.log(`📝  PR comment saved  → ${prPath}`);
+        } else if (options.prComment === true) {
+          console.log(`\n${md}\n`);
+        } else {
+          console.log(`\n🚦  CI Gate (${gate.passed ? 'PASSED' : 'FAILED'}): ${gate.reason}`);
+        }
+        process.exitCode = gate.exitCode;
+      }
+
+      if (options.syncIssues) {
+        const currentFindings = Array.isArray(scanOutput?.results) ? scanOutput.results : (Array.isArray(scanOutput) ? scanOutput : []);
+        const syncRes = await runCliIssueTrackerSync(options.syncIssues, currentFindings, {
+          scannedTargets: validation.targets,
+          dryRun: options.dryRun,
+          allowPrivateFlag: allowPrivate,
+          asJson: Boolean(options.json)
+        });
+        if (syncRes.errors.length > 0 && !process.exitCode) {
+          process.exitCode = 1;
+        }
+      }
+
+      if (options.executiveReport) {
+        const currentFindings = Array.isArray(scanOutput?.results) ? scanOutput.results : (Array.isArray(scanOutput) ? scanOutput : []);
+        await generateExecutiveReportOutput({
+          historyDir: path.resolve(process.cwd(), '.secscan-history'),
+          baselinePath: options.baseline,
+          extraRecord: options.noHistory ? {
+            timestamp: new Date().toISOString(),
+            targets: validation.targets,
+            results: currentFindings,
+            ...(scanOutput?.stacks ? { stacks: scanOutput.stacks } : {})
+          } : null,
+          outputPath: options.executiveReport,
+          asJson: Boolean(options.json)
+        });
+      }
+    } catch (e) {
+      console.error('Fatal:', e.message);
+      process.exitCode = 1;
+    } finally {
+      if (managedOast) {
+        try {
+          await managedOast.stop();
+        } catch {}
+      }
+    }
   }
 }

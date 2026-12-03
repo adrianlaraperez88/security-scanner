@@ -272,9 +272,56 @@ const STATUS_404_VALID_CHECK_IDS = new Set([
   'microsoft iis 8.3 shortname (~1) enumeration & asp.net diagnostic exposure'
 ]);
 
+function getFindingPathname(finding) {
+  if (typeof finding?.path === 'string' && finding.path.trim()) {
+    return finding.path.trim();
+  }
+  const rawUrl = finding?.reproduction?.url || finding?.url;
+  if (typeof rawUrl === 'string' && rawUrl.trim()) {
+    try {
+      return new URL(rawUrl).pathname || '/';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+const BARE_HTTP_HEADER_QUOTE_RE = /^(?:x-django-version|server|x-powered-by|via|x-asgi-server|x-[a-z0-9-]+)\s*:|^django\/\d/i;
+
 function isDjangoDebug404Finding(finding) {
-  const hay = `${finding?.name || ''} ${finding?.detail || ''} ${(finding?.evidenceQuotes || []).join(' ')}`.toLowerCase();
-  return hay.includes('using the urlconf defined in') || hay.includes('django debug mode');
+  if (!finding || typeof finding !== 'object') return false;
+  const quotes = Array.isArray(finding.evidenceQuotes) ? finding.evidenceQuotes : [];
+  const hay = `${finding.name || ''} ${finding.detail || ''} ${finding.preview || ''} ${finding.matchedSignal || ''} ${quotes.join(' ')}`.toLowerCase();
+  if (hay.includes('using the urlconf defined in')) return true;
+  if (/<th[^>]{0,120}>\s{0,16}django version:\s{0,16}<\/th>/i.test(hay)) return true;
+  if (
+    hay.includes("you're seeing this error because you have") ||
+    hay.includes('you&#x27;re seeing this error because you have') ||
+    hay.includes('you&#39;re seeing this error because you have') ||
+    hay.includes('you&apos;re seeing this error because you have')
+  ) {
+    return true;
+  }
+  if (hay.includes('django debug mode')) {
+    const findingPath = getFindingPathname(finding);
+    if (findingPath && findingPath !== '/') {
+      if (quotes.length > 0 && quotes.every(q => isFrameworkRouteErrorText(String(q || '')))) {
+        return false;
+      }
+      if (quotes.length > 0 && quotes.some(q => BARE_HTTP_HEADER_QUOTE_RE.test(String(q || '').trim()))) {
+        return false;
+      }
+      if (quotes.length === 0 && finding.preview) {
+        const previewStr = String(finding.preview).trim();
+        if (isFrameworkRouteErrorText(previewStr) || BARE_HTTP_HEADER_QUOTE_RE.test(previewStr)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 function sameEndpointPathname(urlA, urlB) {
@@ -450,7 +497,7 @@ export function verifyFindingBeforeReport(finding, options = {}) {
       if ((!isStatus404ValidCheck && st === 404) || st === 405 || st === 410) {
         return downgradeToSafe(`Triggering request returned HTTP ${st}`);
       }
-      if (isFrameworkRouteErrorText(triggerTrace.responseSnippet || '')) {
+      if (isFrameworkRouteErrorText(triggerTrace.responseBody || triggerTrace.responseSnippet || '')) {
         return downgradeToSafe('Triggering request returned framework route-not-found payload');
       }
       if (
@@ -466,7 +513,7 @@ export function verifyFindingBeforeReport(finding, options = {}) {
       const allDeadOrNotFound = endpointTraces.every(t => {
         const st = Number(t.status);
         if ((!isStatus404ValidCheck && st === 404) || st === 405 || st === 410) return true;
-        if (isFrameworkRouteErrorText(t.responseSnippet || '')) return true;
+        if (isFrameworkRouteErrorText(t.responseBody || t.responseSnippet || '')) return true;
         if (
           !isRedirectCheck &&
           t.redirected &&

@@ -1,0 +1,41 @@
+id: swagger-openapi-exposure
+info:
+  name: Public Swagger / OpenAPI Specification Exposure
+  author: secscan
+  severity: medium
+  description: Detects publicly exposed /openapi.json or /swagger.json API specification documents detailing backend routes and request schemas.
+  remediation: Restrict access to OpenAPI/Swagger specification endpoints in production to authenticated or internal network consumers.
+  reference:
+    - https://owasp.org/API-Security/editions/2023/en/0xa9-improper-inventory-management/
+  classification:
+    cwe-id: CWE-200
+    cvss-score: 5.3
+  tags: swagger,openapi,api,exposure
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/openapi.json"
+      - "{{BaseURL}}/swagger.json"
+    headers:
+      Accept: application/json
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '"openapi"'
+          - '"swagger"'
+      - type: word
+        part: body
+        words:
+          - '"paths"'
+      - type: word
+        part: body
+        negative: true
+        words:
+          - "<!doctype html"
+          - "<html"

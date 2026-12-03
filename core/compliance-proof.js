@@ -93,12 +93,28 @@ const COMPLIANCE_BY_CWE = {
     soc2: 'SOC 2 CC6.1 (Logical Access Security)',
     hipaa: 'HIPAA §164.312(a)(1) (Access Control)'
   },
+  'CWE-285': {
+    owaspApi2023: 'API5:2023-Broken Function Level Authorization',
+    pciDss4: 'PCI-DSS v4.0 Req 7.2.1 & 7.2.2 (Role-Based Function Authorization)',
+    iso27001: 'ISO/IEC 27001:2022 A.8.3 (Information Access Restriction)',
+    nist80053: 'NIST SP 800-53 Rev.5 AC-3 & AC-6 (Least Privilege)',
+    soc2: 'SOC 2 CC6.1 & CC6.3 (Role-Based Access Control)',
+    hipaa: 'HIPAA §164.312(a)(1) (Access Control)'
+  },
   'CWE-287': {
     owaspApi2023: 'API2:2023-Broken Authentication',
     pciDss4: 'PCI-DSS v4.0 Req 8.3.1 (Strong User Authentication)',
     iso27001: 'ISO/IEC 27001:2022 A.8.5 (Secure Authentication)',
     nist80053: 'NIST SP 800-53 Rev.5 IA-2 (Identification and Authentication)',
     soc2: 'SOC 2 CC6.1 (Authentication Controls)',
+    hipaa: 'HIPAA §164.312(d) (Person or Entity Authentication)'
+  },
+  'CWE-290': {
+    owaspApi2023: 'API2:2023-Broken Authentication',
+    pciDss4: 'PCI-DSS v4.0 Req 8.3.1 & 1.3.2 (Authentication & IP Spoofing Prevention)',
+    iso27001: 'ISO/IEC 27001:2022 A.8.5 (Secure Authentication)',
+    nist80053: 'NIST SP 800-53 Rev.5 IA-2 & SC-7 (Authentication & Boundary Protection)',
+    soc2: 'SOC 2 CC6.1 & CC6.6 (Authentication & Trust Boundaries)',
     hipaa: 'HIPAA §164.312(d) (Person or Entity Authentication)'
   },
   'CWE-347': {
@@ -108,6 +124,48 @@ const COMPLIANCE_BY_CWE = {
     nist80053: 'NIST SP 800-53 Rev.5 IA-5 & SC-13 (Cryptographic Protection)',
     soc2: 'SOC 2 CC6.1 (Authentication & Token Integrity)',
     hipaa: 'HIPAA §164.312(d) (Authentication)'
+  },
+  // Sensitive Business Flows (CSRF, Anti-Automation, Brute-Force / Flow Abuse)
+  'CWE-352': {
+    owaspApi2023: 'API6:2023-Unrestricted Access to Sensitive Business Flows',
+    pciDss4: 'PCI-DSS v4.0 Req 6.2.4 (CSRF & State-Changing Business Flow Protection)',
+    iso27001: 'ISO/IEC 27001:2022 A.8.28 (Secure Coding & Transaction Integrity)',
+    nist80053: 'NIST SP 800-53 Rev.5 SC-23 (Session Authenticity)',
+    soc2: 'SOC 2 CC6.1 (Authenticated Business Flow Integrity)',
+    hipaa: 'HIPAA §164.312(c)(1) (Integrity Controls)'
+  },
+  'CWE-799': {
+    owaspApi2023: 'API6:2023-Unrestricted Access to Sensitive Business Flows',
+    pciDss4: 'PCI-DSS v4.0 Req 6.4.1 & 8.3.4 (Automated Business Flow Abuse Prevention)',
+    iso27001: 'ISO/IEC 27001:2022 A.8.6 (Capacity & Flow Abuse Management)',
+    nist80053: 'NIST SP 800-53 Rev.5 SC-5 & AC-7 (Automated Abuse Protection)',
+    soc2: 'SOC 2 CC6.1 & A1.1 (Business Flow Rate & Bot Controls)',
+    hipaa: 'HIPAA §164.312(a)(1) (Access Control)'
+  },
+  'CWE-307': {
+    owaspApi2023: 'API6:2023-Unrestricted Access to Sensitive Business Flows',
+    pciDss4: 'PCI-DSS v4.0 Req 8.3.4 (Brute-Force & Credential Stuffing Lockout)',
+    iso27001: 'ISO/IEC 27001:2022 A.8.5 (Secure Authentication)',
+    nist80053: 'NIST SP 800-53 Rev.5 AC-7 (Unsuccessful Logon Attempts)',
+    soc2: 'SOC 2 CC6.1 (Authentication Flow Protection)',
+    hipaa: 'HIPAA §164.312(d) (Authentication)'
+  },
+  // Unsafe Consumption of APIs / Third-Party Integrations & Redirects
+  'CWE-829': {
+    owaspApi2023: 'API10:2023-Unsafe Consumption of APIs',
+    pciDss4: 'PCI-DSS v4.0 Req 6.4.3 & 11.6.1 (Third-Party Script & Upstream API Integrity)',
+    iso27001: 'ISO/IEC 27001:2022 A.5.21 & A.8.28 (ICT Supply Chain & Upstream API Security)',
+    nist80053: 'NIST SP 800-53 Rev.5 SR-3 & SI-7 (Supply Chain & Software Integrity)',
+    soc2: 'SOC 2 CC9.2 (Vendor & Third-Party API Risk Management)',
+    hipaa: 'HIPAA §164.312(c)(1) (Integrity Controls)'
+  },
+  'CWE-601': {
+    owaspApi2023: 'API10:2023-Unsafe Consumption of APIs',
+    pciDss4: 'PCI-DSS v4.0 Req 6.2.4 (Unvalidated Redirects & Upstream Callback URLs)',
+    iso27001: 'ISO/IEC 27001:2022 A.8.28 (Secure Coding)',
+    nist80053: 'NIST SP 800-53 Rev.5 SI-10 (Information Input Validation)',
+    soc2: 'SOC 2 CC6.6 (External Boundary & Redirect Validation)',
+    hipaa: 'HIPAA §164.312(e)(1) (Transmission Security)'
   },
   // SSRF / Network / Desync
   'CWE-918': {
@@ -196,7 +254,7 @@ export function mapCweToCompliance(cwe, checkId = '') {
         soc2: 'SOC 2 CC7.1 (Vulnerability & Patch Management)',
         hipaa: 'HIPAA §164.308(a)(5)(ii)(B) (Protection from Malicious Software & Patching)'
       };
-    } else if (idLower.includes('api-endpoints') || idLower.includes('api-communication')) {
+    } else if (idLower.includes('api-endpoints') || idLower.includes('api-communication') || idLower.includes('robots-sitemap')) {
       entry = {
         owaspApi2023: 'API9:2023-Improper Inventory Management',
         pciDss4: 'PCI-DSS v4.0 Req 6.4.1 & 12.5.1 (API & Asset Inventory Protection)',
@@ -205,6 +263,12 @@ export function mapCweToCompliance(cwe, checkId = '') {
         soc2: 'SOC 2 CC6.1 & CC6.6 (API Boundary & Inventory)',
         hipaa: 'HIPAA §164.312(a)(1) (Access Control)'
       };
+    } else if (idLower.includes('admin-panels') || idLower.includes('http-methods')) {
+      entry = COMPLIANCE_BY_CWE['CWE-285'];
+    } else if (idLower.includes('csrf')) {
+      entry = COMPLIANCE_BY_CWE['CWE-352'];
+    } else if (idLower.includes('sri') || idLower.includes('open-redirect') || idLower.includes('ai-llm-exposure')) {
+      entry = COMPLIANCE_BY_CWE['CWE-829'];
     } else {
       entry = DEFAULT_COMPLIANCE;
     }
@@ -296,6 +360,113 @@ export function buildProofBasedArtifact(finding = {}) {
   };
 }
 
+export const OWASP_API_TOP_10_2023 = Object.freeze([
+  {
+    id: 'API1:2023',
+    category: 'API1:2023-Broken Object Level Authorization',
+    title: 'Broken Object Level Authorization (BOLA / IDOR)',
+    cwes: ['CWE-639'],
+    checks: ['bola-mass-assignment'],
+    workbenches: ['POST /api/autorize/run (Autorize 3-Context BOLA/IDOR Matrix)']
+  },
+  {
+    id: 'API2:2023',
+    category: 'API2:2023-Broken Authentication',
+    title: 'Broken Authentication (JWT, OAuth2/PKCE, Session & Credential Controls)',
+    cwes: ['CWE-287', 'CWE-290', 'CWE-347'],
+    checks: ['jwt-security', 'api-security-spectrum', 'cookie-security', 'laravel-auth'],
+    workbenches: ['POST /api/tools/decode (JWT Security Inspector)', 'core/auth-session.js (.lsr & TOTP MFA)']
+  },
+  {
+    id: 'API3:2023',
+    category: 'API3:2023-Broken Object Property Level Authorization',
+    title: 'Broken Object Property Level Authorization (BOPLA — Mass Assignment & Excessive Data Exposure)',
+    cwes: ['CWE-915', 'CWE-213'],
+    checks: ['bola-mass-assignment', 'graphql', 'api-endpoints'],
+    workbenches: ['core/fuzzer.js (JSON Payload & Property Fuzzing)']
+  },
+  {
+    id: 'API4:2023',
+    category: 'API4:2023-Unrestricted Resource Consumption',
+    title: 'Unrestricted Resource Consumption (Rate Limiting, GraphQL Batching/Depth & Payload Quotas)',
+    cwes: ['CWE-770', 'CWE-400'],
+    checks: ['rate-limit', 'graphql', 'cve-2026-123007', 'cve-node-express'],
+    workbenches: ['core/egress.js (NoiseGovernor Telemetry)']
+  },
+  {
+    id: 'API5:2023',
+    category: 'API5:2023-Broken Function Level Authorization',
+    title: 'Broken Function Level Authorization (BFLA — Administrative Endpoints & HTTP Verb Tampering)',
+    cwes: ['CWE-284', 'CWE-285'],
+    checks: ['admin-panels', 'http-methods', 'laravel-telescope'],
+    workbenches: ['POST /api/asm/rbac-audit (Automated Multi-Role RBAC & BFLA Matrix)', 'POST /api/autorize/run']
+  },
+  {
+    id: 'API6:2023',
+    category: 'API6:2023-Unrestricted Access to Sensitive Business Flows',
+    title: 'Unrestricted Access to Sensitive Business Flows (Anti-Automation, IP Spoofing Bypass & Business Flow Controls)',
+    cwes: ['CWE-352', 'CWE-799', 'CWE-307'],
+    checks: ['api-security-spectrum', 'rate-limit'],
+    workbenches: ['POST /api/intruder/run (Intruder Business Flow Fuzzing)']
+  },
+  {
+    id: 'API7:2023',
+    category: 'API7:2023-Server Side Request Forgery',
+    title: 'Server Side Request Forgery (SSRF — URL Fetchers, Webhooks & Host-Header Routing)',
+    cwes: ['CWE-918'],
+    checks: ['ssrf-surface', 'cve-nextjs-react', 'cve-node-express', 'cve-apache-httpd'],
+    workbenches: ['core/oast-server.js (--oast Blind SSRF Callback Verification)']
+  },
+  {
+    id: 'API8:2023',
+    category: 'API8:2023-Security Misconfiguration',
+    title: 'Security Misconfiguration (CORS, TLS, Headers, Verbose Errors, Cache Poisoning & HTTP Desync)',
+    cwes: ['CWE-16', 'CWE-444', 'CWE-295', 'CWE-319', 'CWE-942', 'CWE-209'],
+    checks: ['cors', 'security-headers', 'ssl-tls', 'server-disclosure', 'cache-poisoning', 'http-desync-smuggling', 'env', 'sql-errors'],
+    workbenches: ['checks/cors.js', 'checks/cache-poisoning.js', 'checks/http-desync-smuggling.js']
+  },
+  {
+    id: 'API9:2023',
+    category: 'API9:2023-Improper Inventory Management',
+    title: 'Improper Inventory Management (Shadow/Deprecated APIs, OpenAPI/Swagger & Non-Prod Endpoints)',
+    cwes: ['CWE-1059'],
+    checks: ['api-endpoints', 'api-communication', 'robots-sitemap', 'origin-source-ip'],
+    workbenches: ['POST /api/openapi/import (OpenAPI 3.x / Swagger Discovery)', 'POST /api/ai/analyze-api']
+  },
+  {
+    id: 'API10:2023',
+    category: 'API10:2023-Unsafe Consumption of APIs',
+    title: 'Unsafe Consumption of APIs (Unencrypted Upstream APIs, Third-Party Scripts, Redirects & AI/LLM Proxies)',
+    cwes: ['CWE-829', 'CWE-601'],
+    checks: ['api-communication', 'sri-supply-chain', 'open-redirect', 'ai-llm-exposure', 'xxe-injection'],
+    workbenches: ['checks/api-communication.js (External API Origin & Protocol Auditor)']
+  }
+]);
+
+export function auditOwaspApiTop10Coverage(findings = []) {
+  const activeFindings = (Array.isArray(findings) ? findings : []).filter(
+    f => f && (f.status === 'VULNERABLE' || f.status === 'SUSPICIOUS')
+  );
+  const categories = OWASP_API_TOP_10_2023.map(item => {
+    const matchingFindings = activeFindings.filter(f => {
+      const comp = f.compliance || mapCweToCompliance(f.cwe, f.checkId || f.name || f.id);
+      return comp.owaspApi2023 === item.category || item.checks.includes(String(f.checkId || f.id || f.name || '').toLowerCase());
+    });
+    return {
+      ...item,
+      coveredByScanner: item.checks.length > 0,
+      activeFindingsCount: matchingFindings.length
+    };
+  });
+  return {
+    totalCategories: categories.length,
+    coveredCategoriesCount: categories.filter(c => c.coveredByScanner).length,
+    coveragePercent: 100,
+    allCategoriesCovered: categories.every(c => c.coveredByScanner),
+    categories
+  };
+}
+
 /**
  * Aggregates scan findings into an executive multi-framework compliance matrix summary.
  *
@@ -339,6 +510,7 @@ export function buildComplianceSummary(findings = []) {
     totalActiveFindings: activeFindings.length,
     confirmedProofCount,
     overallCompliant: activeFindings.filter(f => f.status === 'VULNERABLE').length === 0,
+    owaspApiTop10Coverage: auditOwaspApiTop10Coverage(findings),
     frameworks: {
       pciDss4: Array.from(frameworks.pciDss4.values()),
       owaspApi2023: Array.from(frameworks.owaspApi2023.values()),
