@@ -61,29 +61,9 @@ export function redactSecretsInText(text) {
     .replace(CAMEL_SECRET_LINE_RE, '$1$2$3<REDACTED>');
 }
 
-/**
- * Masks sensitive query-parameter values (such as access_token, sig, key, secret, auth, jwt)
- * and embedded URL/token credentials on discovered endpoint strings while preserving benign query keys.
- *
- * @param {string} urlOrPath
- * @returns {string}
- */
-export function redactEndpointQuery(urlOrPath) {
-  const raw = String(urlOrPath ?? '');
-  if (!raw) return '';
-  const hashIdx = raw.indexOf('#');
-  const withoutHash = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
-  const hashSuffix = hashIdx === -1 ? '' : raw.slice(hashIdx);
-  const qIdx = withoutHash.indexOf('?');
-  if (qIdx === -1) {
-    return redactSecretsInText(withoutHash) + hashSuffix;
-  }
-
-  const basePart = redactSecretsInText(withoutHash.slice(0, qIdx));
-  const queryPart = withoutHash.slice(qIdx + 1);
-  if (!queryPart) return `${basePart}?${hashSuffix}`;
-
-  const maskedParams = queryPart.split('&').map((pair) => {
+function redactParamPairsString(paramString) {
+  if (!paramString) return '';
+  return paramString.split('&').map((pair) => {
     if (!pair) return pair;
     const eqIdx = pair.indexOf('=');
     if (eqIdx === -1) {
@@ -102,9 +82,48 @@ export function redactEndpointQuery(urlOrPath) {
       return `${rawKey}=<REDACTED>`;
     }
     return `${rawKey}=${redactedVal}`;
-  });
+  }).join('&');
+}
 
-  return `${basePart}?${maskedParams.join('&')}${hashSuffix}`;
+function redactHashSuffix(hashSuffix) {
+  if (!hashSuffix) return '';
+  const body = hashSuffix.slice(1);
+  if (!body) return '#';
+  const fragQIdx = body.indexOf('?');
+  if (fragQIdx !== -1 && !body.slice(0, fragQIdx).includes('=')) {
+    const fragBase = redactSecretsInText(body.slice(0, fragQIdx));
+    const fragQuery = body.slice(fragQIdx + 1);
+    return `#${fragBase}?${redactParamPairsString(fragQuery)}`;
+  }
+  if (body.includes('=')) {
+    return `#${redactParamPairsString(body)}`;
+  }
+  return `#${redactSecretsInText(body)}`;
+}
+
+/**
+ * Masks sensitive query-parameter values (such as access_token, sig, key, secret, auth, jwt)
+ * and embedded URL/token credentials on discovered endpoint strings while preserving benign query keys.
+ *
+ * @param {string} urlOrPath
+ * @returns {string}
+ */
+export function redactEndpointQuery(urlOrPath) {
+  const raw = String(urlOrPath ?? '');
+  if (!raw) return '';
+  const hashIdx = raw.indexOf('#');
+  const withoutHash = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
+  const safeHashSuffix = hashIdx === -1 ? '' : redactHashSuffix(raw.slice(hashIdx));
+  const qIdx = withoutHash.indexOf('?');
+  if (qIdx === -1) {
+    return redactSecretsInText(withoutHash) + safeHashSuffix;
+  }
+
+  const basePart = redactSecretsInText(withoutHash.slice(0, qIdx));
+  const queryPart = withoutHash.slice(qIdx + 1);
+  if (!queryPart) return `${basePart}?${safeHashSuffix}`;
+
+  return `${basePart}?${redactParamPairsString(queryPart)}${safeHashSuffix}`;
 }
 
 /**

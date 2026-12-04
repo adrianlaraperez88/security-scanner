@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, PassThrough } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { performance } from 'node:perf_hooks';
@@ -78,7 +78,9 @@ function dispatch(server, pathname, { method = 'GET', body = undefined, headers 
       end(chunk) {
         if (chunk) bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
         this.headersSent = true;
-        const text = Buffer.concat(bodyChunks).toString('utf8');
+        this.writableEnded = true;
+        const buffer = Buffer.concat(bodyChunks);
+        const text = buffer.toString('utf8');
         let json = null;
         try {
           json = JSON.parse(text);
@@ -92,6 +94,7 @@ function dispatch(server, pathname, { method = 'GET', body = undefined, headers 
             raw: resHeaders
           },
           text,
+          buffer,
           json
         });
       }
@@ -2872,5 +2875,427 @@ test('FINDING-2 & FINDING-3 regressions: built-in .gov gate pre-DNS 403 on /api/
   } finally {
     globalThis.fetch = origFetch;
     gateSrv.close();
+  }
+});
+
+test('Docs Hub (/docs, /docs/, HEAD /docs): serves standalone HTML with strict CSP including media-src self', async () => {
+  const { server, close } = createTestServer();
+  try {
+    const docsHtmlPath = path.resolve(process.cwd(), 'ui', 'docs.html');
+    const docsHtmlBytes = fs.readFileSync(docsHtmlPath);
+
+    for (const route of ['/docs', '/docs/']) {
+      const res = await dispatch(server, route);
+      assert.equal(res.status, 200, `Expected 200 for GET ${route}`);
+      assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
+      assert.equal(Number(res.headers.get('content-length')), docsHtmlBytes.length);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(res.headers.get('x-frame-options'), 'DENY');
+      const csp = res.headers.get('content-security-policy') || '';
+      assert.ok(csp.includes("media-src 'self'"), `Missing media-src 'self' in CSP for ${route}`);
+      assert.ok(csp.includes("object-src 'none'"));
+      assert.ok(csp.includes("frame-ancestors 'none'"));
+      assert.ok(res.text.includes('id="docs-standalone-root"'));
+      assert.ok(res.text.includes('src="/docs-standalone.js"'));
+
+      if (route === '/docs/') {
+        const stylesheetHrefs = [];
+        for (const linkTag of res.text.match(/<link\b[^>]*>/gi) || []) {
+          if (/\brel\s*=\s*"stylesheet"/i.test(linkTag)) {
+            const hrefMatch = /\bhref\s*=\s*"([^"]+)"/i.exec(linkTag);
+            assert.ok(hrefMatch, `Missing href attribute on stylesheet link tag: ${linkTag}`);
+            stylesheetHrefs.push(hrefMatch[1]);
+          }
+        }
+        const moduleScriptSrcs = [];
+        for (const scriptTag of res.text.match(/<script\b[^>]*>/gi) || []) {
+          if (/\btype\s*=\s*"module"/i.test(scriptTag)) {
+            const srcMatch = /\bsrc\s*=\s*"([^"]+)"/i.exec(scriptTag);
+            assert.ok(srcMatch, `Missing src attribute on module script tag: ${scriptTag}`);
+            moduleScriptSrcs.push(srcMatch[1]);
+          }
+        }
+        assert.ok(stylesheetHrefs.length >= 2, 'Expected stylesheet links in GET /docs/');
+        assert.equal(moduleScriptSrcs.length, 1, 'Expected one module script in GET /docs/');
+
+        const baseUrl = 'http://127.0.0.1:4321/docs/';
+        for (const href of stylesheetHrefs) {
+          const resolved = new URL(href, baseUrl);
+          assert.equal(resolved.origin, 'http://127.0.0.1:4321');
+          const assetRes = await dispatch(server, resolved.pathname + resolved.search);
+          assert.equal(
+            assetRes.status,
+            200,
+            `Expected 200 for stylesheet ${href} resolved against ${baseUrl} (${resolved.pathname}), got ${assetRes.status}`
+          );
+          assert.match(assetRes.headers.get('content-type') || '', /^text\/css\b/i);
+          assert.ok(assetRes.buffer.length > 0);
+        }
+        for (const src of moduleScriptSrcs) {
+          const resolved = new URL(src, baseUrl);
+          assert.equal(resolved.origin, 'http://127.0.0.1:4321');
+          const assetRes = await dispatch(server, resolved.pathname + resolved.search);
+          assert.equal(
+            assetRes.status,
+            200,
+            `Expected 200 for module script ${src} resolved against ${baseUrl} (${resolved.pathname}), got ${assetRes.status}`
+          );
+          assert.match(assetRes.headers.get('content-type') || '', /^application\/javascript\b/i);
+          assert.ok(assetRes.buffer.length > 0);
+        }
+      }
+    }
+
+    const headRes = await dispatch(server, '/docs', { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.equal(Number(headRes.headers.get('content-length')), docsHtmlBytes.length);
+    assert.equal(headRes.buffer.length, 0, 'HEAD /docs must return empty body');
+    const headCsp = headRes.headers.get('content-security-policy') || '';
+    assert.ok(headCsp.includes("media-src 'self'"));
+  } finally {
+    close();
+  }
+});
+
+test('Docs Media Streaming (/docs/media/*): serves MP4 & GIF, supports HEAD and RFC 9110 single/suffix byte ranges, rejects multi/invalid ranges & 405 methods', async () => {
+  const { server, close } = createTestServer();
+  try {
+    const mp4Path = path.resolve(process.cwd(), 'docs', 'media', '02-oast-blind-callbacks.mp4');
+    const gifPath = path.resolve(process.cwd(), 'docs', 'media', '02-oast-blind-callbacks.gif');
+    const mp4Bytes = fs.readFileSync(mp4Path);
+    const gifBytes = fs.readFileSync(gifPath);
+    const mp4Total = mp4Bytes.length;
+
+    // 1. Full GET MP4
+    const mp4Res = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4');
+    assert.equal(mp4Res.status, 200);
+    assert.equal(mp4Res.headers.get('content-type'), 'video/mp4');
+    assert.equal(mp4Res.headers.get('accept-ranges'), 'bytes');
+    assert.equal(Number(mp4Res.headers.get('content-length')), mp4Total);
+    assert.equal(mp4Res.buffer.length, mp4Total);
+    assert.equal(Buffer.compare(mp4Res.buffer, mp4Bytes), 0);
+
+    // 2. HEAD MP4
+    const headMp4Res = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', { method: 'HEAD' });
+    assert.equal(headMp4Res.status, 200);
+    assert.equal(headMp4Res.headers.get('content-type'), 'video/mp4');
+    assert.equal(headMp4Res.headers.get('accept-ranges'), 'bytes');
+    assert.equal(Number(headMp4Res.headers.get('content-length')), mp4Total);
+    assert.equal(headMp4Res.buffer.length, 0);
+
+    // 3. Full GET GIF
+    const gifRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.gif');
+    assert.equal(gifRes.status, 200);
+    assert.equal(gifRes.headers.get('content-type'), 'image/gif');
+    assert.equal(gifRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal(Number(gifRes.headers.get('content-length')), gifBytes.length);
+    assert.equal(gifRes.buffer.length, gifBytes.length);
+
+    // 4. Single byte-range 0-1023 -> 206 Partial Content
+    const partialRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', {
+      headers: { Range: 'bytes=0-1023' }
+    });
+    assert.equal(partialRes.status, 206);
+    assert.equal(partialRes.headers.get('content-type'), 'video/mp4');
+    assert.equal(partialRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal(partialRes.headers.get('content-range'), `bytes 0-1023/${mp4Total}`);
+    assert.equal(Number(partialRes.headers.get('content-length')), 1024);
+    assert.equal(partialRes.buffer.length, 1024);
+    assert.equal(Buffer.compare(partialRes.buffer, mp4Bytes.subarray(0, 1024)), 0);
+
+    // 5. Suffix byte-range -512 -> 206 Partial Content
+    const suffixRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', {
+      headers: { Range: 'bytes=-512' }
+    });
+    assert.equal(suffixRes.status, 206);
+    assert.equal(suffixRes.headers.get('content-range'), `bytes ${mp4Total - 512}-${mp4Total - 1}/${mp4Total}`);
+    assert.equal(Number(suffixRes.headers.get('content-length')), 512);
+    assert.equal(suffixRes.buffer.length, 512);
+    assert.equal(Buffer.compare(suffixRes.buffer, mp4Bytes.subarray(mp4Total - 512)), 0);
+
+    // 6. Multi-range fallback -> 200 full response
+    const multiRangeRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', {
+      headers: { Range: 'bytes=0-9, 20-29' }
+    });
+    assert.equal(multiRangeRes.status, 200);
+    assert.equal(Number(multiRangeRes.headers.get('content-length')), mp4Total);
+    assert.equal(multiRangeRes.buffer.length, mp4Total);
+
+    // 7. Invalid / out-of-bounds ranges -> 416 Range Not Satisfiable
+    for (const invalidRange of ['bytes=999999999-', 'bytes=50-10', 'bytes=-0', 'bytes=-', 'items=0-5']) {
+      const res416 = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', {
+        headers: { Range: invalidRange }
+      });
+      assert.equal(res416.status, 416, `Expected 416 for Range: ${invalidRange}`);
+      assert.equal(res416.headers.get('content-range'), `bytes */${mp4Total}`);
+      assert.equal(res416.headers.get('accept-ranges'), 'bytes');
+    }
+
+    // 8. Unsupported HTTP method POST -> 405 Method Not Allowed with Allow: GET, HEAD
+    const postRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', {
+      method: 'POST',
+      body: {}
+    });
+    assert.equal(postRes.status, 405);
+    assert.equal(postRes.headers.get('allow'), 'GET, HEAD');
+  } finally {
+    close();
+  }
+});
+
+test('Docs Media Security Hardening: strictly rejects path traversal, encoded slashes, malformed URLs, non-media extensions, and missing files', async () => {
+  const { server, close } = createTestServer();
+  try {
+    const attackPaths = [
+      '/docs/media/../package.json',
+      '/docs/media/%2e%2e/package.json',
+      '/docs/media/..%2fpackage.json',
+      '/docs/media/foo%2fbar.mp4',
+      '/docs/media/%E0%A4%A.mp4',
+      '/docs/media/readme.md',
+      '/docs/media/.env',
+      '/docs/media/missing.mp4'
+    ];
+
+    for (const attackPath of attackPaths) {
+      const res = await dispatch(server, attackPath);
+      assert.ok(
+        [400, 403, 404].includes(res.status),
+        `Expected 400/403/404 for ${attackPath}, got ${res.status}`
+      );
+      assert.equal(res.text.includes('"name": "security-scanner"'), false, `Must not leak package.json for ${attackPath}`);
+    }
+  } finally {
+    close();
+  }
+});
+
+test('Docs Media FD Streaming & Cleanup: streams via O_NOFOLLOW FD for GET/HEAD/Range/416 with zero FD leaks, detaches res listeners on close/error, and maps pre-header open errors cleanly', async () => {
+  const { server, close } = createTestServer();
+  const targetRealPath = fs.realpathSync(path.resolve(process.cwd(), 'docs', 'media', '02-oast-blind-callbacks.mp4'));
+  const mp4Bytes = fs.readFileSync(targetRealPath);
+  const expectedNoFollow = fs.constants.O_NOFOLLOW || 0;
+
+  const origOpenSync = fs.openSync;
+  const origFstatSync = fs.fstatSync;
+  const origCloseSync = fs.closeSync;
+  const origClose = fs.close;
+  const origCreateReadStream = fs.createReadStream;
+
+  const openCalls = [];
+  const openedFds = new Set();
+  const closedFds = new Set();
+  const streamCalls = [];
+  let forcedOpenErr = null;
+  let forcedZeroByteNext = false;
+
+  fs.openSync = function patchedOpenSync(filePath, flags, mode) {
+    let resolved = null;
+    try {
+      resolved = path.resolve(String(filePath));
+    } catch {}
+    if (resolved === targetRealPath) {
+      if (forcedOpenErr) {
+        const err = forcedOpenErr;
+        forcedOpenErr = null;
+        throw err;
+      }
+      const fd = origOpenSync.call(fs, filePath, flags, mode);
+      openCalls.push({ flags, fd });
+      openedFds.add(fd);
+      return fd;
+    }
+    return origOpenSync.call(fs, filePath, flags, mode);
+  };
+
+  fs.fstatSync = function patchedFstatSync(fd, options) {
+    const stat = origFstatSync.call(fs, fd, options);
+    if (forcedZeroByteNext && openedFds.has(fd)) {
+      forcedZeroByteNext = false;
+      return {
+        isFile: () => true,
+        size: 0
+      };
+    }
+    return stat;
+  };
+
+  fs.closeSync = function patchedCloseSync(fd) {
+    if (openedFds.has(fd)) {
+      closedFds.add(fd);
+    }
+    return origCloseSync.call(fs, fd);
+  };
+
+  fs.close = function patchedClose(fd, cb) {
+    if (openedFds.has(fd)) {
+      closedFds.add(fd);
+    }
+    return origClose.call(fs, fd, cb);
+  };
+
+  fs.createReadStream = function patchedCreateReadStream(filePathOrNull, options) {
+    if (filePathOrNull === null && options && openedFds.has(options.fd)) {
+      streamCalls.push({ filePathOrNull, options: { ...options } });
+    }
+    return origCreateReadStream.call(fs, filePathOrNull, options);
+  };
+
+  function dispatchStreamRes(pathname, { method = 'GET', headers = {}, onPipe = null } = {}) {
+    return new Promise((resolve) => {
+      const req = Object.assign(Readable.from([]), {
+        url: pathname,
+        method,
+        headers: {
+          host: '127.0.0.1:4321',
+          ...Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]))
+        }
+      });
+
+      const resHeaders = {};
+      const chunks = [];
+      const res = new PassThrough();
+      res.statusCode = 200;
+      res.headersSent = false;
+      res.setHeader = (name, val) => {
+        resHeaders[String(name).toLowerCase()] = val;
+      };
+      res.getHeader = (name) => resHeaders[String(name).toLowerCase()];
+      res.writeHead = (code, hdrs) => {
+        res.statusCode = code;
+        res.headersSent = true;
+        if (hdrs) {
+          for (const [k, v] of Object.entries(hdrs)) {
+            resHeaders[String(k).toLowerCase()] = v;
+          }
+        }
+      };
+
+      res.on('data', chunk => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      if (typeof onPipe === 'function') {
+        res.once('pipe', () => onPipe(res));
+      }
+      res.once('close', () => {
+        // Allow stream autoClose microtask/IO to finish before inspecting closedFds
+        setImmediate(() => {
+          resolve({
+            status: res.statusCode,
+            headers: resHeaders,
+            buffer: Buffer.concat(chunks),
+            closeListenersRemaining: res.listenerCount('close'),
+            errorListenersRemaining: res.listenerCount('error')
+          });
+        });
+      });
+
+      server.emit('request', req, res);
+    });
+  }
+
+  try {
+    // 1. GET 200 via FD-backed ReadStream + zero FD leak
+    const getRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4');
+    assert.equal(getRes.status, 200);
+    assert.equal(Buffer.compare(getRes.buffer, mp4Bytes), 0);
+    assert.equal(openCalls.length, 1);
+    assert.equal((openCalls[0].flags & expectedNoFollow), expectedNoFollow);
+    assert.equal(streamCalls.length, 1);
+    assert.equal(streamCalls[0].filePathOrNull, null);
+    assert.equal(streamCalls[0].options.fd, openCalls[0].fd);
+    assert.equal(streamCalls[0].options.autoClose, true);
+    assert.equal(closedFds.has(openCalls[0].fd), true, 'GET 200 FD must be closed after streaming');
+
+    // 2. HEAD 200 opens FD for fstatSync, does not open ReadStream, and closes FD in finally
+    const headRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(Number(headRes.headers.get('content-length')), mp4Bytes.length);
+    assert.equal(headRes.buffer.length, 0);
+    assert.equal(openCalls.length, 2);
+    assert.equal(streamCalls.length, 1);
+    assert.equal(closedFds.has(openCalls[1].fd), true, 'HEAD 200 FD must be closed in finally');
+
+    // 3. Range 206 streams bounded slice via FD + closes FD cleanly
+    const rangeRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', {
+      headers: { Range: 'bytes=0-1023' }
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(Buffer.compare(rangeRes.buffer, mp4Bytes.subarray(0, 1024)), 0);
+    assert.equal(openCalls.length, 3);
+    assert.equal(streamCalls.length, 2);
+    assert.equal(streamCalls[1].filePathOrNull, null);
+    assert.equal(streamCalls[1].options.fd, openCalls[2].fd);
+    assert.equal(streamCalls[1].options.start, 0);
+    assert.equal(streamCalls[1].options.end, 1023);
+    assert.equal(streamCalls[1].options.autoClose, true);
+    assert.equal(closedFds.has(openCalls[2].fd), true, 'Range 206 FD must be closed after streaming');
+
+    // 4. Range 416 closes FD in finally without creating ReadStream
+    const invalidRangeRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4', {
+      headers: { Range: 'bytes=999999999-' }
+    });
+    assert.equal(invalidRangeRes.status, 416);
+    assert.equal(invalidRangeRes.headers.get('content-range'), `bytes */${mp4Bytes.length}`);
+    assert.equal(openCalls.length, 4);
+    assert.equal(streamCalls.length, 2);
+    assert.equal(closedFds.has(openCalls[3].fd), true, 'Range 416 FD must be closed in finally');
+
+    // 5. 0-byte GET 200 calls res.end() directly without ReadStream and closes FD in finally
+    forcedZeroByteNext = true;
+    const zeroByteRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4');
+    assert.equal(zeroByteRes.status, 200);
+    assert.equal(Number(zeroByteRes.headers.get('content-length')), 0);
+    assert.equal(zeroByteRes.buffer.length, 0);
+    assert.equal(openCalls.length, 5);
+    assert.equal(streamCalls.length, 2, '0-byte GET must not create a ReadStream');
+    assert.equal(closedFds.has(openCalls[4].fd), true, '0-byte GET FD must be closed in finally');
+
+    // 6. Real EventEmitter PassThrough response: normal completion detaches close/error listeners & closes FD
+    const pipeOk = await dispatchStreamRes('/docs/media/02-oast-blind-callbacks.mp4');
+    assert.equal(pipeOk.status, 200);
+    assert.equal(Buffer.compare(pipeOk.buffer, mp4Bytes), 0);
+    assert.equal(pipeOk.closeListenersRemaining, 0);
+    assert.equal(pipeOk.errorListenersRemaining, 0);
+    assert.equal(openCalls.length, 6);
+    assert.equal(closedFds.has(openCalls[5].fd), true);
+
+    // 7. Real EventEmitter PassThrough response: res 'error' triggers cleanup, destroys stream, closes FD, and detaches listeners
+    const pipeErr = await dispatchStreamRes('/docs/media/02-oast-blind-callbacks.mp4', {
+      onPipe: (res) => {
+        res.emit('error', new Error('simulated client error'));
+        res.destroy();
+      }
+    });
+    assert.equal(pipeErr.status, 200);
+    assert.equal(pipeErr.closeListenersRemaining, 0);
+    assert.equal(pipeErr.errorListenersRemaining, 0);
+    assert.equal(openCalls.length, 7);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(closedFds.has(openCalls[6].fd), true, 'FD must be closed when res emits error');
+
+    // 8. Pre-header openSync error mapping (ELOOP/EACCES -> 403, ENOENT -> 404, EIO -> 500)
+    const errorCases = [
+      { code: 'ELOOP', expectedStatus: 403, expectedError: 'Access denied' },
+      { code: 'EACCES', expectedStatus: 403, expectedError: 'Access denied' },
+      { code: 'ENOENT', expectedStatus: 404, expectedError: 'Media file not found' },
+      { code: 'EIO', expectedStatus: 500, expectedError: 'Failed to open media file' }
+    ];
+    for (const { code, expectedStatus, expectedError } of errorCases) {
+      forcedOpenErr = Object.assign(new Error(`Mock ${code}`), { code });
+      const errRes = await dispatch(server, '/docs/media/02-oast-blind-callbacks.mp4');
+      assert.equal(errRes.status, expectedStatus, `Expected ${expectedStatus} for openSync ${code}`);
+      assert.equal(errRes.json?.error, expectedError);
+    }
+
+    assert.equal(closedFds.size, openedFds.size, 'Every opened media FD must be closed');
+  } finally {
+    fs.openSync = origOpenSync;
+    fs.fstatSync = origFstatSync;
+    fs.closeSync = origCloseSync;
+    fs.close = origClose;
+    fs.createReadStream = origCreateReadStream;
+    close();
   }
 });

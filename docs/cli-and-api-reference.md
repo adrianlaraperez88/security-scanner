@@ -117,6 +117,10 @@ Enterprise EASM, Executive Reporting, Vault Rotation & VPC Runner:
 
 ### P0–P3 CLI Examples (Copy-Pasteable)
 
+![CLI OAST Blind Callback Verification and Anti-Spoofing Demo](media/cli-oast-demo.gif)
+
+> 🎥 **HD Video:** [Play `cli-oast-demo.mp4`](media/cli-oast-demo.mp4) · 📖 [OAST Blind Callback Guide](oast-blind-callbacks.md) · [All Interactive Visual Guides](interactive-visual-guides.md)
+
 ```bash
 # P0: Standalone SPA route, API, GraphQL & DOM sink discovery
 secscan https://app.example.com --spa --json
@@ -266,7 +270,12 @@ The local server binds strictly to `127.0.0.1` (`--port 4321`) with Host/Origin 
 | `GET /api/cves/db-sync`, `PUT\|POST /api/cves/db-sync/schedule`, `POST /api/cves/db-sync/run` | `scans:read` / `admin:manage` / `scans:write` | Compare scanner CVEs vs. external DBs and manage automated comparison cron |
 | `GET /api/cves/labs`, `POST /api/cves/labs/run`, `POST /api/cves/labs/scaffold` | `scans:read` / `scans:write` / `admin:manage` | List, run, and scaffold **11 Tri-State Per-CVE Docker/Emulated Labs** |
 | `POST /api/fingerprint` | `scans:write` | Tech stack fingerprinting and check selection preview |
-| `POST /api/scan`, `GET /api/scan/:id`, `GET /api/scan/:id/stream` | `scans:write` / `scans:read` | Launch scan (supports `spa`, `oastMode`, `oastRelay`, `sourceIp`, `loginSequence`, `deviceCategory`), inspect status, and stream SSE |
+| `GET /api/oast/workbench/status` | `scans:read` | Return caller tenant's OAST workbench listener state, issued probes, sanitized interactions, and `15-min` idle timeout |
+| `POST /api/oast/workbench/start` | `scans:write` | Start tenant-scoped loopback-only (`127.0.0.1`) OAST workbench listener (`local-http` or `local-dns-http`, max `4` concurrent tenants) |
+| `POST /api/oast/workbench/probe` | `scans:write` | Generate an HMAC-SHA256 signed probe callback URL (`tokenId`, masked `hmacPreview`, `callbackUrl`, `dnsHost`, `expiresAt`) |
+| `POST /api/oast/workbench/self-test` | `scans:write` | Run zero-SSRF loopback verification (`200` genuine `oast_ack` vs. `403` spoofed HMAC rejection; rejects external URL/host/port params) |
+| `POST /api/oast/workbench/stop` | `scans:write` | Stop the caller tenant's active OAST workbench listener (`{ stopped: true, running: false }`) |
+| `POST /api/scan`, `GET /api/scan/:id`, `GET /api/scan/:id/stream` | `scans:write` / `scans:read` | Launch scan (`spa`, `oastMode`, `oastRelay`, `sourceIp`, `loginSequence`, `deviceCategory`), inspect `oastResolvedMode` & `oastSummary` (plus `result.oastSummary`), and stream SSE (`oast_status`, `oast_interaction`) |
 | `GET /api/scan/:id/export?format=json\|html\|markdown\|csv\|sarif` | `reports:read` | Export scan, history, or task findings in any format (including OASIS SARIF v2.1.0) |
 | `GET /api/history`, `GET /api/history/:id`, `POST /api/diff` | `scans:read` | Browse past scans and compute regression diffs |
 | `POST /api/report/html` | `reports:read` | Generate standalone dark-mode HTML report |
@@ -535,15 +544,37 @@ Requires `SECSCAN_VAULT_KEY` configured on the server (and optionally `SECSCAN_V
   }
   ```
 
-- **`POST /api/scan` P0 Body Fields** *(Permission: `scans:write`)*
-  In addition to `target`/`targets`, `profile`, `maxDepth`, `sourceIp`, `loginSequence`, and `deviceCategory`, `POST /api/scan` supports optional P0 fields:
+- **`POST /api/scan` & `GET /api/scan/:id` P0 OAST Fields** *(Permission: `scans:write` / `scans:read`)*
+  In addition to `target`/`targets`, `profile`, `maxDepth`, `sourceIp`, `loginSequence`, and `deviceCategory`, `POST /api/scan` supports optional P0 fields, and `POST /api/scan` / `GET /api/scan/:id` return `oastResolvedMode` and `oastSummary` (`result.oastSummary` on completion):
   ```json
+  // Request (POST /api/scan)
   {
     "target": "https://app.example.com",
     "profile": "smart",
     "spa": true,
     "oastMode": "local-dns-http",
     "oastRelay": "https://oast.example.com"
+  }
+
+  // Response telemetry fields (GET /api/scan/:id)
+  {
+    "oastMode": "auto",
+    "oastResolvedMode": "local-http",
+    "oastSummary": {
+      "mode": "auto",
+      "resolvedMode": "local-http",
+      "reason": "Local/private target detected; started ephemeral loopback HTTP listener",
+      "enabled": true,
+      "httpBaseUrl": "http://127.0.0.1:54321",
+      "httpPort": 54321,
+      "dnsPort": null,
+      "baseDomain": null,
+      "relayUrl": null,
+      "issuedTokensCount": 4,
+      "verifiedInteractionsCount": 1,
+      "interactions": [],
+      "interactionsTruncated": false
+    }
   }
   ```
 

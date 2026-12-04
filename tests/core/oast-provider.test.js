@@ -10,10 +10,21 @@ import {
   OastProviderManager,
   buildDnsResponsePacket,
   isLocalOrPrivateTarget,
+  maskOastHmacSig,
+  maskRelayUrlSecrets,
   parseDnsQueryPacket,
+  redactOastCallbackSignaturesInText,
   resolveAutoOastMode,
+  serializeOastInteractionForUi,
+  validateRemotePublicDomain,
   withOastProvider
 } from '../../core/oast-server.js';
+import { isForbiddenMetadataHost, validateTargetUrl } from '../../core/validator.js';
+import { redactEndpointQuery } from '../../core/ai-advisor.js';
+import { createTrackedFetch, buildReproductionContext } from '../../core/reproduction.js';
+import { buildProofBasedArtifact } from '../../core/compliance-proof.js';
+import runSsrfCheck from '../../checks/ssrf-surface.js';
+import runXxeCheck from '../../checks/xxe-injection.js';
 
 function buildRawDnsQuery({
   id = 0x1337,
@@ -566,11 +577,11 @@ describe('OastProviderManager Multi-Protocol Modes & SSRF Hardening', () => {
               headers: new Headers(),
               text: async () => JSON.stringify({
                 data: [
-                  // Valid DNS callback
+                  // Valid signed DNS callback
                   {
                     id: 'evt-dns-1',
                     protocol: 'dns',
-                    qname: `${probeRef.tokenId}.oast.public.example`,
+                    qname: `${probeRef.tokenId}.${probeRef.hmacSig}.oast.public.example`,
                     qtype: 1,
                     remoteAddress: '198.51.100.10',
                     timestamp: Date.now()
@@ -607,7 +618,7 @@ describe('OastProviderManager Multi-Protocol Modes & SSRF Hardening', () => {
                 {
                   id: 'evt-dns-1',
                   protocol: 'dns',
-                  qname: `${probeRef.tokenId}.oast.public.example`,
+                  qname: `${probeRef.tokenId}.${probeRef.hmacSig}.oast.public.example`,
                   qtype: 1,
                   remoteAddress: '198.51.100.10',
                   timestamp: Date.now()
@@ -768,7 +779,7 @@ describe('OastProviderManager Multi-Protocol Modes & SSRF Hardening', () => {
             data: [{
               id: 'delayed-dns-hit',
               protocol: 'dns',
-              qname: `${activeProbe.tokenId}.active.relay.example`,
+              qname: `${activeProbe.tokenId}.${activeProbe.hmacSig}.active.relay.example`,
               qtype: 1,
               remoteAddress: '203.0.113.5',
               timestamp: Date.now()
@@ -842,6 +853,39 @@ describe('OastProviderManager Multi-Protocol Modes & SSRF Hardening', () => {
               qtype: 1,
               remoteAddress: '198.51.100.5'
             },
+            // Unsigned DNS callback (<tokenId>.<domain>) MUST be rejected
+            {
+              id: 'dns-unsigned-qname',
+              protocol: 'dns',
+              qname: `${probeA.tokenId}.oast.public.example`,
+              qtype: 1,
+              remoteAddress: '198.51.100.51'
+            },
+            // Unsigned DNS callback with uniqueId only MUST be rejected
+            {
+              id: 'dns-uniqueid-only',
+              protocol: 'dns',
+              uniqueId: probeA.tokenId,
+              qtype: 1,
+              remoteAddress: '198.51.100.52'
+            },
+            // Forged DNS callback with non-20-hex label MUST be rejected
+            {
+              id: 'dns-nonhex-label',
+              protocol: 'dns',
+              qname: `${probeA.tokenId}.forgednonhexlabel0000.oast.public.example`,
+              qtype: 1,
+              remoteAddress: '198.51.100.53'
+            },
+            // Unsigned DNS callback with unique-id + unsigned qname MUST be rejected
+            {
+              id: 'dns-kebab-unsigned',
+              protocol: 'dns',
+              'unique-id': probeA.tokenId,
+              qname: `${probeA.tokenId}.oast.public.example`,
+              qtype: 1,
+              remoteAddress: '198.51.100.54'
+            },
             // Valid signed DNS callback MUST be verified
             {
               id: 'dns-signed-ok',
@@ -870,7 +914,7 @@ describe('OastProviderManager Multi-Protocol Modes & SSRF Hardening', () => {
       probeA = mgr.generateProbe({ checkId: 'ssrf', target: 'https://app.example' });
       assert.equal(probeA.dnsHost, `${probeA.tokenId}.${probeA.hmacSig}.oast.public.example`);
 
-      // When domain length would push signed DNS host past 253 chars, falls back to tokenId.domain
+      // When domain length would push signed DNS host past 253 chars, NEVER fall back to unsigned domain; throw explicit Error
       const longDomain = `${'a'.repeat(50)}.${'b'.repeat(50)}.${'c'.repeat(50)}.${'d'.repeat(55)}.example`;
       const longMgr = new OastProviderManager({
         mode: 'remote-relay',
@@ -878,9 +922,10 @@ describe('OastProviderManager Multi-Protocol Modes & SSRF Hardening', () => {
         publicDomain: longDomain,
         autoRegister: false
       });
-      const longProbe = longMgr.generateProbe({ checkId: 'ssrf', target: 'https://app.example' });
-      assert.ok(longProbe.dnsHost.length <= 253);
-      assert.equal(longProbe.dnsHost, `${longProbe.tokenId}.${longDomain}`);
+      assert.throws(
+        () => longMgr.generateProbe({ checkId: 'ssrf', target: 'https://app.example' }),
+        /too long to embed HMAC signature within 253-char DNS limit/i
+      );
 
       const hits = await mgr.pollRemote();
       assert.equal(hits.length, 2);
@@ -1095,5 +1140,783 @@ describe('Smart Auto OAST Mode Resolution', () => {
       () => resolveAutoOastMode({ requestedMode: 'invalid-mode', targets: ['http://localhost'] }),
       /Unsupported OAST mode/
     );
+  });
+});
+
+describe('OAST Telemetry Serialization, HMAC Masking & Callback Isolation', () => {
+  test('maskOastHmacSig masks short, medium, and full HMAC signatures and handles nullish/control inputs', () => {
+    assert.equal(maskOastHmacSig(null), null);
+    assert.equal(maskOastHmacSig(undefined), null);
+    assert.equal(maskOastHmacSig(''), null);
+    assert.equal(maskOastHmacSig('  \r\n\t '), null);
+
+    assert.equal(maskOastHmacSig('a'), '***');
+    assert.equal(maskOastHmacSig('ab'), '***');
+    assert.equal(maskOastHmacSig('abcdef'), 'ab...');
+    assert.equal(maskOastHmacSig('12345678'), '12...');
+
+    assert.equal(maskOastHmacSig('0123456789abcdef9999'), '0123...9999');
+    assert.equal(maskOastHmacSig('  abcd\r\n1234efgh\x00wxyz  '), 'abcd...wxyz');
+  });
+
+  test('serializeOastInteractionForUi redacts raw HMAC across fields, masks sensitive headers, and caps bodyPreview at 512 chars', () => {
+    const rawSig = 'a1b2c3d4e5f60718293a';
+    const expectedPreview = 'a1b2...293a';
+    const longBody = `prefix-${rawSig}-` + 'B'.repeat(600);
+
+    const serialized = serializeOastInteractionForUi({
+      id: 'int-1\r\n',
+      tokenId: 'tok_abc123',
+      hmacSig: rawSig,
+      protocol: 'HTTP',
+      method: 'post',
+      path: `/oast/tok_abc123/${rawSig}/callback?leak=${rawSig.toUpperCase()}`,
+      qname: `tok_abc123.${rawSig.toUpperCase()}.oast.local`,
+      qtype: 16,
+      remoteAddress: '127.0.0.1',
+      userAgent: `ProbeAgent/1.0 (${rawSig})`,
+      headers: {
+        Authorization: 'Bearer super-secret-token',
+        Cookie: 'sid=topsecret',
+        'Set-Cookie': 'session=xyz',
+        'Proxy-Authorization': 'Basic dXNlcjpwYXNz',
+        'X-API-Key': 'api-key-secret',
+        'X-Auth-Token': 'auth-tok-secret',
+        'X-Custom-Header': `safe-${rawSig}-ok\r\ninjected`,
+        '__proto__': 'polluted',
+        constructor: 'polluted'
+      },
+      bodyPreview: longBody,
+      timestamp: '2026-12-03T12:00:00.000Z',
+      verified: 1
+    });
+
+    assert.equal(serialized.id, 'int-1');
+    assert.equal(serialized.tokenId, 'tok_abc123');
+    assert.equal(serialized.hmacPreview, expectedPreview);
+    assert.equal(serialized.hmacSig, undefined);
+    assert.equal(serialized.protocol, 'http');
+    assert.equal(serialized.method, 'POST');
+    assert.equal(serialized.qtype, 16);
+    assert.equal(serialized.remoteAddress, '127.0.0.1');
+    assert.equal(serialized.verified, true);
+    assert.equal(serialized.timestamp, Date.parse('2026-12-03T12:00:00.000Z'));
+
+    // Raw HMAC must never survive in any serialized field (case-insensitive)
+    const dump = JSON.stringify(serialized).toLowerCase();
+    assert.equal(dump.includes(rawSig.toLowerCase()), false, 'Raw HMAC leaked in serialized output');
+    assert.ok(serialized.path.includes(expectedPreview));
+    assert.ok(serialized.qname.includes(expectedPreview));
+    assert.ok(serialized.userAgent.includes(expectedPreview));
+    assert.ok(serialized.headers['x-custom-header'].includes(expectedPreview));
+
+    // All 6 sensitive headers must be redacted
+    for (const sensitiveKey of [
+      'authorization',
+      'cookie',
+      'set-cookie',
+      'proxy-authorization',
+      'x-api-key',
+      'x-auth-token'
+    ]) {
+      assert.equal(serialized.headers[sensitiveKey], '[REDACTED]', `Expected ${sensitiveKey} to be redacted`);
+    }
+    assert.equal(Object.prototype.hasOwnProperty.call(serialized.headers, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(serialized.headers, 'constructor'), false);
+
+    // bodyPreview truncated strictly at 512 chars after HMAC redaction
+    assert.equal(serialized.bodyPreview.length, 512);
+    assert.ok(serialized.bodyPreview.startsWith(`prefix-${expectedPreview}-`));
+
+    // Path regex fallback masks 16+ hex HMAC segment even when raw hmacSig is omitted
+    const pathOnly = serializeOastInteractionForUi({
+      path: '/oast/tok_xyz/deadbeef0123456789ab/hit'
+    });
+    assert.equal(pathOnly.protocol, 'http');
+    assert.equal(pathOnly.path, '/oast/tok_xyz/dead...89ab/hit');
+
+    // Nullish/non-object input degrades safely
+    const empty = serializeOastInteractionForUi(null);
+    assert.equal(empty.hmacPreview, null);
+    assert.equal(empty.verified, false);
+    assert.deepEqual(empty.headers, {});
+    assert.equal(empty.bodyPreview, '');
+  });
+
+  test('OastProviderManager.getStatus().baseUrl stays in parity with httpBaseUrl across local and remote modes', async () => {
+    const httpMgr = new OastProviderManager({ mode: 'local-http', host: '127.0.0.1', port: 0 });
+    assert.equal(httpMgr.getStatus().baseUrl, null);
+    assert.equal(httpMgr.getStatus().httpBaseUrl, null);
+    await httpMgr.start();
+    try {
+      const runningStatus = httpMgr.getStatus();
+      assert.equal(runningStatus.running, true);
+      assert.ok(typeof runningStatus.httpBaseUrl === 'string' && runningStatus.httpBaseUrl.startsWith('http://127.0.0.1:'));
+      assert.equal(runningStatus.baseUrl, runningStatus.httpBaseUrl);
+    } finally {
+      await httpMgr.stop();
+    }
+    assert.equal(httpMgr.getStatus().baseUrl, null);
+    assert.equal(httpMgr.getStatus().httpBaseUrl, null);
+
+    const dualMgr = new OastProviderManager({
+      mode: 'local-dns-http',
+      host: '127.0.0.1',
+      port: 0,
+      dnsHost: '127.0.0.1',
+      dnsPort: 0
+    });
+    await dualMgr.start();
+    try {
+      const dualStatus = dualMgr.getStatus();
+      assert.equal(dualStatus.running, true);
+      assert.ok(typeof dualStatus.httpBaseUrl === 'string' && dualStatus.httpBaseUrl.startsWith('http://127.0.0.1:'));
+      assert.equal(dualStatus.baseUrl, dualStatus.httpBaseUrl);
+      assert.ok(Number.isInteger(dualStatus.dnsPort) && dualStatus.dnsPort > 0);
+    } finally {
+      await dualMgr.stop();
+    }
+
+    const remoteMgr = new OastProviderManager({
+      mode: 'remote-relay',
+      relayUrl: 'https://relay.oast.example/v1?token=secret123',
+      autoRegister: false
+    });
+    const remoteStatus = remoteMgr.getStatus();
+    assert.equal(remoteStatus.baseUrl, null);
+    assert.equal(remoteStatus.httpBaseUrl, null);
+  });
+
+  test('OastProviderManager onInteraction receives verified HTTP/DNS callbacks and isolates throwing callbacks', async () => {
+    const observed = [];
+    let shouldThrow = true;
+
+    const mgr = new OastProviderManager({
+      mode: 'local-dns-http',
+      host: '127.0.0.1',
+      port: 0,
+      dnsHost: '127.0.0.1',
+      dnsPort: 0,
+      baseDomain: 'oast.local',
+      onInteraction: interaction => {
+        observed.push(interaction);
+        if (shouldThrow) {
+          throw new Error('boom from onInteraction listener');
+        }
+      }
+    });
+
+    await mgr.start();
+    try {
+      const probe = mgr.generateProbe({ checkId: 'ssrf-cb', target: 'http://127.0.0.1:3000', parameter: 'url' });
+
+      // Forged HTTP request with bad HMAC must return 403 and NOT trigger onInteraction
+      const badHttp = await localHttpRequest(`${mgr.getStatus().httpBaseUrl}/oast/${probe.tokenId}/00000000000000000000`);
+      assert.equal(badHttp.status, 403);
+      assert.equal(observed.length, 0);
+
+      // Valid HTTP callback triggers throwing onInteraction without breaking HTTP 200 ACK or recording
+      const goodHttp = await localHttpRequest(probe.callbackUrl, {
+        method: 'POST',
+        headers: {
+          'User-Agent': 'TestCallbackAgent/1.0',
+          Authorization: 'Bearer raw-secret-hdr',
+          'Content-Type': 'text/plain'
+        },
+        body: 'callback-payload-body'
+      });
+      assert.equal(goodHttp.status, 200);
+      assert.equal(goodHttp.text, `oast_ack_${probe.tokenId}`);
+      assert.equal(observed.length, 1);
+      assert.equal(observed[0].protocol, 'http');
+
+      // Valid DNS callback also invokes onInteraction and records cleanly
+      shouldThrow = false;
+      const dnsPort = mgr.getStatus().dnsPort;
+      const dnsPkt = buildRawDnsQuery({ id: 0x5511, qname: probe.dnsHost, qtype: DNS_TYPE.A });
+      const dnsRespBuf = await sendUdpDnsQuery('127.0.0.1', dnsPort, dnsPkt);
+      const dnsResp = parseDnsResponseBasic(dnsRespBuf);
+      assert.equal(dnsResp.rcode, 0);
+
+      assert.equal(observed.length, 2);
+      assert.equal(observed[1].protocol, 'dns');
+      assert.equal(mgr.getInteractions(probe.tokenId).length, 2);
+      assert.equal(mgr.getStatus().verifiedInteractionsCount, 2);
+
+      // Serializing captured onInteraction events preserves redaction invariants
+      const uiHttp = serializeOastInteractionForUi(observed[0]);
+      assert.equal(uiHttp.headers.authorization, '[REDACTED]');
+      assert.equal(JSON.stringify(uiHttp).includes(probe.hmacSig), false);
+      const uiDns = serializeOastInteractionForUi(observed[1]);
+      assert.equal(JSON.stringify(uiDns).includes(probe.hmacSig), false);
+    } finally {
+      await mgr.stop();
+    }
+  });
+});
+
+describe('Security Remediation Regressions (FINDING-1, 3, 4, 5, 8a, 9)', () => {
+  test('FINDING-1: redactOastCallbackSignaturesInText, SSRF/XXE checks, reproduction, and proofArtifact never leak raw hmacSig', async () => {
+    const token24 = '0123456789abcdef01234567';
+    const sig20 = 'fedcba9876543210fedc';
+    const masked20 = 'fedc...fedc';
+
+    // Literal HTTP path, percent-encoded path (mixed case & percent-encoded sig), and DNS qname
+    const rawInputs = [
+      `http://127.0.0.1:8080/oast/${token24}/${sig20}/cb`,
+      `https://target.example/api?url=http%3A%2F%2F127.0.0.1%3A8080%2Foast%2F${token24}%2F${sig20}`,
+      `https://target.example/api?url=http%3a%2f%2f127.0.0.1%2foast%2f${token24}%2f%66%65dcba9876543210fedc`,
+      `exfil.${token24}.${sig20}.oast.public.example`
+    ];
+    for (const sample of rawInputs) {
+      const scrubbed = redactOastCallbackSignaturesInText(sample);
+      assert.equal(scrubbed.includes(sig20), false, `Raw sig leaked in: ${scrubbed}`);
+      assert.ok(scrubbed.includes(masked20), `Expected masked sig in: ${scrubbed}`);
+      // Idempotency
+      assert.equal(redactOastCallbackSignaturesInText(scrubbed), scrubbed);
+    }
+
+    // Live OAST + SSRF check + tracked fetch + reproduction + proofArtifact
+    await withOastProvider({ mode: 'local-http', host: '127.0.0.1', port: 0 }, async provider => {
+      const issuedProbes = [];
+      const origIssue = provider.issueProbe.bind(provider);
+      provider.issueProbe = opts => {
+        const p = origIssue(opts);
+        issuedProbes.push(p);
+        return p;
+      };
+
+      const baseFetch = async (requestedUrl, init = {}) => {
+        const parsed = new URL(requestedUrl);
+        const paramUrl = parsed.searchParams.get('url');
+        if (paramUrl && paramUrl.includes('/oast/')) {
+          await localHttpRequest(paramUrl);
+        }
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          text: `fetched ${paramUrl || ''}`,
+          trafficId: 'tr-f1-ssrf'
+        };
+      };
+      const trackedSsrf = createTrackedFetch(baseFetch);
+      const ssrfFinding = await runSsrfCheck(
+        'https://target.example.com/proxy?url=https://example.org',
+        trackedSsrf,
+        { oastServer: provider, oastWaitMs: 1000 }
+      );
+      assert.equal(ssrfFinding.status, 'VULNERABLE');
+      assert.equal(ssrfFinding.oastVerified, true);
+      const ssrfProbe = issuedProbes[0];
+      assert.ok(ssrfProbe?.hmacSig);
+
+      const ssrfRepro = buildReproductionContext(ssrfFinding, {
+        capturedTraces: trackedSsrf.getTraces()
+      });
+      const ssrfProof = buildProofBasedArtifact({ ...ssrfFinding, reproduction: ssrfRepro });
+
+      const ssrfDump = JSON.stringify({
+        ssrfFinding,
+        traces: trackedSsrf.getTraces(),
+        ssrfRepro,
+        ssrfProof
+      });
+      assert.equal(ssrfDump.includes(ssrfProbe.hmacSig), false, 'SSRF raw hmacSig leaked in finding/repro/proof');
+      assert.ok(ssrfDump.includes(maskOastHmacSig(ssrfProbe.hmacSig)));
+
+      // Live OAST + XXE check + tracked fetch + reproduction + proofArtifact
+      const trackedXxe = createTrackedFetch(async (_targetUrl, init = {}) => {
+        const bodyStr = String(init.body || '');
+        const sysMatch = /SYSTEM\s+"([^"]+)"/i.exec(bodyStr);
+        if (sysMatch && sysMatch[1].includes('/oast/')) {
+          await localHttpRequest(sysMatch[1]);
+        }
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/xml' },
+          text: `<ok>${sysMatch ? sysMatch[1] : ''}</ok>`,
+          trafficId: 'tr-f1-xxe'
+        };
+      });
+      const xxeFinding = await runXxeCheck(
+        'https://target.example.com/soap/import',
+        trackedXxe,
+        { oastServer: provider, oastWaitMs: 1000 }
+      );
+      assert.equal(xxeFinding.status, 'VULNERABLE');
+      assert.equal(xxeFinding.oastVerified, true);
+      const xxeProbe = issuedProbes[1];
+      assert.ok(xxeProbe?.hmacSig);
+
+      const xxeRepro = buildReproductionContext(xxeFinding, {
+        capturedTraces: trackedXxe.getTraces()
+      });
+      const xxeProof = buildProofBasedArtifact({ ...xxeFinding, reproduction: xxeRepro });
+
+      const xxeDump = JSON.stringify({
+        xxeFinding,
+        traces: trackedXxe.getTraces(),
+        xxeRepro,
+        xxeProof
+      });
+      assert.equal(xxeDump.includes(xxeProbe.hmacSig), false, 'XXE raw hmacSig leaked in finding/repro/proof');
+      assert.ok(xxeDump.includes(maskOastHmacSig(xxeProbe.hmacSig)));
+    });
+  });
+
+  test('FINDING-3: validateRemotePublicDomain rejects 169.254.169.254, 127.0.0.1, and metadata.google.internal in constructor, /register, and generateProbe', async () => {
+    for (const badDomain of ['169.254.169.254', '127.0.0.1', 'metadata.google.internal']) {
+      assert.equal(validateRemotePublicDomain(badDomain, { allowPrivate: false }).valid, false);
+      assert.throws(
+        () => new OastProviderManager({
+          mode: 'interactsh',
+          relayUrl: 'https://relay.oast.example',
+          publicDomain: badDomain
+        }),
+        /SSRF|metadata|forbidden|blocked|private|loopback|publicDomain/i
+      );
+
+      const regMgr = new OastProviderManager({
+        mode: 'interactsh',
+        relayUrl: 'https://relay.oast.example',
+        dnsResolver: async () => ['93.184.216.34'],
+        fetcher: async url => {
+          if (url.includes('/register')) {
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              text: async () => JSON.stringify({ correlationId: 'corr-bad-dom', publicDomain: badDomain })
+            };
+          }
+          return { ok: true, status: 200, headers: new Headers(), text: async () => '{}' };
+        }
+      });
+      await assert.rejects(() => regMgr.start(), /SSRF|metadata|forbidden|blocked|private|loopback|publicDomain/i);
+
+      const genMgr = new OastProviderManager({
+        mode: 'remote-relay',
+        relayUrl: 'https://relay.oast.example',
+        autoRegister: false
+      });
+      genMgr.publicDomain = badDomain;
+      assert.throws(
+        () => genMgr.generateProbe({ checkId: 'ssrf', target: 'https://app.example' }),
+        /SSRF|metadata|forbidden|blocked|private|loopback|publicDomain/i
+      );
+    }
+
+    // Even with allowPrivate: true, metadata hosts remain strictly blocked while 127.0.0.1 is allowed
+    assert.equal(validateRemotePublicDomain('169.254.169.254', { allowPrivate: true }).valid, false);
+    assert.equal(validateRemotePublicDomain('metadata.google.internal', { allowPrivate: true }).valid, false);
+    assert.equal(validateRemotePublicDomain('127.0.0.1', { allowPrivate: true }).valid, true);
+  });
+
+  test('FINDING-4: maskRelayUrlSecrets and redactEndpointQuery scrub broad query keys and URL fragment secrets', () => {
+    const rawRelay = 'https://user:pass@relay.oast.example/api?session_id=SESS99&client_secret=CSEC1&hmac_sig=HSIG1&region=us#token=FRAGSECRET';
+    const maskedRelay = maskRelayUrlSecrets(rawRelay);
+    assert.ok(maskedRelay);
+    assert.equal(maskedRelay.includes('user'), false);
+    assert.equal(maskedRelay.includes('pass'), false);
+    assert.equal(maskedRelay.includes('SESS99'), false);
+    assert.equal(maskedRelay.includes('CSEC1'), false);
+    assert.equal(maskedRelay.includes('HSIG1'), false);
+    assert.equal(maskedRelay.includes('FRAGSECRET'), false);
+    assert.equal(maskedRelay.includes('#'), false);
+    assert.ok(maskedRelay.includes('region=us'));
+
+    assert.equal(
+      redactEndpointQuery('https://app.example/cb#token=FRAGSECRET&state=ok'),
+      'https://app.example/cb#token=<REDACTED>&state=ok'
+    );
+    assert.equal(
+      redactEndpointQuery('https://app.example/cb?foo=bar#/reset?access_token=SECRET123&page=2'),
+      'https://app.example/cb?foo=bar#/reset?access_token=<REDACTED>&page=2'
+    );
+    assert.equal(
+      redactEndpointQuery('https://app.example/docs#getting-started'),
+      'https://app.example/docs#getting-started'
+    );
+  });
+
+  test('FINDING-5: serializeOastInteractionForUi redacts broadened headers, free-text secrets, missing-hmacSig DNS qnames, and percent-encoded sigs', () => {
+    const rawSig = 'a1b2c3d4e5f60718293a';
+    const pctPath = `%2Foast%2Ftok_xyz%2F%611b2c3d4e5f60718293a/hit`;
+    const serialized = serializeOastInteractionForUi({
+      tokenId: 'tok_xyz',
+      hmacSig: rawSig,
+      path: pctPath,
+      userAgent: `CustomAgent Bearer supersecrettoken123 (%611b2c3d4e5f60718293a)`,
+      headers: {
+        'X-Session-Id': 'sess-999',
+        'X-CSRF-Token': 'csrf-999',
+        'X-XSRF-Token': 'xsrf-999',
+        'X-Amz-Security-Token': 'aws-sec-999',
+        'X-Hmac-Signature': 'sig-999',
+        'X-Custom-Note': 'password=mySecretPassword99 note=ok'
+      },
+      bodyPreview: `Authorization: Bearer bodyBearerToken9876 & ${rawSig}`
+    });
+
+    for (const h of ['x-session-id', 'x-csrf-token', 'x-xsrf-token', 'x-amz-security-token', 'x-hmac-signature']) {
+      assert.equal(serialized.headers[h], '[REDACTED]', `Expected header ${h} to be redacted`);
+    }
+    assert.equal(serialized.headers['x-custom-note'].includes('mySecretPassword99'), false);
+    assert.equal(serialized.userAgent.includes('supersecrettoken123'), false);
+    assert.equal(serialized.bodyPreview.includes('bodyBearerToken9876'), false);
+    const serializedDump = JSON.stringify(serialized).toLowerCase();
+    assert.equal(serializedDump.includes(rawSig), false);
+    assert.equal(serializedDump.includes('%611b2c3d4e5f60718293a'), false);
+    assert.ok(serialized.path.includes('a1b2...293a'));
+
+    // Missing item.hmacSig: DNS qname fallback and percent-encoded path fallback still mask
+    const noSigDns = serializeOastInteractionForUi({
+      qname: 'tok_xyz.deadbeef0123456789ab.oast.local',
+      path: '%2Foast%2Ftok_xyz%2F%64eadbeef0123456789ab'
+    });
+    assert.equal(noSigDns.qname, 'tok_xyz.dead...89ab.oast.local');
+    assert.equal(noSigDns.path, '%2Foast%2Ftok_xyz%2Fdead...89ab');
+
+    const noSig24 = serializeOastInteractionForUi({
+      qname: 'exfil.0123456789abcdef01234567.deadbeef0123456789ab.oast.local'
+    });
+    assert.equal(noSig24.qname, 'exfil.0123456789abcdef01234567.dead...89ab.oast.local');
+  });
+
+  test('FINDING-8a: isForbiddenMetadataHost, validateTargetUrl, and isLocalOrPrivateTarget block expanded metadata aliases and local suffixes consistently', () => {
+    const metadataAliases = [
+      'metadata.internal',
+      'sub.metadata.internal',
+      'sub.instance-data.ec2.internal',
+      'instance-data.internal',
+      'sub.instance-data.internal',
+      'metadata.local',
+      'sub.metadata.local',
+      'instance-data.local',
+      'sub.instance-data.local',
+      'metadata.lan',
+      'sub.metadata.lan'
+    ];
+    for (const host of metadataAliases) {
+      assert.equal(isForbiddenMetadataHost(host), true, `Expected isForbiddenMetadataHost(${host}) true`);
+      assert.equal(isLocalOrPrivateTarget(`http://${host}`), false, `Expected isLocalOrPrivateTarget(${host}) false`);
+      assert.equal(validateTargetUrl(`http://${host}`, { allowPrivate: true }).valid, false, `Expected validateTargetUrl(${host}, allowPrivate:true) false`);
+    }
+
+    for (const localDomain of ['nas.lan', 'host.localdomain', 'router.home.arpa']) {
+      assert.equal(validateTargetUrl(`http://${localDomain}`, { allowPrivate: false }).valid, false);
+      assert.equal(validateTargetUrl(`http://${localDomain}`, { allowPrivate: true }).valid, true);
+      assert.equal(isLocalOrPrivateTarget(`http://${localDomain}`), true);
+    }
+  });
+
+  test('FINDING-9 part 1: OastDnsServer enforces maxInteractionsPerToken even when tokens are owned by httpServer in local-dns-http mode', async () => {
+    const manager = new OastProviderManager({
+      mode: 'local-dns-http',
+      host: '127.0.0.1',
+      httpPort: 0,
+      dnsHost: '127.0.0.1',
+      dnsPort: 0,
+      baseDomain: 'oast.local',
+      maxInteractions: 100,
+      maxInteractionsPerToken: 3
+    });
+    const started = await manager.start();
+    try {
+      const probe = manager.generateProbe({ checkId: 'dns-cap-shared', target: 'https://app.example' });
+      assert.equal(manager.dnsServer.tokens.size, 0);
+
+      for (let i = 0; i < 8; i++) {
+        const pkt = buildRawDnsQuery({
+          id: 0x8100 + i,
+          qname: `q${i}.${probe.dnsHost}`,
+          qtype: DNS_TYPE.A
+        });
+        const resp = parseDnsResponseBasic(await sendUdpDnsQuery('127.0.0.1', started.dnsPort, pkt));
+        assert.equal(resp.rcode, 0);
+      }
+
+      assert.equal(manager.dnsServer.interactions.length, 3);
+      assert.equal(manager.dnsServer.getInteractions(probe.tokenId).length, 3);
+      assert.equal(manager.getInteractions(probe.tokenId).length, 3);
+      assert.ok(manager.dnsServer.interactions[0].qname.startsWith('q5.'));
+      assert.ok(manager.dnsServer.interactions[2].qname.startsWith('q7.'));
+    } finally {
+      await manager.stop();
+    }
+  });
+});
+
+describe('Security Remediation Regressions Cycle 2 (FINDING-11, 12, 13)', () => {
+  test('FINDING-11: start() async DNS-resolves and scope-checks constructor and /register publicDomain', async () => {
+    // 1. Reject /register returning 169.254.169.254.nip.io resolving to metadata IP 169.254.169.254 (both allowPrivate false & true)
+    for (const allowPrivate of [false, true]) {
+      const mgrMeta = new OastProviderManager({
+        mode: 'interactsh',
+        relayUrl: 'https://relay.oast.example',
+        allowPrivate,
+        dnsResolver: async host => {
+          if (host === '169.254.169.254.nip.io') return ['169.254.169.254'];
+          return ['93.184.216.34'];
+        },
+        fetcher: async url => {
+          if (url.includes('/register')) {
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              text: async () => JSON.stringify({ correlationId: 'corr-meta-rebind', publicDomain: '169.254.169.254.nip.io' })
+            };
+          }
+          return { ok: true, status: 200, headers: new Headers(), text: async () => '{}' };
+        }
+      });
+      await assert.rejects(() => mgrMeta.start(), /metadata|forbidden|SSRF|DNS/i);
+      assert.equal(mgrMeta.running, false);
+      assert.equal(mgrMeta._validatedPublicDomain, null);
+    }
+
+    // 2. Reject /register returning rebind.attacker.example resolving to 127.0.0.1 when allowPrivate: false
+    const mgrLoopback = new OastProviderManager({
+      mode: 'remote-relay',
+      relayUrl: 'https://relay.oast.example',
+      allowPrivate: false,
+      dnsResolver: async host => {
+        if (host === 'rebind.attacker.example') return ['127.0.0.1'];
+        return ['93.184.216.34'];
+      },
+      fetcher: async url => {
+        if (url.includes('/register')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            text: async () => JSON.stringify({ correlationId: 'corr-lb-rebind', domain: 'rebind.attacker.example' })
+          };
+        }
+        return { ok: true, status: 200, headers: new Headers(), text: async () => '{}' };
+      }
+    });
+    await assert.rejects(() => mgrLoopback.start(), /private|reserved|DNS|SSRF/i);
+    assert.equal(mgrLoopback.running, false);
+
+    // 3. Reject constructor-supplied publicDomain resolving to 127.0.0.1 when allowPrivate: false
+    const mgrCtorRebind = new OastProviderManager({
+      mode: 'interactsh',
+      relayUrl: 'https://relay.oast.example',
+      publicDomain: 'rebind-ctor.example',
+      autoRegister: false,
+      allowPrivate: false,
+      dnsResolver: async host => {
+        if (host === 'rebind-ctor.example') return ['127.0.0.1'];
+        return ['93.184.216.34'];
+      },
+      fetcher: async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => '{}' })
+    });
+    await assert.rejects(() => mgrCtorRebind.start(), /private|reserved|DNS|SSRF/i);
+    assert.equal(mgrCtorRebind.running, false);
+
+    // 4. Reject /register publicDomain resolving to scopeRules-denied CIDR post-DNS
+    const mgrScopeDeny = new OastProviderManager({
+      mode: 'remote-relay',
+      relayUrl: 'https://relay.oast.example',
+      allowPrivate: false,
+      scopeRules: [{ ruleType: 'cidr', pattern: '198.51.100.0/24', action: 'deny' }],
+      dnsResolver: async host => {
+        if (host === 'denied-cb.example') return ['198.51.100.42'];
+        return ['93.184.216.34'];
+      },
+      fetcher: async url => {
+        if (url.includes('/register')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            text: async () => JSON.stringify({ correlationId: 'corr-scope-1', publicDomain: 'denied-cb.example' })
+          };
+        }
+        return { ok: true, status: 200, headers: new Headers(), text: async () => '{}' };
+      }
+    });
+    await assert.rejects(() => mgrScopeDeny.start(), err => err.code === 'TARGET_RULE_BLOCKED');
+
+    // 5. Valid public domain passes DNS + scope checks and populates _validatedPublicDomain
+    const mgrValid = new OastProviderManager({
+      mode: 'interactsh',
+      relayUrl: 'https://relay.oast.example',
+      allowPrivate: false,
+      dnsResolver: async () => ['93.184.216.34'],
+      fetcher: async url => {
+        if (url.includes('/register')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            text: async () => JSON.stringify({ correlationId: 'corr-ok-1', publicDomain: 'cb.oast.example' })
+          };
+        }
+        return { ok: true, status: 200, headers: new Headers(), text: async () => '{}' };
+      }
+    });
+    await mgrValid.start();
+    try {
+      assert.equal(mgrValid.publicDomain, 'cb.oast.example');
+      assert.equal(mgrValid._validatedPublicDomain, 'cb.oast.example');
+    } finally {
+      await mgrValid.stop();
+    }
+  });
+
+  test('FINDING-12: serializeOastInteractionForUi redacts path query secrets & X-Auth/X-Bearer/X-JWT headers, and redactOastCallbackSignaturesInText handles double-percent encoding', async () => {
+    const rawSig = 'a1b2c3d4e5f60718293a';
+    const token24 = '0123456789abcdef01234567';
+    const expectedPreview = 'a1b2...293a';
+
+    // 1. Double-percent-encoded OAST path and mixed double/single encoding
+    const dblEncodedSamples = [
+      `https://target.example/proxy?next=%252Foast%252F${token24}%252F%25611b2c3d4e5f60718293a`,
+      `%252foast%252f${token24}%252f%2561%2531%2562%2532c3d4e5f60718293a%252fhit`,
+      `%252Foast%252Ftok_xyz%252F%25411b2c3d4e5f60718293a`
+    ];
+    for (const sample of dblEncodedSamples) {
+      const scrubbed = redactOastCallbackSignaturesInText(sample);
+      assert.equal(scrubbed.toLowerCase().includes(rawSig), false, `Raw sig leaked in: ${scrubbed}`);
+      assert.equal(scrubbed.toLowerCase().includes('%2561'), false, `Double-encoded sig leaked in: ${scrubbed}`);
+      assert.equal(scrubbed.toLowerCase().includes('%2541'), false, `Double-encoded uppercase sig leaked in: ${scrubbed}`);
+      assert.ok(scrubbed.toLowerCase().includes(expectedPreview), `Expected preview in: ${scrubbed}`);
+      assert.equal(redactOastCallbackSignaturesInText(scrubbed), scrubbed);
+    }
+
+    // 2. serializeOastInteractionForUi: path query secrets, X-Auth/X-Bearer/X-JWT headers, and double-encoded path
+    const serialized = serializeOastInteractionForUi({
+      tokenId: token24,
+      path: `/oast/${token24}/${rawSig}/sub?access_token=topQuerySecret99&jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123&safe=1`,
+      headers: {
+        'X-Auth': 'secret-x-auth',
+        'X-Bearer': 'secret-x-bearer',
+        'X-JWT': 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig',
+        'X-Auth-Id': 'auth-id-secret',
+        'X-JWT-Assertion': 'jwt-assertion-secret',
+        'X-Author': 'alice-author'
+      },
+      bodyPreview: `callback=%252Foast%252F${token24}%252F%25611b2c3d4e5f60718293a`
+    });
+
+    assert.equal(serialized.path.includes('topQuerySecret99'), false);
+    assert.equal(serialized.path.includes('eyJhbGciOiJIUzI1NiJ9'), false);
+    assert.equal(serialized.path.includes(rawSig), false);
+    assert.ok(serialized.path.includes(expectedPreview));
+    assert.ok(serialized.path.includes('safe=1'));
+    assert.equal(serialized.headers['x-auth'], '[REDACTED]');
+    assert.equal(serialized.headers['x-bearer'], '[REDACTED]');
+    assert.equal(serialized.headers['x-jwt'], '[REDACTED]');
+    assert.equal(serialized.headers['x-auth-id'], '[REDACTED]');
+    assert.equal(serialized.headers['x-jwt-assertion'], '[REDACTED]');
+    assert.equal(serialized.headers['x-author'], 'alice-author');
+    assert.equal(serialized.bodyPreview.includes('%2561'), false);
+    assert.ok(serialized.bodyPreview.includes(expectedPreview));
+
+    // 3. _correlateRemoteItem / pollRemote supports /oast/<id>/<sig>/sub?query & /oast/<id>/<sig>?query while keeping path clean
+    let probeRef = null;
+    const mgr = new OastProviderManager({
+      mode: 'remote-relay',
+      relayUrl: 'https://relay.oast.example',
+      publicDomain: 'oast.public.example',
+      autoRegister: false,
+      dnsResolver: async () => ['93.184.216.34'],
+      fetcher: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({
+          data: [
+            {
+              id: 'evt-sub-query',
+              protocol: 'http',
+              method: 'GET',
+              path: `/oast/${probeRef.tokenId}/${probeRef.hmacSig}/sub?access_token=LEAKED_QUERY_TOK`
+            },
+            {
+              id: 'evt-root-query',
+              protocol: 'http',
+              method: 'POST',
+              path: `/oast/${probeRef.tokenId}/${probeRef.hmacSig}?secret=LEAKED_ROOT_SECRET`
+            }
+          ]
+        })
+      })
+    });
+    await mgr.start();
+    try {
+      probeRef = mgr.generateProbe({ checkId: 'ssrf', target: 'https://app.example' });
+      const hits = await mgr.pollRemote();
+      assert.equal(hits.length, 2);
+      assert.equal(hits[0].path, `/oast/${probeRef.tokenId}/${probeRef.hmacSig}/sub`);
+      assert.equal(hits[1].path, `/oast/${probeRef.tokenId}/${probeRef.hmacSig}`);
+      assert.equal(JSON.stringify(hits).includes('LEAKED_QUERY_TOK'), false);
+      assert.equal(JSON.stringify(hits).includes('LEAKED_ROOT_SECRET'), false);
+    } finally {
+      await mgr.stop();
+    }
+  });
+
+  test('FINDING-13: local-dns-http and OastDnsServer enforce 253-char DNS limit on baseDomain and generateProbe', async () => {
+    const domain209 = `${'a'.repeat(50)}.${'b'.repeat(50)}.${'c'.repeat(50)}.${'d'.repeat(50)}.local`;
+    assert.equal(domain209.length, 209);
+
+    assert.throws(
+      () => new OastDnsServer({ baseDomain: domain209 }),
+      /207|253|too long/i
+    );
+
+    assert.throws(
+      () => new OastProviderManager({ mode: 'local-dns-http', baseDomain: domain209 }),
+      /207|253|too long/i
+    );
+
+    // Mutated baseDomain after construction is also rejected by issueProbe() and generateProbe()
+    const dnsSrv = new OastDnsServer({ baseDomain: 'oast.local' });
+    dnsSrv.baseDomain = domain209;
+    assert.throws(
+      () => dnsSrv.issueProbe({ checkId: 'xxe', target: 'https://app.example' }),
+      /253-char DNS limit|too long/i
+    );
+
+    const localMgr = new OastProviderManager({
+      mode: 'local-dns-http',
+      host: '127.0.0.1',
+      httpPort: 0,
+      dnsPort: 0,
+      baseDomain: 'oast.local'
+    });
+    await localMgr.start();
+    try {
+      localMgr.dnsServer.baseDomain = domain209;
+      assert.throws(
+        () => localMgr.generateProbe({ checkId: 'ssrf', target: 'https://app.example' }),
+        /253-char DNS limit|too long/i
+      );
+      assert.equal(localMgr.httpServer.tokens.size, 0, 'Failed generateProbe must not leak orphaned httpServer token');
+    } finally {
+      await localMgr.stop();
+    }
+
+    // Boundary: exact 207-char baseDomain succeeds and yields <= 253-char dnsHost
+    const domain207 = `${'a'.repeat(50)}.${'b'.repeat(50)}.${'c'.repeat(50)}.${'d'.repeat(48)}.local`;
+    assert.equal(domain207.length, 207);
+    const maxMgr = new OastProviderManager({
+      mode: 'local-dns-http',
+      host: '127.0.0.1',
+      httpPort: 0,
+      dnsPort: 0,
+      baseDomain: domain207
+    });
+    await maxMgr.start();
+    try {
+      const probe = maxMgr.generateProbe({ checkId: 'ssrf', target: 'https://app.example' });
+      assert.equal(probe.dnsHost.length, 253);
+    } finally {
+      await maxMgr.stop();
+    }
   });
 });

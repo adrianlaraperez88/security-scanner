@@ -1,3 +1,5 @@
+import { redactOastCallbackSignaturesInText } from '../core/oast-server.js';
+
 export const tags = ['all', 'api', 'node', 'python', 'php', 'java', 'spring', 'nextjs'];
 
 export const meta = {
@@ -179,26 +181,38 @@ export async function run(targetInput, fetchWithRetry, options = {}) {
       options.oastWaitMs ?? 500
     );
     if (interaction) {
-      const oastQuote = `OAST callback verified token=${probe.tokenId} (${interaction.method} ${interaction.path})`;
-      const responseQuote = extractResponseQuote(oastRes);
-      const evidenceQuotes = responseQuote ? [oastQuote, responseQuote] : [oastQuote];
+      const safeCallbackUrl = redactOastCallbackSignaturesInText(probe.callbackUrl);
+      const safeOastProbeUrl = redactOastCallbackSignaturesInText(oastProbeUrl);
+      const interactionMethod = interaction.method || (interaction.protocol ? String(interaction.protocol).toUpperCase() : 'CALLBACK');
+      const rawInteractionTarget = interaction.path || (interaction.qname ? `dns:${interaction.qname}` : '');
+      const safeInteractionPath = redactOastCallbackSignaturesInText(rawInteractionTarget);
+      const oastQuote = redactOastCallbackSignaturesInText(
+        `OAST callback verified token=${probe.tokenId} (${interactionMethod} ${safeInteractionPath})`
+      );
+      const rawResponseQuote = extractResponseQuote(oastRes);
+      const responseQuote = rawResponseQuote ? redactOastCallbackSignaturesInText(rawResponseQuote) : null;
+      const evidenceQuotes = (responseQuote ? [oastQuote, responseQuote] : [oastQuote])
+        .map(q => redactOastCallbackSignaturesInText(q));
+      const issueText = redactOastCallbackSignaturesInText(
+        `Parameter "${paramToTest}" triggered a verified out-of-band HTTP callback to OAST token "${probe.tokenId}" (${interactionMethod} ${safeInteractionPath}).`
+      );
       return {
         name: meta.title,
         checkId: meta.id,
         target: primaryTarget,
-        url: oastProbeUrl,
+        url: safeOastProbeUrl,
         status: 'VULNERABLE',
         severity: 'CRITICAL',
         findings: [
           {
             parameter: paramToTest,
-            probeUrl: probe.callbackUrl,
+            probeUrl: safeCallbackUrl,
             tokenId: probe.tokenId,
-            url: oastProbeUrl,
+            url: safeOastProbeUrl,
             status: oastRes?.status ?? 0,
             matchedSignal: oastQuote,
             oastVerified: true,
-            issue: `Parameter "${paramToTest}" triggered a verified out-of-band HTTP callback to OAST token "${probe.tokenId}" (${interaction.method} ${interaction.path}).`
+            issue: issueText
           }
         ],
         evidenceQuotes,
@@ -206,7 +220,9 @@ export async function run(targetInput, fetchWithRetry, options = {}) {
         reproVerified: true,
         oastVerified: true,
         ...(oastRes?.trafficId ? { trafficId: oastRes.trafficId } : {}),
-        detail: `Parameter "${paramToTest}" triggered a cryptographically verified blind OAST callback (token=${probe.tokenId}).`
+        detail: redactOastCallbackSignaturesInText(
+          `Parameter "${paramToTest}" triggered a cryptographically verified blind OAST callback (token=${probe.tokenId}).`
+        )
       };
     }
   }

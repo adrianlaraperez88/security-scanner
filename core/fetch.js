@@ -10,6 +10,11 @@ import {
   canonicalizeIpAddress
 } from './validator.js';
 import { evaluateAssetGate, TargetPinStore } from './guard.js';
+import {
+  redactOastCallbackSignaturesInText,
+  redactOastCallbackSignaturesInHeaders,
+  redactOastCallbackSignaturesInBuffer
+} from './oast-server.js';
 
 const NATIVE_GLOBAL_FETCH = globalThis.fetch;
 
@@ -925,21 +930,32 @@ export async function fetchWithRetry(url, options = {}, retries = 2, timeout = 1
 
         if (trafficStore && typeof trafficStore.recordExchange === 'function') {
           try {
+            const scrubbedUrl = redactOastCallbackSignaturesInText(currentUrl);
+            const scrubbedReqHeaders = redactOastCallbackSignaturesInHeaders(reqHeaders);
+            const scrubbedReqBody = !reqBody
+              ? ''
+              : Buffer.isBuffer(reqBody) || reqBody instanceof Uint8Array
+                ? redactOastCallbackSignaturesInBuffer(reqBody)
+                : redactOastCallbackSignaturesInText(typeof reqBody === 'string' ? reqBody : String(reqBody));
+            const scrubbedResHeaders = redactOastCallbackSignaturesInHeaders(hopResult.headers);
+            const scrubbedResBody = hopResult.text
+              ? redactOastCallbackSignaturesInText(hopResult.text)
+              : '';
             const rec = trafficStore.recordExchange({
               taskId: taskId || null,
               source: opts.trafficSource || 'scanner',
               method: reqMethod,
-              url: currentUrl,
+              url: scrubbedUrl,
               status: hopResult.status,
               statusCode: hopResult.status,
-              reqHeaders,
-              requestHeaders: reqHeaders,
-              reqBody: reqBody || '',
-              requestBody: reqBody || '',
-              resHeaders: hopResult.headers,
-              responseHeaders: hopResult.headers,
-              resBody: hopResult.text || '',
-              responseBody: hopResult.text || '',
+              reqHeaders: scrubbedReqHeaders,
+              requestHeaders: scrubbedReqHeaders,
+              reqBody: scrubbedReqBody,
+              requestBody: scrubbedReqBody,
+              resHeaders: scrubbedResHeaders,
+              responseHeaders: scrubbedResHeaders,
+              resBody: scrubbedResBody,
+              responseBody: scrubbedResBody,
               durationMs
             });
             if (rec && rec.id) {

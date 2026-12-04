@@ -6,6 +6,10 @@ Security Scanner v2.8 provides network-layer target discovery, direct origin soc
 
 ## 1. Discovering & Scanning Real / Origin IPs Behind CDN/WAF (`--get-real-ip`, `--scan-real-ip`, `POST /api/real-ip`)
 
+![Tab 1 New Scan, Tech Detection, Origin IP and 22 Profiles](media/01-new-scan-and-profiles.gif)
+
+> 🎥 **HD Video:** [Play `01-new-scan-and-profiles.mp4`](media/01-new-scan-and-profiles.mp4)
+
 When a target website sits behind a CDN or WAF (Cloudflare, AWS CloudFront, Fastly, Akamai, Imperva, Sucuri), `core/real-ip-finder.js` combines DNS `A`/`AAAA`/`CNAME` inspection, `CDN_CIDR_PROVIDERS` fingerprinting, SPF `v=spf1` records, MX mail hosts (filtering out third-party mail relays like Google/Outlook), unproxied origin subdomains (`direct.`, `origin.`, `cpanel.`, `staging.`, etc.), and HTTP origin-leak headers (`X-Origin-IP`, `X-Backend-IP`, `X-Real-Server-IP`, `X-Upstream-Addr`, `X-Host-IP`) to discover and differentially verify the true origin server IP.
 
 ### CLI Usage
@@ -175,9 +179,9 @@ secscan --easm example.com --json
 | `interactsh` | External Interactsh-compatible relay (`--oast-relay <url>`) | Public/internet-facing targets behind NAT/firewalls |
 | `remote-relay` | Custom HTTPS OAST relay server (`--oast-relay <url>`) | Self-hosted enterprise OAST relay infrastructure |
 
-![OAST Blind Callback Mode Walkthrough](media/oast-blind-callback-flow.gif)
+![OAST Blind Callback Generator, Self-Test and Live Telemetry](media/02-oast-blind-callbacks.gif)
 
-> 📖 **Full Interactive Guide & Video Demos:** [📡 OAST Blind Callback Mode Guide](oast-blind-callbacks.md) · [Web UI MP4](media/oast-blind-callback-flow.mp4) · [CLI MP4](media/cli-oast-demo.mp4)
+> 📖 **Full Interactive Guide & Video Demos:** [📡 OAST Blind Callback Mode Guide](oast-blind-callbacks.md) · [Web UI MP4](media/02-oast-blind-callbacks.mp4) · [CLI MP4](media/cli-oast-demo.mp4)
 
 - **Cryptographic Callback Binding**: Probes emit HMAC-signed paths (`/oast/<tokenId>/<hmacSig>`) and DNS hostnames (`<tokenId>.<hmacSig>.<domain>`), verifying callback tokens in constant time so random scanners or crawlers cannot forge OAST hits.
 - **Relay SSRF Protection**: Remote `--oast-relay` URLs are validated with `validateTargetUrl` and `resolveAndValidateTarget`, supporting optional `SECSCAN_OAST_TOKEN` bearer authentication.

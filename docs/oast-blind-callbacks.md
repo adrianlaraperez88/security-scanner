@@ -8,11 +8,11 @@ Instead of guessing from response timing or error messages, Security Scanner inj
 
 ## 🎬 Interactive Walkthroughs (GIF & MP4)
 
-### 1. Web UI Walkthrough — Smart `auto` Mode, Multi-Protocol Options & Live SSE Feed
+### 1. Web UI Walkthrough — Local OAST Callback Generator, Loopback Self-Test & Live Telemetry
 
-![Web UI OAST Blind Callback Mode Walkthrough](media/oast-blind-callback-flow.gif)
+![Web UI OAST Blind Callback Generator, Self-Test and Live Telemetry](media/02-oast-blind-callbacks.gif)
 
-> 🎥 **HD Video:** [Download / Play `oast-blind-callback-flow.mp4`](media/oast-blind-callback-flow.mp4)
+> 🎥 **HD Video:** [Download / Play `02-oast-blind-callbacks.mp4`](media/02-oast-blind-callbacks.mp4)
 
 ### 2. CLI Walkthrough — Ephemeral Local Listener, HMAC Proof & Anti-Spoofing
 
@@ -80,7 +80,41 @@ Configured via **Web UI** (`Tab 1 → ⚙️ Advanced Options → OAST Blind Cal
    - Switch to **`local-dns-http`** to test both DNS + HTTP blind callbacks locally.
    - Switch to **`interactsh`** or **`remote-relay`** and enter your HTTPS endpoint in **`OAST Relay URL`** (`#opt-oast-relay`) when scanning public internet targets.
    - Switch to **`off`** to disable OAST completely.
-5. Click **`🚀 Start Security Scan`** and watch the **Live Activity Feed** (`#live-activity-feed`) for the `📡 OAST blind callback listener active (...)` status event.
+5. Click **`🚀 Start Security Scan`** and watch both **`#live-oast-panel`** (real-time OAST monitor) and **Live Activity Feed** (`#live-activity-feed`) for the `📡 OAST blind callback listener active (...)` status event and incoming verified callbacks.
+
+---
+
+## 📡 Live UI OAST Telemetry & Interactive OAST Workbench
+
+Security Scanner v2.8 surfaces OAST activity across **three synchronized Web UI panels** and a dedicated **Interactive OAST Workbench API**:
+
+### 1. Tab 1 Live SSE Telemetry (`#live-oast-panel`)
+During an active scan in **Tab 1 (`🚀 New Scan`)**, `#live-oast-panel` listens to SSE events from `GET /api/scan/:id/stream`:
+- **`oast_status` events**: Updates the requested $\rightarrow$ resolved mode pill (`#live-oast-mode-pill`, e.g., `auto → local-http`), active endpoint (`#live-oast-endpoint`), and resolution reason (`#live-oast-reason`).
+- **`oast_interaction` events**: Streams verified out-of-band hits in real time into `#live-oast-interactions` and increments `#live-oast-hits-pill` (`N Verified Hits`).
+
+### 2. Tab 2 Scan Results OAST Telemetry Card (`#results-oast-card`)
+When a scan completes (or when loading a historical scan), **Tab 2 (`📊 Scan Results & Evidence`)** renders `#results-oast-card` (reachable via the **`📡 OAST`** quick-jump pill) from `result.oastSummary` (`mode`, `resolvedMode`, `reason`, `enabled`, `httpBaseUrl`, `httpPort`, `dnsPort`, `baseDomain`, `relayUrl`, `issuedTokensCount`, `verifiedInteractionsCount`, `interactions`, `interactionsTruncated`).
+
+### 3. Tab 10 Interactive OAST Callback Workbench (`#es-oast-workbench-card`)
+Open **Tab 10 (`🏢 DevSecOps & Enterprise`) → `🕸️ SPA & OAST Discovery`** to access `#es-oast-workbench-card` (**`📡 Local OAST Callback Generator & Live Inspector`**):
+- **`▶️ Start Local Listener`**: Starts a tenant-scoped loopback-bound listener (`local-http` or `local-dns-http`) on `127.0.0.1` (ephemeral OS-assigned port).
+- **`🔑 Generate Callback URL`**: Mints an HMAC-SHA256 signed probe URL (`/oast/<tokenId>/<hmacSig>`) and DNS label with optional `checkId` / `parameter` labels, plus **`📋 Copy URL`** for manual SSRF/XXE testing.
+- **`🧪 Run Loopback Self-Test`**: Fires a genuine loopback callback (`200 oast_ack_<tokenId>`) and a forged-signature probe (`403` rejected) directly against the active `127.0.0.1` listener to verify end-to-end cryptographic anti-spoofing.
+- **`🔄 Refresh Hits`**: Polls issued probes and verified incoming callbacks (with masked HMAC previews and redacted sensitive headers).
+- **`⏹️ Stop Listener`**: Shuts down the active tenant listener immediately.
+
+### Interactive OAST Workbench REST API (`/api/oast/workbench/*`)
+
+| Method & Path | RBAC Permission | Request / Purpose | Security Controls |
+|---|---|---|---|
+| `GET /api/oast/workbench/status` | `scans:read` | Return current tenant listener state (`running`, `mode`, `httpBaseUrl`, `dnsPort`, `issuedProbes`, `interactions`, `idleTimeoutMs`) | Strict tenant isolation (`callerTenantId`), refreshes idle activity timer |
+| `POST /api/oast/workbench/start` | `scans:write` | Start tenant workbench listener (`{ mode: "local-http" \| "local-dns-http" }`) | Loopback-only `127.0.0.1` binding (port `0`), max `4` concurrent tenant workbenches, `15-min` idle auto-stop |
+| `POST /api/oast/workbench/probe` | `scans:write` | Generate a signed callback URL (`{ checkId?, target?, parameter? }`) returning `201` with `callbackUrl`, `dnsHost`, `hmacPreview`, `expiresAt` | Control-char sanitization (`<= 128` chars), masked `hmacPreview` in response |
+| `POST /api/oast/workbench/self-test` | `scans:write` | Verify genuine loopback callback (`200`) vs. tampered HMAC rejection (`403`) on the active listener (`{}`) | **Zero-SSRF**: rejects external `url`/`callbackUrl`/`httpUrl`/`targetUrl`/`endpoint`/`host`/`port` keys (`400`) and connects strictly to `127.0.0.1:<actualPort>` |
+| `POST /api/oast/workbench/stop` | `scans:write` | Stop the caller tenant's active OAST workbench listener (`{}`) | Tenant-scoped shutdown (`{ stopped: true, running: false }`) |
+
+> **Privacy & Redaction:** All UI and workbench responses mask raw HMAC signatures (`maskOastHmacSig`) and redact sensitive HTTP callback headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, etc. via `serializeOastInteractionForUi`).
 
 ---
 

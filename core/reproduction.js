@@ -1,5 +1,6 @@
 import { URL } from 'node:url';
 import net from 'node:net';
+import { redactOastCallbackSignaturesInText } from './oast-server.js';
 
 const SENSITIVE_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-access-token|x-csrf-token)$/i;
 const DEFAULT_NOISE_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 'host', 'content-length']);
@@ -13,6 +14,27 @@ const NON_HTTP_PROTOCOLS = new Set(['rtsp:', 'rtsps:', 'tcp:', 'udp:', 'ssh:', '
 
 function stripControlChars(value) {
   return String(value ?? '').replace(CONTROL_CHAR_RE, ' ').trim();
+}
+
+function redactOastValue(value) {
+  if (typeof value === 'string') return redactOastCallbackSignaturesInText(value);
+  if (Array.isArray(value)) return value.map(redactOastValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactOastValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function redactOastHeaders(headers = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    out[k] = typeof v === 'string' ? redactOastCallbackSignaturesInText(v) : v;
+  }
+  return out;
 }
 
 function normalizeHttpUrl(rawUrl) {
@@ -307,9 +329,11 @@ export function createTrackedFetch(baseFetch) {
   const trackedFetch = async function trackedFetch(url, opts = {}, ...rest) {
     const safeOpts = opts && typeof opts === 'object' ? opts : {};
     const reqMethod = String(safeOpts.method || 'GET').toUpperCase();
-    const reqHeaders = sanitizeHeadersForRepro(safeOpts.headers);
+    const reqHeaders = redactOastHeaders(sanitizeHeadersForRepro(safeOpts.headers));
     const bodyPreview = (safeOpts.body !== undefined && safeOpts.body !== null)
-      ? stripControlChars(typeof safeOpts.body === 'string' ? safeOpts.body : JSON.stringify(safeOpts.body)).slice(0, MAX_BODY_PREVIEW)
+      ? redactOastCallbackSignaturesInText(
+          stripControlChars(typeof safeOpts.body === 'string' ? safeOpts.body : JSON.stringify(safeOpts.body))
+        ).slice(0, MAX_BODY_PREVIEW)
       : null;
 
     let res;
@@ -319,11 +343,11 @@ export function createTrackedFetch(baseFetch) {
       if (traces.length < MAX_TRACES_PER_CHECK) {
         traces.push({
           method: reqMethod,
-          url: normalizeHttpUrl(url) || stripControlChars(url),
+          url: redactOastCallbackSignaturesInText(normalizeHttpUrl(url) || stripControlChars(url)),
           headers: reqHeaders,
           bodyPreview,
           status: null,
-          error: stripControlChars(err?.message || 'Request failed').slice(0, 160),
+          error: redactOastCallbackSignaturesInText(stripControlChars(err?.message || 'Request failed')).slice(0, 160),
           responseSnippet: '',
           responseBody: '',
           trafficId: null
@@ -335,9 +359,10 @@ export function createTrackedFetch(baseFetch) {
     if (traces.length < MAX_TRACES_PER_CHECK) {
       const text = typeof res?.text === 'string' ? res.text : '';
       const rawWindow = text.length > MAX_TRACE_BODY_LEN ? text.trimStart().slice(0, MAX_TRACE_BODY_LEN + 256) : text;
-      const cleanText = stripControlChars(rawWindow);
-      const reqUrl = normalizeHttpUrl(url) || stripControlChars(url);
-      const finalUrl = normalizeHttpUrl(res?.finalUrl || res?.url) || reqUrl;
+      const cleanText = redactOastCallbackSignaturesInText(stripControlChars(rawWindow));
+      const reqUrl = redactOastCallbackSignaturesInText(normalizeHttpUrl(url) || stripControlChars(url));
+      const rawFinalUrl = normalizeHttpUrl(res?.finalUrl || res?.url);
+      const finalUrl = rawFinalUrl ? redactOastCallbackSignaturesInText(rawFinalUrl) : reqUrl;
       traces.push({
         method: reqMethod,
         url: reqUrl,
@@ -667,14 +692,18 @@ export function buildReproductionContext(finding, options = {}) {
     normalizeHttpUrl(custom?.url) ||
     normalizeHttpUrl(triggerTrace?.url) ||
     fallbackUrl;
+  if (url) {
+    url = redactOastCallbackSignaturesInText(url);
+  }
 
-  const requestHeaders = sanitizeHeadersForRepro({
+  const requestHeaders = redactOastHeaders(sanitizeHeadersForRepro({
     ...defaultHeaders,
     ...(triggerTrace?.headers || {}),
     ...(custom?.requestHeaders || custom?.headers || {})
-  });
+  }));
 
-  const body = custom?.body ?? triggerTrace?.bodyPreview ?? null;
+  const rawBody = custom?.body ?? triggerTrace?.bodyPreview ?? null;
+  const body = rawBody !== null && rawBody !== undefined ? redactOastValue(rawBody) : null;
   const responseStatus = isNonHttpMode
     ? (Number.isFinite(Number(custom?.responseStatus ?? triggerTrace?.status))
         ? Number(custom?.responseStatus ?? triggerTrace?.status)
@@ -683,12 +712,13 @@ export function buildReproductionContext(finding, options = {}) {
         ? Number(custom?.responseStatus ?? triggerTrace?.status)
         : null);
 
-  const observedSignal = stripControlChars(
-    custom?.observedSignal || summarizeObservedSignal(finding, triggerTrace)
+  const observedSignal = redactOastCallbackSignaturesInText(
+    stripControlChars(custom?.observedSignal || summarizeObservedSignal(finding, triggerTrace))
   );
-  const payload = custom?.payload !== undefined
+  const rawPayload = custom?.payload !== undefined
     ? (custom.payload ? stripControlChars(custom.payload) : null)
     : inferPayloadHint(finding, { headers: requestHeaders, bodyPreview: body }, url);
+  const payload = rawPayload ? redactOastCallbackSignaturesInText(rawPayload) : null;
 
   const sourceIp = stripControlChars(
     custom?.sourceIp ||
@@ -818,20 +848,28 @@ export function buildReproductionContext(finding, options = {}) {
       }
     }
   }
+  if (url) {
+    url = redactOastCallbackSignaturesInText(url);
+  }
+  if (curl) {
+    curl = redactOastCallbackSignaturesInText(curl);
+  }
 
-  const verifyFix = stripControlChars(
-    custom?.verifyFix ||
-    ((isTcp || isOtherNonHttp) && isValidShellHost(nonHttpHost) && nonHttpPort
-      ? `Apply the remediation, then re-test ${method} port ${nonHttpPort} on ${nonHttpHost} (nc -vz ${shellQuoteSingle(nonHttpHost)} ${nonHttpPort} or PowerShell Test-NetConnection -ComputerName ${nonHttpHost} -Port ${nonHttpPort}) and re-run check "${finding.checkId || finding.name || checkId}" to confirm status transitions to SAFE.`
-      : isRtsp && url
-        ? `Apply the remediation, then replay RTSP ${rtspRequestMethod} against ${url} and re-run check "${finding.checkId || finding.name || checkId}" to confirm status transitions to SAFE.`
-        : (finding.fix || finding.remediation || finding.meta?.defaultFix
-            ? `Apply the remediation, then replay ${method} ${url || 'the endpoint'} and re-run check "${finding.checkId || finding.name || checkId}" to confirm status transitions to SAFE and the triggering indicator no longer appears.`
-            : `Apply the recommended fix and re-run "${finding.checkId || finding.name || checkId}" (or click 1-Click Retest) until status returns SAFE.`))
+  const verifyFix = redactOastCallbackSignaturesInText(
+    stripControlChars(
+      custom?.verifyFix ||
+      ((isTcp || isOtherNonHttp) && isValidShellHost(nonHttpHost) && nonHttpPort
+        ? `Apply the remediation, then re-test ${method} port ${nonHttpPort} on ${nonHttpHost} (nc -vz ${shellQuoteSingle(nonHttpHost)} ${nonHttpPort} or PowerShell Test-NetConnection -ComputerName ${nonHttpHost} -Port ${nonHttpPort}) and re-run check "${finding.checkId || finding.name || checkId}" to confirm status transitions to SAFE.`
+        : isRtsp && url
+          ? `Apply the remediation, then replay RTSP ${rtspRequestMethod} against ${url} and re-run check "${finding.checkId || finding.name || checkId}" to confirm status transitions to SAFE.`
+          : (finding.fix || finding.remediation || finding.meta?.defaultFix
+              ? `Apply the remediation, then replay ${method} ${url || 'the endpoint'} and re-run check "${finding.checkId || finding.name || checkId}" to confirm status transitions to SAFE and the triggering indicator no longer appears.`
+              : `Apply the recommended fix and re-run "${finding.checkId || finding.name || checkId}" (or click 1-Click Retest) until status returns SAFE.`))
+    )
   );
 
   const steps = Array.isArray(custom?.steps) && custom.steps.length > 0
-    ? custom.steps.map(s => stripControlChars(s)).filter(Boolean)
+    ? custom.steps.map(s => redactOastCallbackSignaturesInText(stripControlChars(s))).filter(Boolean)
     : (isTcp || isOtherNonHttp) && isValidShellHost(nonHttpHost) && nonHttpPort
       ? [
           `Run ${method} connectivity probe against ${nonHttpHost}:${nonHttpPort}: nc -vz ${shellQuoteSingle(nonHttpHost)} ${nonHttpPort} (or PowerShell: Test-NetConnection -ComputerName ${nonHttpHost} -Port ${nonHttpPort}).`,
@@ -852,13 +890,15 @@ export function buildReproductionContext(finding, options = {}) {
             verifyFix
           ];
 
-  const summary = stripControlChars(
-    custom?.summary ||
-    ((isTcp || isOtherNonHttp) && isValidShellHost(nonHttpHost) && nonHttpPort
-      ? `${method} ${nonHttpHost}:${nonHttpPort} (${observedSignal})`
-      : isRtsp && url
-        ? `RTSP ${rtspRequestMethod} ${url} (${observedSignal})`
-        : (url ? `${method} ${url}${responseStatus ? ` -> HTTP ${responseStatus}` : ''} (${observedSignal})` : observedSignal))
+  const summary = redactOastCallbackSignaturesInText(
+    stripControlChars(
+      custom?.summary ||
+      ((isTcp || isOtherNonHttp) && isValidShellHost(nonHttpHost) && nonHttpPort
+        ? `${method} ${nonHttpHost}:${nonHttpPort} (${observedSignal})`
+        : isRtsp && url
+          ? `RTSP ${rtspRequestMethod} ${url} (${observedSignal})`
+          : (url ? `${method} ${url}${responseStatus ? ` -> HTTP ${responseStatus}` : ''} (${observedSignal})` : observedSignal))
+    )
   );
 
   const trafficId = finding.trafficId || triggerTrace?.trafficId || null;
@@ -882,18 +922,24 @@ export function buildReproductionContext(finding, options = {}) {
   for (const f of rawEvidenceList.slice(0, 10)) {
     if (!f || typeof f !== 'object') continue;
     const itemPath = f.path || f.endpoint;
+    const rawEvidenceUrl = f.url
+      ? (normalizeHttpUrl(f.url) || normalizeNonHttpUrl(f.url) || stripControlChars(f.url))
+      : '';
     matchedEvidence.push({
-      ...(itemPath ? { path: stripControlChars(itemPath).slice(0, 200) } : {}),
-      ...(f.url ? { url: normalizeHttpUrl(f.url) || normalizeNonHttpUrl(f.url) || stripControlChars(f.url).slice(0, 300) } : {}),
+      ...(itemPath ? { path: redactOastCallbackSignaturesInText(stripControlChars(itemPath)).slice(0, 200) } : {}),
+      ...(rawEvidenceUrl ? { url: redactOastCallbackSignaturesInText(rawEvidenceUrl).slice(0, 300) } : {}),
       ...(f.method ? { method: stripControlChars(f.method).slice(0, 16) } : {}),
       ...(f.status !== undefined && Number.isFinite(Number(f.status)) ? { status: Number(f.status) } : {}),
-      ...(f.matchedSignal || f.signal ? { matchedSignal: stripControlChars(f.matchedSignal || f.signal).slice(0, 140) } : {}),
-      ...(f.preview ? { preview: stripControlChars(f.preview).slice(0, 200) } : {}),
-      ...(f.detail || f.reason || f.issue ? { detail: stripControlChars(f.detail || f.reason || f.issue).slice(0, 220) } : {})
+      ...(f.matchedSignal || f.signal ? { matchedSignal: redactOastCallbackSignaturesInText(stripControlChars(f.matchedSignal || f.signal)).slice(0, 140) } : {}),
+      ...(f.preview ? { preview: redactOastCallbackSignaturesInText(stripControlChars(f.preview)).slice(0, 200) } : {}),
+      ...(f.detail || f.reason || f.issue ? { detail: redactOastCallbackSignaturesInText(stripControlChars(f.detail || f.reason || f.issue)).slice(0, 220) } : {})
     });
   }
   const evidenceQuotes = Array.isArray(finding.evidenceQuotes)
-    ? finding.evidenceQuotes.map(q => stripControlChars(q).slice(0, 200)).filter(Boolean).slice(0, 5)
+    ? finding.evidenceQuotes
+        .map(q => redactOastCallbackSignaturesInText(stripControlChars(q)).slice(0, 200))
+        .filter(Boolean)
+        .slice(0, 5)
     : [];
 
   return {

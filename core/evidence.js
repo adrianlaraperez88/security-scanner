@@ -11,6 +11,11 @@ import {
 import { validateTargetUrl, resolveAndValidateTarget } from './validator.js';
 import { TargetPinStore, evaluateAssetGate } from './guard.js';
 import { isValidSha256, stripHopByHopHeaders } from './traffic.js';
+import {
+  redactOastCallbackSignaturesInText,
+  redactOastCallbackSignaturesInHeaders,
+  redactOastCallbackSignaturesInBuffer
+} from './oast-server.js';
 
 export const MAX_DECOMPRESS_BYTES = 16 * 1024 * 1024; // 16 MiB cap against decompression bombs
 export const MIN_EVIDENCE_QUOTE_LEN = 8;
@@ -700,7 +705,7 @@ export class EvidenceStore {
     const taskId = rawExchange.taskId ?? rawExchange.task_id ?? null;
     const exchangeId = rawExchange.exchangeId ?? rawExchange.exchange_id ?? null;
     const method = String(rawExchange.method || 'GET').toUpperCase();
-    const url = String(rawExchange.url || '');
+    const url = redactOastCallbackSignaturesInText(String(rawExchange.url || ''));
     const statusCode =
       rawExchange.statusCode !== undefined
         ? Number(rawExchange.statusCode)
@@ -710,18 +715,22 @@ export class EvidenceStore {
             ? Number(rawExchange.status)
             : 0;
 
-    const reqHeaders = normalizeHeaders(
-      rawExchange.reqHeaders ??
-        rawExchange.requestHeaders ??
-        rawExchange.req_headers_json ??
-        rawExchange.headers ??
-        {}
+    const reqHeaders = redactOastCallbackSignaturesInHeaders(
+      normalizeHeaders(
+        rawExchange.reqHeaders ??
+          rawExchange.requestHeaders ??
+          rawExchange.req_headers_json ??
+          rawExchange.headers ??
+          {}
+      )
     );
-    const resHeaders = normalizeHeaders(
-      rawExchange.resHeaders ??
-        rawExchange.responseHeaders ??
-        rawExchange.res_headers_json ??
-        {}
+    const resHeaders = redactOastCallbackSignaturesInHeaders(
+      normalizeHeaders(
+        rawExchange.resHeaders ??
+          rawExchange.responseHeaders ??
+          rawExchange.res_headers_json ??
+          {}
+      )
     );
 
     const rawEncoding = String(
@@ -740,15 +749,17 @@ export class EvidenceStore {
       rawExchange.responseBody instanceof Uint8Array;
     const explicitDecompressed = Boolean(rawExchange.resBodyAlreadyDecompressed);
 
-    const reqBuf = toBuffer(
-      rawExchange.reqBodyBuffer ??
-        rawExchange.reqBody ??
-        rawExchange.req_body_text ??
-        rawExchange.requestBody ??
-        rawExchange.body ??
-        ''
+    const reqBuf = redactOastCallbackSignaturesInBuffer(
+      toBuffer(
+        rawExchange.reqBodyBuffer ??
+          rawExchange.reqBody ??
+          rawExchange.req_body_text ??
+          rawExchange.requestBody ??
+          rawExchange.body ??
+          ''
+      )
     );
-    const resBuf = toBuffer(
+    const rawResBuf = toBuffer(
       rawExchange.resBodyBuffer ??
         rawExchange.resBody ??
         rawExchange.res_body_text ??
@@ -757,9 +768,8 @@ export class EvidenceStore {
     );
 
     const reqSha256 = this.writeBlob(reqBuf);
-    const resSha256 = this.writeBlob(resBuf);
 
-    const reqBodyText = reqBuf.toString('utf8');
+    const reqBodyText = redactOastCallbackSignaturesInText(reqBuf.toString('utf8'));
     let effectiveResEncoding = rawEncoding;
     let resBodyText = '';
 
@@ -774,32 +784,36 @@ export class EvidenceStore {
     };
 
     if (!normEnc || normEnc === 'identity' || normEnc === 'none') {
-      resBodyText = decompressBodyBuffer(resBuf, rawEncoding).toString('utf8');
+      resBodyText = decompressBodyBuffer(rawResBuf, rawEncoding).toString('utf8');
     } else if (explicitDecompressed || !hasBinaryResBuffer) {
-      assertWithinMaxBytes(resBuf);
+      assertWithinMaxBytes(rawResBuf);
       effectiveResEncoding = 'identity';
-      resBodyText = resBuf.toString('utf8');
+      resBodyText = rawResBuf.toString('utf8');
     } else if (
       (normEnc === 'gzip' || normEnc === 'x-gzip') &&
-      resBuf.byteLength > 0 &&
-      !isLikelyGzipBuffer(resBuf)
+      rawResBuf.byteLength > 0 &&
+      !isLikelyGzipBuffer(rawResBuf)
     ) {
-      assertWithinMaxBytes(resBuf);
+      assertWithinMaxBytes(rawResBuf);
       effectiveResEncoding = 'identity';
-      resBodyText = resBuf.toString('utf8');
+      resBodyText = rawResBuf.toString('utf8');
     } else {
       try {
-        resBodyText = decompressBodyBuffer(resBuf, rawEncoding).toString('utf8');
+        resBodyText = decompressBodyBuffer(rawResBuf, rawEncoding).toString('utf8');
         effectiveResEncoding = rawEncoding;
       } catch (err) {
         if (err && err.code === 'ERR_BUFFER_TOO_LARGE') {
           throw err;
         }
-        assertWithinMaxBytes(resBuf);
+        assertWithinMaxBytes(rawResBuf);
         effectiveResEncoding = 'identity';
-        resBodyText = resBuf.toString('utf8');
+        resBodyText = rawResBuf.toString('utf8');
       }
     }
+
+    resBodyText = redactOastCallbackSignaturesInText(resBodyText);
+    const resBuf = redactOastCallbackSignaturesInBuffer(rawResBuf, effectiveResEncoding);
+    const resSha256 = this.writeBlob(resBuf);
 
     const reqHeadersJson = JSON.stringify(reqHeaders);
     const resHeadersJson = JSON.stringify(resHeaders);
@@ -876,10 +890,17 @@ export class EvidenceStore {
       .get(snapshotId);
     if (!row) return null;
 
-    const reqHeaders = normalizeHeaders(row.req_headers_json);
-    const resHeaders = normalizeHeaders(row.res_headers_json);
-    const reqBodyBuffer = isValidSha256(row.req_sha256) ? this.readBlob(row.req_sha256) : null;
-    const resBodyBuffer = isValidSha256(row.res_sha256) ? this.readBlob(row.res_sha256) : null;
+    const reqHeaders = redactOastCallbackSignaturesInHeaders(normalizeHeaders(row.req_headers_json));
+    const resHeaders = redactOastCallbackSignaturesInHeaders(normalizeHeaders(row.res_headers_json));
+    const safeUrl = redactOastCallbackSignaturesInText(String(row.url || ''));
+    const safeReqBodyText = redactOastCallbackSignaturesInText(String(row.req_body_text || ''));
+    const safeResBodyText = redactOastCallbackSignaturesInText(String(row.res_body_text || ''));
+    const rawReqBlob = isValidSha256(row.req_sha256) ? this.readBlob(row.req_sha256) : null;
+    const rawResBlob = isValidSha256(row.res_sha256) ? this.readBlob(row.res_sha256) : null;
+    const reqBodyBuffer = rawReqBlob ? redactOastCallbackSignaturesInBuffer(rawReqBlob) : null;
+    const resBodyBuffer = rawResBlob
+      ? redactOastCallbackSignaturesInBuffer(rawResBlob, row.res_encoding || '')
+      : null;
 
     return {
       id: row.id,
@@ -892,19 +913,19 @@ export class EvidenceStore {
       resSha256: row.res_sha256,
       res_sha256: row.res_sha256,
       method: row.method,
-      url: row.url,
+      url: safeUrl,
       statusCode: row.status_code,
       status_code: row.status_code,
       reqHeaders,
       resHeaders,
-      req_headers_json: row.req_headers_json,
-      res_headers_json: row.res_headers_json,
-      reqBodyText: row.req_body_text,
-      req_body_text: row.req_body_text,
-      reqBody: row.req_body_text,
-      resBodyText: row.res_body_text,
-      res_body_text: row.res_body_text,
-      resBody: row.res_body_text,
+      req_headers_json: JSON.stringify(reqHeaders),
+      res_headers_json: JSON.stringify(resHeaders),
+      reqBodyText: safeReqBodyText,
+      req_body_text: safeReqBodyText,
+      reqBody: safeReqBodyText,
+      resBodyText: safeResBodyText,
+      res_body_text: safeResBodyText,
+      resBody: safeResBodyText,
       reqBodyBuffer,
       resBodyBuffer,
       resEncoding: row.res_encoding,
@@ -970,13 +991,15 @@ export class EvidenceStore {
     }
 
     const id = crypto.randomUUID();
+    const safeQuote = redactOastCallbackSignaturesInText(String(quote || ''));
+    const safeNote = redactOastCallbackSignaturesInText(String(note || ''));
     this.db
       .prepare(
         `INSERT INTO finding_evidence_bindings (
           id, finding_id, snapshot_id, role, quote, note, evidence_version, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, findingId, snapshotId, normRole, String(quote || ''), String(note || ''), nextVersion, now);
+      .run(id, findingId, snapshotId, normRole, safeQuote, safeNote, nextVersion, now);
 
     const reportStale = nextVersion > reportVersion;
 
@@ -987,8 +1010,8 @@ export class EvidenceStore {
       snapshotId,
       snapshot_id: snapshotId,
       role: normRole,
-      quote: String(quote || ''),
-      note: String(note || ''),
+      quote: safeQuote,
+      note: safeNote,
       evidenceVersion: nextVersion,
       evidence_version: nextVersion,
       reportEvidenceVersion: reportVersion,

@@ -6,6 +6,7 @@
   <title>Security Scanner 2.8 · Autonomous Security Verification Platform</title>
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/enterprise-suite.css">
+  <link rel="stylesheet" href="/docs-hub.css">
 </head>
 <body>
   <div class="app-layout">
@@ -63,10 +64,15 @@
           <span class="tab-icon">🏢</span>
           <span>DevSecOps &amp; Enterprise</span>
         </button>
+        <button type="button" class="tab-btn" data-tab="docs-guides" role="tab" aria-selected="false" aria-controls="tab-docs-guides" tabindex="-1" id="tab-btn-docs-guides">
+          <span class="tab-icon">📚</span>
+          <span>Docs &amp; Guides</span>
+        </button>
       </nav>
 
       <div class="header-right">
         <button type="button" id="btn-open-system-doctor" class="btn-secondary btn-small">🩺 System Doctor</button>
+        <button type="button" id="btn-open-docs-guide" class="btn-secondary btn-small">📚 Guide</button>
         <div class="nav-status">
           <span class="status-indicator online" id="server-status-dot"></span>
           <span class="status-text" id="server-status-text">Server Connected</span>
@@ -603,6 +609,20 @@
             </div>
             <div id="live-device-summary" class="live-device-summary hidden"></div>
 
+            <!-- Live OAST Blind Callback Monitor -->
+            <div id="live-oast-panel" class="live-oast-panel hidden">
+              <div class="live-oast-header">
+                <div class="live-oast-title-group">
+                  <span class="live-oast-title">📡 Live OAST Blind Callback Monitor</span>
+                  <span id="live-oast-mode-pill" class="badge-mini info">auto → off</span>
+                  <code id="live-oast-endpoint" class="live-oast-endpoint">Disabled</code>
+                </div>
+                <span id="live-oast-hits-pill" class="badge-mini success">0 Verified Hits</span>
+              </div>
+              <p id="live-oast-reason" class="live-oast-reason"></p>
+              <div id="live-oast-interactions" class="live-oast-interactions" aria-live="polite"></div>
+            </div>
+
             <!-- Live Activity Log Feed -->
             <div class="activity-feed-section">
               <div class="feed-header">
@@ -659,6 +679,7 @@
                 <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="results-crawl-inventory-card">🧭 Menus &amp; Forms (<span id="jump-count-menus">0</span>)</button>
                 <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="results-runtime-sca-card">📦 Libraries / SCA (<span id="jump-count-sca">0</span>)</button>
                 <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="results-api-card">🔌 APIs</button>
+                <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="results-oast-card">📡 OAST</button>
                 <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="action-plan-section">🎯 Priority Fixes</button>
                 <button type="button" class="btn-secondary btn-small results-jump-pill" data-results-jump="findings-container">🔍 All Checks (<span id="jump-count-findings">0</span>)</button>
               </div>
@@ -785,6 +806,9 @@
                 <div class="api-ai-output-card hidden" id="results-api-ai-output"></div>
               </div>
             </div>
+
+            <!-- OAST Blind Callback Telemetry Card -->
+            <div id="results-oast-card" class="stack-strategy-card oast-results-card hidden"></div>
 
             <!-- Discovered Navigation Menus, Submenus & Tested Forms Inventory Card -->
             <div id="results-crawl-inventory-card" class="stack-strategy-card crawl-inventory-card hidden">
@@ -1816,6 +1840,13 @@
       <!-- ================================================================= -->
       <section id="tab-enterprise-suite" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-enterprise-suite">
         <div id="enterprise-suite-root"></div>
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- TAB 11: INTERACTIVE DOCS & VIDEO GUIDES                           -->
+      <!-- ================================================================= -->
+      <section id="tab-docs-guides" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-docs-guides">
+        <div id="docs-hub-root"></div>
       </section>
     </main>
 

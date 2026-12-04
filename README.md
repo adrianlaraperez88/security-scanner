@@ -5,16 +5,29 @@ An autonomous web security verification platform, Burp-class interactive workben
 - **86 Built-in Security Checks** across CVEs (including `cve-django-2026`), injection, modern web, APIs, AI/LLM, supply chain, cloud, headers, CMS, Yii 1/2, and LAN/OS targets
 - **132 Curated CVE Advisories** (`110` Web/Runtime + `22` OS/Edge across `21` ecosystems) — including **100% 2026 Django security coverage** (**33 CVEs** across all 10 monthly releases Feb–Dec 2026, including `CVE-2026-124827`, `CVE-2026-87890`, `CVE-2026-15307`, `CVE-2026-115868`, `CVE-2026-125673`, `CVE-2026-132092`)
 - **11 Tri-State Docker CVE Labs** (including `CVE-2026-124827`) + **`cve-labs/django-2026-live`** multi-version real-Django (`5.2.16` vs. `5.2.19` vs. `5.2.20`) Docker validation harness
-- **10-Tab Web UI Dashboard** (including the `/web-standards` **Tab 10: `🏢 DevSecOps & Enterprise`**) & **22 Scan Profiles** (`smart`, `quick`, `api`, `modern`, `device`, `ops`, `nginx`, `apache`, `spring`, `laravel`, `yii`, `python`, `wordpress`, `full`, etc.)
+- **11-Tab Web UI Dashboard** (including **Tab 10: `🏢 DevSecOps & Enterprise`** and **Tab 11: `📚 Docs & Guides`**) & **22 Scan Profiles** (`smart`, `quick`, `api`, `modern`, `device`, `ops`, `nginx`, `apache`, `spring`, `laravel`, `yii`, `python`, `wordpress`, `full`, etc.)
 - **Zero-Infrastructure** native execution or **`<1s` Docker Live Auto-Sync** (`docker compose`)
 
 ---
 
-## 🎬 Interactive Visual Walkthroughs
+## 🎬 Interactive Visual Walkthroughs (1 Demo per Functionality)
 
-| 10-Tab Web UI & Enterprise Suite | OAST Blind Callback Mode (`auto` + Multi-Protocol) |
+> 🖼️ **Full Gallery:** Open [**🎬 Interactive Visual Guides & Video Gallery**](docs/interactive-visual-guides.md) to watch all **9 dedicated GIF + HD MP4 walkthroughs** with step-by-step takeaways.
+
+| Tab 1: New Scan, Tech Detection, Origin IP & 22 Profiles | OAST Blind Callbacks, Self-Test & Live Telemetry |
 |---|---|
-| ![10-Tab Web UI Tour](docs/media/webui-10-tab-tour.gif)<br/>🎥 [Watch HD Video (`webui-10-tab-tour.mp4`)](docs/media/webui-10-tab-tour.mp4) | ![OAST Blind Callback Flow](docs/media/oast-blind-callback-flow.gif)<br/>🎥 [Watch HD Video (`oast-blind-callback-flow.mp4`)](docs/media/oast-blind-callback-flow.mp4) · [CLI Demo (`cli-oast-demo.mp4`)](docs/media/cli-oast-demo.mp4) |
+| ![New Scan and Profiles](docs/media/01-new-scan-and-profiles.gif)<br/>🎥 [Watch HD Video (`01-new-scan-and-profiles.mp4`)](docs/media/01-new-scan-and-profiles.mp4) | ![OAST Blind Callbacks](docs/media/02-oast-blind-callbacks.gif)<br/>🎥 [Watch HD Video (`02-oast-blind-callbacks.mp4`)](docs/media/02-oast-blind-callbacks.mp4) · [CLI Demo (`cli-oast-demo.mp4`)](docs/media/cli-oast-demo.mp4) |
+
+| Tab 4: Visual `.lsr` Recorder, `{{VAR:name}}` & TOTP MFA | Tab 10: DevSecOps & Enterprise P0–P3 Suite |
+|---|---|
+| ![Login and LSR Studio](docs/media/05-login-lsr-studio.gif)<br/>🎥 [Watch HD Video (`05-login-lsr-studio.mp4`)](docs/media/05-login-lsr-studio.mp4) | ![Enterprise P0-P3 Suite](docs/media/08-enterprise-p0-p3-suite.gif)<br/>🎥 [Watch HD Video (`08-enterprise-p0-p3-suite.mp4`)](docs/media/08-enterprise-p0-p3-suite.mp4) |
+
+**More Per-Functionality Demos (GIF + HD MP4):**
+- **Tab 2 — Scan Results, Runtime SCA, Menus/Forms & S1 Evidence:** [GIF](docs/media/03-scan-results-and-evidence.gif) · [HD MP4](docs/media/03-scan-results-and-evidence.mp4)
+- **Tab 3 — Saved Target Systems, 1-Click Clone, Schedules & Verify Open Issues:** [GIF](docs/media/04-saved-scans-and-schedules.gif) · [HD MP4](docs/media/04-saved-scans-and-schedules.mp4)
+- **Tabs 5–7 — Agent Tasks, Dual-Graph Explorer & Burp Traffic Workbench:** [GIF](docs/media/06-traffic-burp-workbench.gif) · [HD MP4](docs/media/06-traffic-burp-workbench.mp4)
+- **Tabs 8–9 — Past Scans Diff, 86 Checks, 132-CVE DB Audit & Guardrails:** [GIF](docs/media/07-checks-cve-audit-guardrails.gif) · [HD MP4](docs/media/07-checks-cve-audit-guardrails.mp4)
+- **CLI — OAST Blind Callback Verification & Anti-Spoofing:** [GIF](docs/media/cli-oast-demo.gif) · [HD MP4](docs/media/cli-oast-demo.mp4)
 
 ---
 
@@ -22,6 +35,7 @@ An autonomous web security verification platform, Burp-class interactive workben
 
 | Guide | What It Covers |
 |---|---|
+| **[🎬 Interactive Visual Guides & Video Gallery](docs/interactive-visual-guides.md)** | Complete feature-by-feature gallery indexing all **8 Web UI workflow GIFs/HD MP4s** plus the **CLI OAST demo**, with learning takeaways and direct links to deep-dive docs |
 | **[📡 OAST Blind Callback Mode — Interactive Guide (GIFs & Videos)](docs/oast-blind-callbacks.md)** | Complete visual guide to **Out-of-Band Blind SSRF/XXE verification**, smart **`auto`** default mode (auto-enables `local-http` on localhost/private targets, `off` on public targets unless relay URL is set), `local-dns-http` UDP DNS + HTTP listener, `interactsh`, `remote-relay`, HMAC-SHA256 anti-spoofing, and interactive GIF/MP4 demos |
 | **[🔐 Authentication, Visual `.lsr` Recorder, System Variables, RBAC & Secret Vault](docs/authentication-and-lsr.md)** | Dedicated **🔐 Login & LSR Studio** tab (`#tab-login-lsr`), **Top Token/Cookie/LocalStorage Harvester & Local Store Checker** (`#top-auth-token-bar`), **System Variables (`{{VAR:name}}`)**, `#lsr-recorder-backdrop` modal, **Top Failure Diagnostics Banner** (all 9 codes), interactive **Visual `Play` Preview**, 6 action types, RFC 6238 TOTP MFA, plus **P3 Multi-Tenant RBAC (`core/auth-rbac.js`)**, **AES-256-GCM Secret Vault** (`/api/vault/secrets`), & **Zero-Downtime Key Rotation** (`SECSCAN_VAULT_PREVIOUS_KEYS`, `/api/vault/status`, `/api/vault/reencrypt`, `--vault-rotate`) |
 | **[🖥️ 10-Tab Web UI Dashboard, Menus & Workbenches](docs/web-ui-guide.md)** | Walkthrough of the Header & `🩺 System Doctor` modal plus all **10 tabs**: `New Scan` (including P0 `#opt-spa-crawl`, `#opt-oast-mode`, `#opt-oast-relay`), `Scan Results & Evidence`, `Saved Scans`, `Login & LSR Studio`, `Tasks & Sessions`, `Dual-Graph Explorer`, `Traffic & Replay`, `Past Scans & Compare`, `Checks & System Guardrails`, and **Tab 10: `🏢 DevSecOps & Enterprise`** (`#tab-enterprise-suite`) |
@@ -39,7 +53,7 @@ An autonomous web security verification platform, Burp-class interactive workben
 npm run ui
 # or: secscan --ui --port 4321
 ```
-Open `http://127.0.0.1:4321` in your browser (bound strictly to `127.0.0.1` with Host/Origin anti-CSRF validation and CSP hardening).
+Open `http://127.0.0.1:4321` in your browser (bound strictly to `127.0.0.1` with Host/Origin anti-CSRF validation and CSP hardening). The live interactive documentation portal is built right into the Web UI as **Tab 11 (`📚 Docs & Guides`)** AND at standalone **`http://127.0.0.1:4321/docs`** (with direct per-feature deep links like `/docs#oast-blind-callbacks`).
 
 ### 2. CLI Scans & P0–P3 Workflows
 ```bash

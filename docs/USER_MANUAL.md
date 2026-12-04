@@ -13,17 +13,25 @@ Welcome to the **Security Scanner v2.8** User Manual. This guide covers day-to-d
 
 ### 🎬 Interactive Visual Walkthroughs (GIFs & Videos)
 
-#### Full 10-Tab Dashboard & Enterprise Suite Tour
+> 🖼️ **Full Feature Gallery:** Browse all 9 per-functionality GIF & HD MP4 demos in [**🎬 Interactive Visual Guides & Video Gallery**](interactive-visual-guides.md).
 
-![Security Scanner 10-Tab Web UI & Enterprise Suite Tour](media/webui-10-tab-tour.gif)
+#### Saved Target Systems, 1-Click Clone, Schedules & Verify Open Issues
 
-> 🎥 **HD Video:** [Play `webui-10-tab-tour.mp4`](media/webui-10-tab-tour.mp4)
+![Saved Target Systems, 1-Click Clone, Schedules and Verify Open Issues](media/04-saved-scans-and-schedules.gif)
 
-#### OAST Blind Callback Mode (`auto`, `local-dns-http`, `interactsh`, `remote-relay`)
+> 🎥 **HD Video:** [Play `04-saved-scans-and-schedules.mp4`](media/04-saved-scans-and-schedules.mp4)
 
-![OAST Blind Callback Mode Walkthrough](media/oast-blind-callback-flow.gif)
+#### OAST Blind Callback Generator, Loopback Self-Test & Live Telemetry
 
-> 🎥 **HD Video:** [Play `oast-blind-callback-flow.mp4`](media/oast-blind-callback-flow.mp4) · 📖 [Read the full OAST Blind Callback Guide](oast-blind-callbacks.md)
+![OAST Blind Callback Generator, Loopback Self-Test and Live Telemetry](media/02-oast-blind-callbacks.gif)
+
+> 🎥 **HD Video:** [Play `02-oast-blind-callbacks.mp4`](media/02-oast-blind-callbacks.mp4) · 📖 [Read the full OAST Blind Callback Guide](oast-blind-callbacks.md)
+
+#### DevSecOps & Enterprise P0–P3 Suite (11 Tri-State Labs, SBOM/CI Gate, RBAC & Board Reports)
+
+![DevSecOps and Enterprise P0-P3 Suite](media/08-enterprise-p0-p3-suite.gif)
+
+> 🎥 **HD Video:** [Play `08-enterprise-p0-p3-suite.mp4`](media/08-enterprise-p0-p3-suite.mp4)
 
 #### CLI Live OAST Verification & Anti-Spoofing Demo
 
@@ -174,6 +182,7 @@ Open **Tab 10 (`🏢 Enterprise & P0–P3 Suite`, `#tab-enterprise-suite`)** in 
 
 ## 6. Related Guides
 
+- [🎬 Interactive Visual Guides & Video Walkthrough Gallery](interactive-visual-guides.md)
 - [📡 OAST Blind Callback Mode — Interactive Guide (GIFs, Videos & Recipes)](oast-blind-callbacks.md)
 - [🔐 Authentication, Visual `.lsr` Recorder, System Variables, RBAC & Secret Vault](authentication-and-lsr.md)
 - [🖥️ 10-Tab Web UI Dashboard, Menus & Workbenches](web-ui-guide.md)

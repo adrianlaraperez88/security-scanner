@@ -1009,6 +1009,12 @@ body {
   border: 1px solid rgba(46, 160, 67, 0.3);
 }
 
+.badge-mini.info {
+  background: var(--blue-subtle);
+  color: var(--blue);
+  border: 1px solid rgba(88, 166, 255, 0.35);
+}
+
 /* Activity Feed */
 .activity-feed-section {
   display: flex;
@@ -2932,7 +2938,7 @@ body {
 .sessions-split-layout,
 .traffic-split-layout {
   display: grid;
-  grid-template-columns: 340px 1fr;
+  grid-template-columns: 340px minmax(0, 1fr);
   gap: 1rem;
   align-items: start;
 }
@@ -2945,6 +2951,7 @@ body {
   border: 1px solid var(--border-default);
   border-radius: var(--radius-lg);
   padding: 1rem;
+  min-width: 0;
 }
 
 .pane-title {
@@ -3486,9 +3493,13 @@ body {
 
 .split-req-res {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 0.85rem;
   margin-top: 0.85rem;
+}
+
+.split-req-res > * {
+  min-width: 0;
 }
 
 .http-pane-title {
@@ -7004,4 +7015,130 @@ body {
   .workflow-step-arrow {
     display: none;
   }
+}
+
+/* ── Live OAST Monitor (Tab 1) & Results OAST Telemetry Card (Tab 2) ────── */
+.live-oast-panel {
+  margin-top: 0.75rem;
+  background: var(--bg-app);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--blue);
+  border-radius: var(--radius-md);
+  padding: 0.8rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.live-oast-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.live-oast-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.live-oast-title {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.live-oast-endpoint {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--blue);
+  background: var(--blue-subtle);
+  border: 1px solid rgba(88, 166, 255, 0.3);
+  border-radius: var(--radius-sm);
+  padding: 0.12rem 0.45rem;
+  word-break: break-all;
+}
+
+.live-oast-reason {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.live-oast-interactions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 11rem;
+  overflow-y: auto;
+}
+
+.live-oast-row {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--text-main);
+  background: var(--bg-card);
+  border: 1px solid var(--border-muted);
+  border-left: 3px solid var(--yellow);
+  border-radius: var(--radius-sm);
+  padding: 0.35rem 0.6rem;
+  word-break: break-word;
+}
+
+#results-oast-card,
+.oast-results-card {
+  border-left: 4px solid var(--blue);
+}
+
+.oast-summary-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.oast-meta-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--bg-app);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+}
+
+.oast-meta-label {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.oast-meta-value {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--blue);
+  word-break: break-all;
+}
+
+.oast-cell-mono {
+  font-family: var(--font-mono);
+  word-break: break-all;
+  max-width: 18rem;
+}
+
+.oast-cell-ua {
+  max-width: 14rem;
+  word-break: break-word;
+}
+
+.oast-truncation-note,
+.oast-empty-note {
+  margin: 0.5rem 0 0;
+  font-size: 0.84rem;
+  color: var(--text-secondary);
 }

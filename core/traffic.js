@@ -5,6 +5,11 @@ import path from 'node:path';
 import { validateTargetUrl, resolveAndValidateTarget } from './validator.js';
 import { TargetPinStore, evaluateAssetGate } from './guard.js';
 import { inspectJwtToken } from './decoder-comparer.js';
+import {
+  redactOastCallbackSignaturesInText,
+  redactOastCallbackSignaturesInHeaders,
+  redactOastCallbackSignaturesInBuffer
+} from './oast-server.js';
 
 /**
  * SecScan URL Path Template Normalizer (`db.TemplatePath`).
@@ -788,10 +793,10 @@ export class TrafficStore {
     const taskId = working.taskId ?? working.task_id ?? null;
     const source = working.source || 'scanner';
     const method = String(working.method || 'GET').toUpperCase();
-    const url = String(working.url || '');
+    const url = redactOastCallbackSignaturesInText(String(working.url || ''));
     const parsedUrl = parseUrlParts(url, working.host, working.path);
     const host = (working.host || parsedUrl.host).toLowerCase();
-    const urlPath = working.path || parsedUrl.path;
+    const urlPath = redactOastCallbackSignaturesInText(working.path || parsedUrl.path);
     const statusCode =
       working.statusCode !== undefined
         ? Number(working.statusCode)
@@ -801,17 +806,21 @@ export class TrafficStore {
             ? Number(working.status)
             : 0;
 
-    const reqHeaders = normalizeHeaders(
-      working.reqHeaders ?? working.requestHeaders ?? working.req_headers ?? working.headers ?? {}
+    const reqHeaders = redactOastCallbackSignaturesInHeaders(
+      normalizeHeaders(
+        working.reqHeaders ?? working.requestHeaders ?? working.req_headers ?? working.headers ?? {}
+      )
     );
-    const resHeaders = normalizeHeaders(
-      working.resHeaders ?? working.responseHeaders ?? working.res_headers ?? {}
+    const resHeaders = redactOastCallbackSignaturesInHeaders(
+      normalizeHeaders(
+        working.resHeaders ?? working.responseHeaders ?? working.res_headers ?? {}
+      )
     );
 
-    const reqBuf = toBuffer(
+    const rawReqBuf = toBuffer(
       working.reqBody ?? working.requestBody ?? working.req_body ?? working.body ?? ''
     );
-    const resBuf = toBuffer(
+    const rawResBuf = toBuffer(
       working.resBody ??
         working.responseBody ??
         working.res_body ??
@@ -819,10 +828,6 @@ export class TrafficStore {
         working.text ??
         ''
     );
-
-    const reqSize = working.reqSize ?? working.req_size ?? reqBuf.byteLength;
-    const resSize = working.resSize ?? working.res_size ?? resBuf.byteLength;
-    const durationMs = Number(working.durationMs ?? working.duration_ms ?? working.duration ?? 0);
 
     const mimeType =
       working.mimeType ??
@@ -836,6 +841,13 @@ export class TrafficStore {
       getHeaderCaseInsensitive(resHeaders, 'content-encoding') ??
       '';
 
+    const reqBuf = redactOastCallbackSignaturesInBuffer(rawReqBuf);
+    const resBuf = redactOastCallbackSignaturesInBuffer(rawResBuf, resEncoding);
+
+    const reqSize = working.reqSize ?? working.req_size ?? reqBuf.byteLength;
+    const resSize = working.resSize ?? working.res_size ?? resBuf.byteLength;
+    const durationMs = Number(working.durationMs ?? working.duration_ms ?? working.duration ?? 0);
+
     const taintedSensitive = Boolean(working.taintedSensitive ?? working.tainted_sensitive ?? false);
     const rewriteApplied = Boolean(working.rewriteApplied ?? working.rewrite_applied ?? false);
     const originalReqRaw =
@@ -844,12 +856,15 @@ export class TrafficStore {
       working.originalReqJson ??
       working.original_req_json ??
       null;
-    const originalReqJson =
+    const rawOriginalReqJson =
       originalReqRaw === null
         ? null
         : typeof originalReqRaw === 'string'
           ? originalReqRaw
           : JSON.stringify(originalReqRaw);
+    const originalReqJson = rawOriginalReqJson === null
+      ? null
+      : redactOastCallbackSignaturesInText(rawOriginalReqJson);
 
     const createdAt = working.createdAt ?? working.created_at ?? new Date().toISOString();
 
@@ -1005,12 +1020,18 @@ export class TrafficStore {
       .prepare('SELECT * FROM exchange_bodies WHERE exchange_id = ?')
       .get(exchangeId);
 
-    const reqHeaders = normalizeHeaders(row.req_headers_json);
-    const resHeaders = normalizeHeaders(row.res_headers_json);
+    const safeUrl = redactOastCallbackSignaturesInText(String(row.url || ''));
+    const safePath = redactOastCallbackSignaturesInText(String(row.path || ''));
+    const reqHeaders = redactOastCallbackSignaturesInHeaders(normalizeHeaders(row.req_headers_json));
+    const resHeaders = redactOastCallbackSignaturesInHeaders(normalizeHeaders(row.res_headers_json));
+    const reqHeadersJson = JSON.stringify(reqHeaders);
+    const resHeadersJson = JSON.stringify(resHeaders);
     let originalReq = null;
+    let safeOriginalReqJson = row.original_req_json;
     if (row.original_req_json) {
+      safeOriginalReqJson = redactOastCallbackSignaturesInText(row.original_req_json);
       try {
-        originalReq = JSON.parse(row.original_req_json);
+        originalReq = JSON.parse(safeOriginalReqJson);
       } catch {
         originalReq = null;
       }
@@ -1027,14 +1048,16 @@ export class TrafficStore {
       } else if (bodyRow.req_body_inline !== null && bodyRow.req_body_inline !== undefined) {
         reqBodyBuffer = toBuffer(bodyRow.req_body_inline);
       }
-      reqBody = reqBodyBuffer.toString('utf8');
+      reqBodyBuffer = redactOastCallbackSignaturesInBuffer(reqBodyBuffer);
+      reqBody = redactOastCallbackSignaturesInText(reqBodyBuffer.toString('utf8'));
 
       if (bodyRow.res_blob_sha256) {
         resBodyBuffer = this.getBlob(bodyRow.res_blob_sha256) || Buffer.alloc(0);
       } else if (bodyRow.res_body_inline !== null && bodyRow.res_body_inline !== undefined) {
         resBodyBuffer = toBuffer(bodyRow.res_body_inline);
       }
-      resBody = resBodyBuffer.toString('utf8');
+      resBodyBuffer = redactOastCallbackSignaturesInBuffer(resBodyBuffer, bodyRow.res_encoding || '');
+      resBody = redactOastCallbackSignaturesInText(resBodyBuffer.toString('utf8'));
     }
 
     const result = {
@@ -1043,16 +1066,16 @@ export class TrafficStore {
       task_id: row.task_id,
       source: row.source,
       method: row.method,
-      url: row.url,
+      url: safeUrl,
       host: row.host,
-      path: row.path,
+      path: safePath,
       statusCode: row.status_code,
       status_code: row.status_code,
       status: row.status_code,
       reqHeaders,
       resHeaders,
-      req_headers_json: row.req_headers_json,
-      res_headers_json: row.res_headers_json,
+      req_headers_json: reqHeadersJson,
+      res_headers_json: resHeadersJson,
       reqSize: row.req_size,
       req_size: row.req_size,
       resSize: row.res_size,
@@ -1066,7 +1089,7 @@ export class TrafficStore {
       rewriteApplied: Boolean(row.rewrite_applied),
       rewrite_applied: Boolean(row.rewrite_applied),
       originalReq,
-      original_req_json: row.original_req_json,
+      original_req_json: safeOriginalReqJson,
       createdAt: row.created_at,
       created_at: row.created_at,
       reqBlobSha256: bodyRow?.req_blob_sha256 || null,
@@ -1266,13 +1289,14 @@ export class TrafficStore {
    */
   recordStreamMessage({ id = crypto.randomUUID(), exchangeId, direction = 's2c', seq = 0, payload = '' }) {
     const createdAt = new Date().toISOString();
+    const safePayload = redactOastCallbackSignaturesInText(String(payload));
     this.db
       .prepare(
         `INSERT INTO stream_messages (id, exchange_id, direction, seq, payload, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(id, exchangeId, direction, Number(seq), String(payload), createdAt);
-    return { id, exchangeId, direction, seq: Number(seq), payload: String(payload), createdAt };
+      .run(id, exchangeId, direction, Number(seq), safePayload, createdAt);
+    return { id, exchangeId, direction, seq: Number(seq), payload: safePayload, createdAt };
   }
 
   /**
@@ -1887,7 +1911,9 @@ export class TrafficStore {
 
     const groups = new Map();
     for (const r of rows) {
-      const urlTemplate = templateUrlPath(r.path || r.url);
+      const safeRowUrl = redactOastCallbackSignaturesInText(r.url || '');
+      const safeRowPath = redactOastCallbackSignaturesInText(r.path || '');
+      const urlTemplate = templateUrlPath(safeRowPath || safeRowUrl);
       const key = `${r.host}||${r.method}||${urlTemplate}`;
       let g = groups.get(key);
       if (!g) {
@@ -1895,9 +1921,9 @@ export class TrafficStore {
           host: r.host,
           method: r.method,
           urlTemplate,
-          intruderTemplateUrl: r.url.replace(/\/\d+(?=\/|$|\?)/g, '/§1§'),
+          intruderTemplateUrl: safeRowUrl.replace(/\/\d+(?=\/|$|\?)/g, '/§1§'),
           count: 0,
-          sampleUrl: r.url,
+          sampleUrl: safeRowUrl,
           sampleExchangeId: r.id,
           statuses: {},
           lastSeenAt: r.created_at

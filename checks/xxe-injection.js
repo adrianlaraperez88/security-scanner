@@ -1,3 +1,5 @@
+import { redactOastCallbackSignaturesInText } from '../core/oast-server.js';
+
 export const tags = ['all', 'java', 'spring', 'tomcat', 'php', 'python', 'aspnet', 'api'];
 
 export const meta = {
@@ -164,25 +166,37 @@ export async function run(targetInput, fetchWithRetry, options = {}) {
       options.oastWaitMs ?? 500
     );
     if (interaction) {
-      const oastQuote = `OAST callback verified token=${probe.tokenId} (${interaction.method} ${interaction.path})`;
-      const responseQuote = extractResponseQuote(oastRes);
-      const evidenceQuotes = responseQuote ? [oastQuote, responseQuote] : [oastQuote];
+      const safeCallbackUrl = redactOastCallbackSignaturesInText(probe.callbackUrl);
+      const safeTargetUrl = redactOastCallbackSignaturesInText(target);
+      const interactionMethod = interaction.method || (interaction.protocol ? String(interaction.protocol).toUpperCase() : 'CALLBACK');
+      const rawInteractionTarget = interaction.path || (interaction.qname ? `dns:${interaction.qname}` : '');
+      const safeInteractionPath = redactOastCallbackSignaturesInText(rawInteractionTarget);
+      const oastQuote = redactOastCallbackSignaturesInText(
+        `OAST callback verified token=${probe.tokenId} (${interactionMethod} ${safeInteractionPath})`
+      );
+      const rawResponseQuote = extractResponseQuote(oastRes);
+      const responseQuote = rawResponseQuote ? redactOastCallbackSignaturesInText(rawResponseQuote) : null;
+      const evidenceQuotes = (responseQuote ? [oastQuote, responseQuote] : [oastQuote])
+        .map(q => redactOastCallbackSignaturesInText(q));
+      const issueText = redactOastCallbackSignaturesInText(
+        `XML parser at ${safeTargetUrl} resolved external SYSTEM entity &secscanoast; and triggered a verified OAST callback to token "${probe.tokenId}" (${interactionMethod} ${safeInteractionPath}).`
+      );
       return {
         name: meta.title,
         checkId: meta.id,
         target,
-        url: target,
+        url: safeTargetUrl,
         status: 'VULNERABLE',
         severity: 'CRITICAL',
         findings: [
           {
-            url: target,
-            probeUrl: probe.callbackUrl,
+            url: safeTargetUrl,
+            probeUrl: safeCallbackUrl,
             tokenId: probe.tokenId,
             status: oastRes?.status ?? 0,
             matchedSignal: oastQuote,
             oastVerified: true,
-            issue: `XML parser at ${target} resolved external SYSTEM entity &secscanoast; and triggered a verified OAST callback to token "${probe.tokenId}" (${interaction.method} ${interaction.path}).`
+            issue: issueText
           }
         ],
         evidenceQuotes,
@@ -190,7 +204,9 @@ export async function run(targetInput, fetchWithRetry, options = {}) {
         reproVerified: true,
         oastVerified: true,
         ...(oastRes?.trafficId ? { trafficId: oastRes.trafficId } : {}),
-        detail: `XML parser resolved external SYSTEM entity and triggered a cryptographically verified OAST callback (token=${probe.tokenId}).`
+        detail: redactOastCallbackSignaturesInText(
+          `XML parser resolved external SYSTEM entity and triggered a cryptographically verified OAST callback (token=${probe.tokenId}).`
+        )
       };
     }
   }

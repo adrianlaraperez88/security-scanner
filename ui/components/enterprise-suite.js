@@ -805,6 +805,117 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
             </article>
           </div>
         </article>
+
+        <article id="es-oast-workbench-card" class="es-card">
+          <div class="es-card-header">
+            <div>
+              <h3 class="es-card-title">📡 Local OAST Callback Generator &amp; Live Inspector</h3>
+              <p class="es-muted">Start a loopback-bound HMAC-authenticated OAST listener (<code class="es-code">127.0.0.1</code>), generate probe callback URLs, verify anti-spoofing, and inspect verified incoming callbacks.</p>
+            </div>
+            <button type="button" class="es-btn es-btn--secondary es-btn--compact" data-es-action="oast-wb-refresh">🔄 Refresh Hits</button>
+          </div>
+
+          <div id="es-oast-wb-status" class="es-rotation-bar" data-es-role="oast-wb-status">
+            <div class="es-rotation-metrics">
+              <div class="es-rotation-metric">
+                <span class="es-rotation-label">Listener State</span>
+                <span class="es-rotation-value"><span class="es-pill es-pill--neutral">Stopped</span></span>
+              </div>
+              <div class="es-rotation-metric">
+                <span class="es-rotation-label">HTTP Listener</span>
+                <code class="es-code">Not listening</code>
+              </div>
+              <div class="es-rotation-metric">
+                <span class="es-rotation-label">Issued Probes</span>
+                <span class="es-rotation-value">0</span>
+              </div>
+              <div class="es-rotation-metric">
+                <span class="es-rotation-label">Verified Callbacks</span>
+                <span class="es-rotation-value">0</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="es-form-row">
+            <div class="es-field">
+              <label class="es-label" for="es-oast-wb-mode">Listener Mode</label>
+              <select id="es-oast-wb-mode" class="es-select">
+                <option value="local-http">local-http (Loopback HTTP Callback Listener)</option>
+                <option value="local-dns-http">local-dns-http (Loopback UDP DNS + HTTP Listener)</option>
+              </select>
+            </div>
+            <div class="es-field">
+              <label class="es-label" for="es-oast-wb-check">Probe Check / Label (Optional)</label>
+              <input type="text" id="es-oast-wb-check" class="es-input" autocomplete="off" placeholder="e.g. ssrf-manual-probe">
+            </div>
+          </div>
+
+          <div class="es-form-row">
+            <div class="es-field">
+              <label class="es-label" for="es-oast-wb-param">Tested Parameter Label (Optional)</label>
+              <input type="text" id="es-oast-wb-param" class="es-input" autocomplete="off" placeholder="e.g. webhookUrl">
+            </div>
+            <div class="es-field">
+              <span class="es-label">Workbench Controls</span>
+              <div class="es-card-actions">
+                <button type="button" class="es-btn es-btn--primary es-btn--compact" data-es-action="oast-wb-start">▶️ Start Local Listener</button>
+                <button type="button" class="es-btn es-btn--danger es-btn--compact" data-es-action="oast-wb-stop">⏹️ Stop Listener</button>
+                <button type="button" class="es-btn es-btn--secondary es-btn--compact" data-es-action="oast-wb-probe">🔑 Generate Callback URL</button>
+                <button type="button" class="es-btn es-btn--secondary es-btn--compact" data-es-action="oast-wb-selftest">🧪 Run Loopback Self-Test</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="es-oast-wb-feedback" class="es-alert es-hidden" data-es-role="oast-wb-feedback" role="status"></div>
+
+          <div id="es-oast-wb-generated-probe" class="es-oast-probe-box es-hidden" data-es-role="oast-wb-generated-probe"></div>
+
+          <div id="es-oast-wb-selftest-result" class="es-alert es-hidden" data-es-role="oast-wb-selftest-result" role="status"></div>
+
+          <div class="es-stack">
+            <div class="es-stack">
+              <h4 class="es-card-title">🔑 Issued Probes</h4>
+              <div class="es-table-wrap">
+                <table class="es-table">
+                  <thead>
+                    <tr>
+                      <th>Token ID</th>
+                      <th>Masked HMAC</th>
+                      <th>Label / Param</th>
+                      <th>Hits</th>
+                      <th>Expiry</th>
+                    </tr>
+                  </thead>
+                  <tbody id="es-oast-wb-probes-body" data-es-role="oast-wb-probes-body">
+                    <tr><td colspan="5">Start the local listener and generate a callback URL to issue probes.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="es-stack">
+              <h4 class="es-card-title">📥 Verified Incoming Callbacks</h4>
+              <div class="es-table-wrap">
+                <table class="es-table">
+                  <thead>
+                    <tr>
+                      <th>Protocol</th>
+                      <th>Method / Type</th>
+                      <th>Masked Path / QNAME</th>
+                      <th>Source IP</th>
+                      <th>User-Agent</th>
+                      <th>Body Preview</th>
+                      <th>Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody id="es-oast-wb-hits-body" data-es-role="oast-wb-hits-body">
+                    <tr><td colspan="7">No verified incoming callbacks recorded yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </article>
       </section>
 
       <!-- SECTION 3: SBOM & CI GATE -->
@@ -1523,6 +1634,17 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
   const execResultsEl = rootEl.querySelector('[data-es-role="exec-results"]');
   const execHtmlLinkEl = rootEl.querySelector('[data-es-role="exec-html-link"]');
 
+  const oastModeEl = rootEl.querySelector('#es-oast-wb-mode');
+  const oastCheckEl = rootEl.querySelector('#es-oast-wb-check');
+  const oastParamEl = rootEl.querySelector('#es-oast-wb-param');
+  const oastStatusEl = rootEl.querySelector('#es-oast-wb-status');
+  const oastFeedbackEl = rootEl.querySelector('#es-oast-wb-feedback');
+  const oastGeneratedProbeEl = rootEl.querySelector('#es-oast-wb-generated-probe');
+  const oastSelftestResultEl = rootEl.querySelector('#es-oast-wb-selftest-result');
+  const oastProbesBodyEl = rootEl.querySelector('#es-oast-wb-probes-body');
+  const oastHitsBodyEl = rootEl.querySelector('#es-oast-wb-hits-body');
+  let lastGeneratedCallbackUrl = '';
+
   // ── Shared History Scan Loader ──────────────────────────────────────────
   async function loadLatestScanHistory({ includePrevious = false } = {}) {
     const data = await apiFetchJson('/api/history');
@@ -1581,7 +1703,9 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
       const panel = rootEl.querySelector(`#es-subpanel-${t.id}`);
       if (panel) panel.classList.toggle('es-hidden', t.id !== tabId);
     });
-    if (tabId === 'p3-enterprise') {
+    if (tabId === 'p0-discovery') {
+      refreshOastWorkbenchStatus().catch(() => {});
+    } else if (tabId === 'p3-enterprise') {
       refreshAllP3().catch(() => {});
     }
   }
@@ -1732,12 +1856,266 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
   rootEl.querySelector('[data-es-action="refresh-labs"]')?.addEventListener('click', loadCveLabs);
   rootEl.querySelector('[data-es-action="run-labs"]')?.addEventListener('click', e => runTriStateBenchmark(e.currentTarget));
 
-  // ── Section 2: SPA & OAST Jump ──────────────────────────────────────────
+  // ── Section 2: SPA & OAST Jump + Interactive Local OAST Workbench ──────
   rootEl.querySelector('[data-es-action="configure-p0-scan"]')?.addEventListener('click', () => {
     if (typeof opts.onConfigureNewScan === 'function') {
       opts.onConfigureNewScan();
     }
   });
+
+  function renderOastWorkbenchState(snapshot) {
+    const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
+    const running = Boolean(snap.running);
+    const mode = snap.mode ? escapeHtml(snap.mode) : 'off';
+    const httpUrl = snap.httpBaseUrl ? escapeHtml(snap.httpBaseUrl) : 'Not listening';
+    const dnsPort = snap.dnsPort ? escapeHtml(snap.dnsPort) : null;
+    const baseDomain = snap.baseDomain ? escapeHtml(snap.baseDomain) : null;
+    const probes = Array.isArray(snap.probes) ? snap.probes : [];
+    const hits = Array.isArray(snap.interactions) ? snap.interactions : [];
+    const issuedCount = Number.isFinite(Number(snap.issuedTokensCount))
+      ? Number(snap.issuedTokensCount)
+      : probes.length;
+    const hitsCount = Number.isFinite(Number(snap.verifiedInteractionsCount))
+      ? Number(snap.verifiedInteractionsCount)
+      : hits.length;
+
+    if (running && oastModeEl && (snap.mode === 'local-http' || snap.mode === 'local-dns-http')) {
+      oastModeEl.value = snap.mode;
+    }
+
+    if (oastStatusEl) {
+      oastStatusEl.innerHTML = `
+        <div class="es-rotation-metrics">
+          <div class="es-rotation-metric">
+            <span class="es-rotation-label">Listener State</span>
+            <span class="es-rotation-value">
+              <span class="es-pill ${running ? 'es-pill--success' : 'es-pill--neutral'}">${running ? `Running (${mode})` : 'Stopped'}</span>
+            </span>
+          </div>
+          <div class="es-rotation-metric">
+            <span class="es-rotation-label">HTTP Listener</span>
+            <code class="es-code">${httpUrl}</code>
+          </div>
+          ${dnsPort ? `
+          <div class="es-rotation-metric">
+            <span class="es-rotation-label">UDP DNS Port</span>
+            <code class="es-code">127.0.0.1:${dnsPort}${baseDomain ? ` (${baseDomain})` : ''}</code>
+          </div>` : ''}
+          <div class="es-rotation-metric">
+            <span class="es-rotation-label">Issued Probes</span>
+            <span class="es-rotation-value">${issuedCount}</span>
+          </div>
+          <div class="es-rotation-metric">
+            <span class="es-rotation-label">Verified Callbacks</span>
+            <span class="es-rotation-value">${hitsCount}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    if (oastProbesBodyEl) {
+      if (probes.length === 0) {
+        oastProbesBodyEl.innerHTML = `<tr><td colspan="5">${running ? 'No probes issued yet. Click Generate Callback URL.' : 'Start the local listener and generate a callback URL to issue probes.'}</td></tr>`;
+      } else {
+        oastProbesBodyEl.innerHTML = [...probes].reverse().map(p => {
+          const tokenId = escapeHtml(p?.tokenId || '—');
+          const hmacPreview = escapeHtml(p?.hmacPreview || '—');
+          const checkLabel = escapeHtml(p?.checkId || 'workbench-manual');
+          const paramLabel = p?.parameter ? ` / ${escapeHtml(p.parameter)}` : '';
+          const pHits = Number(p?.interactionsCount) || 0;
+          const expiry = p?.expiresAt ? escapeHtml(new Date(p.expiresAt).toLocaleTimeString()) : '—';
+          return `
+            <tr>
+              <td><code class="es-code">${tokenId}</code></td>
+              <td><code class="es-code">${hmacPreview}</code></td>
+              <td>${checkLabel}${paramLabel}</td>
+              <td><span class="es-pill ${pHits > 0 ? 'es-pill--warning' : 'es-pill--neutral'}">${pHits}</span></td>
+              <td>${expiry}</td>
+            </tr>
+          `;
+        }).join('');
+      }
+    }
+
+    if (oastHitsBodyEl) {
+      if (hits.length === 0) {
+        oastHitsBodyEl.innerHTML = '<tr><td colspan="7">No verified incoming callbacks recorded yet.</td></tr>';
+      } else {
+        oastHitsBodyEl.innerHTML = [...hits].reverse().map(h => {
+          const proto = escapeHtml((h?.protocol || (h?.qname ? 'dns' : 'http')).toUpperCase());
+          const methodOrType = h?.method
+            ? escapeHtml(String(h.method).toUpperCase())
+            : (h?.qtype !== undefined && h?.qtype !== null ? escapeHtml(String(h.qtype)) : 'DNS');
+          const maskedPath = escapeHtml(h?.path || h?.qname || '—');
+          const remoteAddr = escapeHtml(h?.remoteAddress || '—');
+          const ua = escapeHtml(h?.userAgent || '—');
+          const bodyPrev = escapeHtml(h?.bodyPreview || '—');
+          const ts = h?.timestamp ? escapeHtml(new Date(h.timestamp).toLocaleTimeString()) : '—';
+          return `
+            <tr>
+              <td><span class="es-pill es-pill--accent">${proto}</span></td>
+              <td><code class="es-code">${methodOrType}</code></td>
+              <td><code class="es-code">${maskedPath}</code></td>
+              <td><code class="es-code">${remoteAddr}</code></td>
+              <td>${ua}</td>
+              <td><code class="es-code">${bodyPrev}</code></td>
+              <td>${ts}</td>
+            </tr>
+          `;
+        }).join('');
+      }
+    }
+  }
+
+  async function refreshOastWorkbenchStatus() {
+    try {
+      const data = await apiFetchJson(`/api/oast/workbench/status?tenantId=${encodeURIComponent(currentTenantId)}`);
+      renderOastWorkbenchState(data);
+    } catch (err) {
+      showAlert(oastFeedbackEl, `Failed to load OAST workbench status: ${err.message}`, 'danger');
+    }
+  }
+
+  async function copyGeneratedCallbackUrl() {
+    if (!lastGeneratedCallbackUrl) {
+      showAlert(oastFeedbackEl, 'Generate a callback URL first before copying.', 'warning');
+      return;
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(lastGeneratedCallbackUrl);
+        showAlert(oastFeedbackEl, 'Copied callback URL to clipboard.', 'success');
+      } else {
+        showAlert(oastFeedbackEl, 'Clipboard API unavailable; copy the callback URL manually from the box below.', 'info');
+      }
+    } catch (err) {
+      showAlert(oastFeedbackEl, `Copy failed (${err.message}); copy the callback URL manually from the box below.`, 'warning');
+    }
+  }
+
+  rootEl.querySelector('[data-es-action="oast-wb-start"]')?.addEventListener('click', async () => {
+    hideAlert(oastFeedbackEl);
+    const mode = oastModeEl?.value || 'local-http';
+    try {
+      const data = await apiFetchJson('/api/oast/workbench/start', {
+        method: 'POST',
+        body: JSON.stringify({ mode, tenantId: currentTenantId })
+      });
+      renderOastWorkbenchState(data);
+      showAlert(
+        oastFeedbackEl,
+        `Local OAST listener started (${data?.mode || mode}) at ${data?.httpBaseUrl || '127.0.0.1'}.`,
+        'success'
+      );
+    } catch (err) {
+      showAlert(oastFeedbackEl, `Could not start OAST listener: ${err.message}`, 'danger');
+    }
+  });
+
+  rootEl.querySelector('[data-es-action="oast-wb-stop"]')?.addEventListener('click', async () => {
+    hideAlert(oastFeedbackEl);
+    try {
+      await apiFetchJson('/api/oast/workbench/stop', {
+        method: 'POST',
+        body: JSON.stringify({ tenantId: currentTenantId })
+      });
+      lastGeneratedCallbackUrl = '';
+      if (oastGeneratedProbeEl) {
+        oastGeneratedProbeEl.classList.add('es-hidden');
+        oastGeneratedProbeEl.innerHTML = '';
+      }
+      if (oastSelftestResultEl) {
+        oastSelftestResultEl.classList.add('es-hidden');
+        oastSelftestResultEl.textContent = '';
+      }
+      renderOastWorkbenchState({ running: false, probes: [], interactions: [] });
+      showAlert(oastFeedbackEl, 'Local OAST listener stopped.', 'info');
+    } catch (err) {
+      showAlert(oastFeedbackEl, `Could not stop OAST listener: ${err.message}`, 'danger');
+    }
+  });
+
+  rootEl.querySelector('[data-es-action="oast-wb-probe"]')?.addEventListener('click', async () => {
+    hideAlert(oastFeedbackEl);
+    const checkId = oastCheckEl?.value?.trim() || 'workbench-manual';
+    const parameter = oastParamEl?.value?.trim() || '';
+    try {
+      const res = await apiFetchJson('/api/oast/workbench/probe', {
+        method: 'POST',
+        body: JSON.stringify({
+          checkId,
+          ...(parameter ? { parameter } : {}),
+          tenantId: currentTenantId
+        })
+      });
+      lastGeneratedCallbackUrl = String(res?.callbackUrl || '');
+      if (oastGeneratedProbeEl) {
+        const ttlMins = Number.isFinite(Number(res?.ttlMs))
+          ? `${Math.max(1, Math.round(Number(res.ttlMs) / 60000))}m`
+          : '15m';
+        const expStr = res?.expiresAt
+          ? escapeHtml(new Date(res.expiresAt).toLocaleTimeString())
+          : '—';
+        oastGeneratedProbeEl.innerHTML = `
+          <div class="es-oast-probe-header">
+            <span class="es-pill es-pill--success">🔑 Fresh HMAC-Bound Callback Ready</span>
+            <span class="es-muted">TTL: ${escapeHtml(ttlMins)} · Expires: ${expStr}</span>
+          </div>
+          <div class="es-oast-probe-url-row">
+            <code class="es-code es-oast-probe-url">${escapeHtml(lastGeneratedCallbackUrl)}</code>
+            <button type="button" class="es-btn es-btn--secondary es-btn--compact" data-es-action="oast-wb-copy">📋 Copy Callback URL</button>
+          </div>
+          ${res?.dnsHost ? `<p class="es-help">DNS Hostname: <code class="es-code">${escapeHtml(res.dnsHost)}</code></p>` : ''}
+        `;
+        oastGeneratedProbeEl.classList.remove('es-hidden');
+        oastGeneratedProbeEl.querySelector?.('[data-es-action="oast-wb-copy"]')?.addEventListener('click', copyGeneratedCallbackUrl);
+      }
+      if (res?.status) {
+        renderOastWorkbenchState(res.status);
+      } else {
+        await refreshOastWorkbenchStatus();
+      }
+      showAlert(oastFeedbackEl, `Generated HMAC-bound callback token ${res?.tokenId || ''}.`, 'success');
+    } catch (err) {
+      showAlert(oastFeedbackEl, `Could not generate callback URL: ${err.message}`, 'danger');
+    }
+  });
+
+  rootEl.querySelector('[data-es-action="oast-wb-selftest"]')?.addEventListener('click', async () => {
+    hideAlert(oastFeedbackEl);
+    try {
+      const res = await apiFetchJson('/api/oast/workbench/self-test', {
+        method: 'POST',
+        body: JSON.stringify({ tenantId: currentTenantId })
+      });
+      if (oastSelftestResultEl) {
+        const validStatus = escapeHtml(res?.validProbe?.status ?? '—');
+        const validBody = escapeHtml(res?.validProbe?.body ?? '');
+        const spoofStatus = escapeHtml(res?.spoofCheck?.status ?? '—');
+        const spoofRejected = Boolean(res?.spoofCheck?.rejected);
+        oastSelftestResultEl.className = `es-alert ${res?.ok ? 'es-alert--success' : 'es-alert--warning'}`;
+        oastSelftestResultEl.innerHTML = `
+          <div class="es-inline-list">
+            <span class="es-pill es-pill--success">✅ Valid HMAC → HTTP ${validStatus} ${validBody}</span>
+            <span class="es-pill ${spoofRejected ? 'es-pill--accent' : 'es-pill--danger'}">🛡️ Spoofed HMAC → HTTP ${spoofStatus} ${spoofRejected ? 'Rejected' : 'Unexpected'}</span>
+          </div>
+        `;
+        oastSelftestResultEl.classList.remove('es-hidden');
+      }
+      if (res?.status) {
+        renderOastWorkbenchState(res.status);
+      } else {
+        await refreshOastWorkbenchStatus();
+      }
+    } catch (err) {
+      if (oastSelftestResultEl) {
+        oastSelftestResultEl.classList.add('es-hidden');
+      }
+      showAlert(oastFeedbackEl, `Loopback self-test failed: ${err.message}`, 'danger');
+    }
+  });
+
+  rootEl.querySelector('[data-es-action="oast-wb-refresh"]')?.addEventListener('click', refreshOastWorkbenchStatus);
 
   // ── Section 3: SBOM + DAST & CI Gate ────────────────────────────────────
   rootEl.querySelector('[data-es-action="load-sample-sbom"]')?.addEventListener('click', () => {

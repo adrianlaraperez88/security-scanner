@@ -2,6 +2,10 @@
 
 Security Scanner v2.8 includes a full stateful target authentication engine (`core/auth-session.js`)—handling form/JSON login macros, **multi-step `.lsr` flows**, **System Variables (`{{VAR:name}}`)**, **Top Failure Diagnostics**, interactive **Visual `Play` Preview**, and RFC 6238 TOTP MFA—alongside **P3 Multi-Tenant RBAC (`core/auth-rbac.js`)** and an **AES-256-GCM Secret Vault (`/api/vault/secrets`)** for securing the scanner platform itself.
 
+![Login and LSR Studio Walkthrough](media/05-login-lsr-studio.gif)
+
+> 🎥 **HD Video:** [Play `05-login-lsr-studio.mp4`](media/05-login-lsr-studio.mp4) · 📖 [All Interactive Visual Guides](interactive-visual-guides.md)
+
 ---
 
 ## 1. Overview of the 3 Authentication Methods

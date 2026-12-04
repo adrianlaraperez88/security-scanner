@@ -1,4 +1,4 @@
-# 🖥️ 10-Tab Web UI Dashboard, Menus & Interactive Workbenches Guide
+# 🖥️ 11-Tab Web UI Dashboard, Menus & Interactive Workbenches Guide
 
 Launch the localhost-hardened Web UI (`127.0.0.1:4321`, anti-CSRF Host/Origin validation, CSP hardening) via:
 
@@ -7,9 +7,8 @@ npm run ui
 # or: secscan --ui --port 4321
 ```
 
-![Security Scanner 10-Tab Web UI Tour](media/webui-10-tab-tour.gif)
-
-> 🎥 **HD Video:** [Play `webui-10-tab-tour.mp4`](media/webui-10-tab-tour.mp4) · 📡 [Watch OAST Blind Callback Demo (`oast-blind-callback-flow.mp4`)](media/oast-blind-callback-flow.mp4)
+> 📚 **Live Documentation Portal:** Explore the interactive documentation portal built directly into the Web UI as **Tab 11 (`📚 Docs & Guides`)** (with the top-header **`📚 Guide`** shortcut) or at standalone **`http://127.0.0.1:4321/docs`**.
+> 🎬 **Full Feature Gallery:** Browse all 9 per-functionality GIF & HD MP4 walkthroughs in [**🎬 Interactive Visual Guides & Video Gallery**](interactive-visual-guides.md). Every tab section below also embeds its dedicated GIF + HD MP4 demo.
 
 ---
 
@@ -24,6 +23,10 @@ Opening **`🩺 System Doctor`** (`#system-doctor-backdrop`) lets you:
 ---
 
 ## Tab 1: `🚀 New Scan` (`#tab-new-scan`)
+
+![Tab 1 New Scan, Tech Detection, Origin IP and 22 Profiles](media/01-new-scan-and-profiles.gif)
+
+> 🎥 **HD Video:** [Play `01-new-scan-and-profiles.mp4`](media/01-new-scan-and-profiles.mp4)
 
 Designed for both guided quick scans and deep technical configurations:
 
@@ -55,16 +58,20 @@ Designed for both guided quick scans and deep technical configurations:
     - **Remote OAST Relay URL (`#opt-oast-relay`)**: Specifies the HTTPS relay endpoint when `interactsh` or `remote-relay` mode is selected (`oastRelay`).
   - **🔐 Compact Website Authentication & `.lsr` Selector (`.lsr-adv-compact-bar`)**: Cleanly choose the Authentication Method (`#adv-auth-method`), pick a saved `.lsr` sequence (`#adv-lsr-select`), or click **`🎬 + Create New .lsr`** (`#btn-adv-create-lsr`), **`🛠️ Manage in LSR Studio`** (`#btn-adv-open-lsr-studio`), **`🎟️ Get Token / Cookie`** (`#btn-adv-get-token`), or **`🔍 Check Local Store`** (`#btn-adv-check-local-store`).
   - **Tech Stack Override (`#adv-tech`)**, **Direct Source / Origin IP Pinning (`#adv-source-ip`)**, **Specific Check/CVE Filter (`#adv-checks`)**, **Custom HTTP Headers (`#custom-headers-input`)**, **`Force All Checks`** (`#opt-force-all`), and **Save to History** (`#adv-save-history`).
-- **Live SSE Progress (`#scan-progress-panel`)**: Real-time phase badge, percentage bar, detected tech chips, pages discovered, live Vulnerable/Suspicious/Safe counters, and streaming activity feed.
+- **Live SSE Progress (`#scan-progress-panel`) & Live OAST Monitor (`#live-oast-panel`)**: Real-time phase badge, percentage bar, detected tech chips, pages discovered, live Vulnerable/Suspicious/Safe counters, streaming activity feed, and **`#live-oast-panel`** showing live `oast_status` mode resolution (`#live-oast-mode-pill`, `#live-oast-endpoint`) and incoming `oast_interaction` verified callback hits (`#live-oast-hits-pill`, `#live-oast-interactions`).
 
 ---
 
 ## Tab 2: `📊 Scan Results & Evidence` (`#tab-scan-results`)
 
+![Tab 2 Scan Results, Runtime SCA, Menus and Forms, S1 Evidence and Exports](media/03-scan-results-and-evidence.gif)
+
+> 🎥 **HD Video:** [Play `03-scan-results-and-evidence.mp4`](media/03-scan-results-and-evidence.mp4)
+
 Inspect executive summaries, technical proofs, and export reports:
 
 - **Executive Results Quick-Jump Navigation & 1-Click Fix Verification Bar (`#results-quick-jump-bar`)**:
-  - Jump directly to `🏆 Grade & Summary`, `🧠 Tech Stack`, `🧭 Menus & Forms (N)`, `📦 Libraries / SCA (N)`, `🔌 APIs`, `🎯 Priority Fixes`, or `🔍 All Checks (N)`.
+  - Jump directly to `🏆 Grade & Summary`, `🧠 Tech Stack`, `🧭 Menus & Forms (N)`, `📦 Libraries / SCA (N)`, `🔌 APIs`, `📡 OAST`, `🎯 Priority Fixes`, or `🔍 All Checks (N)`.
   - Click **`🎯 Verify Open Issues Only`** (`#btn-results-verify-open-issues`) to immediately re-run only the `VULNERABLE` and `SUSPICIOUS` checks from the current report to verify a fix, or **`💾 Save as Target System`** (`#btn-results-save-target-system`) to open `#save-scan-schedule-modal` and save the audited target, open issues, and optional schedule.
 - **Overall Health Card (`#health-card`)**: **A+ to F** Security Grade, risk pill (`LOW` / `MEDIUM` / `HIGH` / `CRITICAL`), score (`0–60+`), target metadata, and archive status.
 - **Detected Tech Stack & Audit Strategy (`#results-stack-card`)**: Shows executed vs. skipped framework checks.
@@ -75,6 +82,7 @@ Inspect executive summaries, technical proofs, and export reports:
   - **Navigation Menus & Dropdown Submenus Table (`#results-menus-tbody`)**: Shows `Parent Menu`, `Menu / Submenu Item`, `Type` (`Submenu`, `Top Menu`, `SPA View`, `External App`, `Logout`), `SPA Controller / Trigger` (`ng-click="selectPage(...)"` / `$routeProvider`), `Resolved URL`, `Status` (`Crawled`, `Logout Protected`, `External App (Skipped)`), and **`Access Control (RBAC)`** (`🔒 Auth Enforced`, `🚨 Unprotected (BFLA)`, `⚠️ Low-Priv Accessible`).
   - **Tested Forms & Input Controls Table (`#results-forms-tbody`)**: Shows `Form Name / ID`, **`Method & Type`** (`HTML Form`, `JSON API`, `AJAX Endpoint`, `OpenAPI`, `SPA View Controls`), `Page / View URL`, `Action URL`, `Input Fields Tested` (including AngularJS `ng-model` bindings), `CSRF Token` (`YII_CSRF_TOKEN`, `_csrf`, `_token`), and **`Access Control`**.
 - **🔌 Discovered SPA & Backend API Communication (`#results-api-card`)**: Lists discovered REST/GraphQL/WebSocket routes, external API origins with 1-click external scan triggers, and **`🤖 Ask AI About APIs`**.
+- **📡 OAST Blind Callback Telemetry Card (`#results-oast-card`)**: Renders `result.oastSummary` (requested vs. resolved mode, active HTTP/DNS/relay endpoint, issued probe count, verified callback count, and sanitized interaction details with masked HMAC signatures).
 - **🎯 Target CVE Advisory Coverage Banner (`#results-cve-coverage-banner`)**: Covered/Partial/Missing KPI pills and **`Open CVE Audit`** shortcut into Tab 9 (`#tab-catalog`).
 - **🎯 Top Priority Action Plan & `🤖 AI Action Roadmap` (`#btn-generate-ai-summary`)**: Prioritized remediation roadmap tailored for `Regular Person View` (`beginner`) or `Developer View` (`pro`) via `#btn-toggle-view-mode`.
 - **Per-Finding Cards & `🤖 AI Fix Solution`**: Filter by status (`All`, `Vulnerable`, `Warnings`, `Passed`), severity (`CRITICAL`–`LOW`), or text/CVE search (`#findings-search`). Each finding includes CVSS/CVE/Certainty badges (`0–100%`), 6-framework compliance tags, **`🤖 AI Fix Solution`**, and **Evidence & Retest**.
@@ -85,6 +93,10 @@ Inspect executive summaries, technical proofs, and export reports:
 
 ## Tab 3: `🗓️ Saved Scans` (`#tab-saved-scans`)
 
+![Tab 3 Saved Target Systems, 1-Click Clone, Schedules and Verify Open Issues](media/04-saved-scans-and-schedules.gif)
+
+> 🎥 **HD Video:** [Play `04-saved-scans-and-schedules.mp4`](media/04-saved-scans-and-schedules.mp4)
+
 Dedicated workspace (`#tab-saved-scans`, count badge `#saved-scans-tab-badge`, manager card `#target-systems-manager-card`) for managing all saved scan profiles, clones, recurring schedules, and 1-click **`🎯 Verify Open Issues Only`** runs:
 - **Summary KPIs & Quick Controls**: Shows total saved systems (`#ts-summary-total-pill`), active schedules (`#ts-summary-scheduled-pill`), tracked open issues (`#ts-summary-open-issues-pill`), **`➕ New / Edit Saved Scan`** (`#btn-new-target-system-editor`), and **`🚀 Configure New Scan`** (`#btn-saved-scans-goto-new-scan`).
 - **Saved Scan Cards (`#target-systems-list`)**: Each card displays the target URL, environment/profile badges, linked `.lsr` badge, schedule status (`Hourly`, `Every 6 Hours`, `Daily`, `Weekly`, or `Manual`), last grade, tracked open checks, and 1-click actions: **`🎯 Verify Open Issues Only`**, **`🚀 Run Full Profile`**, **`📥 Load in Form`** (loads into `#tab-new-scan`), **`📋 Clone & Tweak`**, **`✏️ Schedule / Edit`** (opens `#target-system-editor-panel`), and **`🗑️ Delete`**.
@@ -92,6 +104,10 @@ Dedicated workspace (`#tab-saved-scans`, count badge `#saved-scans-tab-badge`, m
 ---
 
 ## Tab 4: `🔐 Login & LSR Studio` (`#tab-login-lsr`)
+
+![Tab 4 Visual LSR Recorder, System Variables, TOTP MFA and Token Harvester](media/05-login-lsr-studio.gif)
+
+> 🎥 **HD Video:** [Play `05-login-lsr-studio.mp4`](media/05-login-lsr-studio.mp4)
 
 Follows a clean **Targets-First Master-Detail workflow**:
 - **Master View — Configured Targets Only (`#lsr-studio-targets-master-card`)**:
@@ -105,6 +121,10 @@ Follows a clean **Targets-First Master-Detail workflow**:
 ---
 
 ## Tab 5: `🤖 Tasks & Sessions` (`#tab-tasks-sessions`)
+
+![Tabs 5 to 7 Agent Tasks, Dual-Graph Explorer and Burp-Class Traffic Workbench](media/06-traffic-burp-workbench.gif)
+
+> 🎥 **HD Video (Tabs 5–7 Walkthrough):** [Play `06-traffic-burp-workbench.mp4`](media/06-traffic-burp-workbench.mp4)
 
 Powered by `ui/components/session-explorer.js` for autonomous `--agent` sessions:
 - **Task Launcher & LLM Chain Selector**: Launch planner-worker tasks (including `allowPrivate` support), inspect active worker loops, and configure per-task LLM failover chains (`PUT /api/tasks/:id/llm`).
@@ -140,6 +160,10 @@ Full Burp-class interactive HTTP workbench (`ui/components/traffic-inspector.js`
 
 ## Tab 8: `🕓 Past Scans & Compare` (`#tab-history`)
 
+![Tabs 8 to 9 Past Scans Diff, 86 Checks, 132-CVE Audit and System Guardrails](media/07-checks-cve-audit-guardrails.gif)
+
+> 🎥 **HD Video (Tabs 8–9 Walkthrough):** [Play `07-checks-cve-audit-guardrails.mp4`](media/07-checks-cve-audit-guardrails.mp4)
+
 - **Historical Scans Archive (`GET /api/history`)**: Browse saved scans with date, target host, Security Grade, vulnerable/suspicious counts, and 1-click load back into Tab 2 (`Scan Results & Evidence`).
 - **Side-by-Side Regression Diff (`POST /api/diff`)**: Assign **Scan A (Baseline)** and **Scan B (Current)** to compute **🆕 New Findings (Introduced)**, **✅ Fixed Findings (Resolved)**, and **↕️ Status Changed**.
 
@@ -157,6 +181,10 @@ Switch between 4 specialized sub-views:
 
 ## Tab 10: `🏢 DevSecOps & Enterprise` (`#tab-enterprise-suite`)
 
+![Tab 10 DevSecOps and Enterprise P0-P3 Suite](media/08-enterprise-p0-p3-suite.gif)
+
+> 🎥 **HD Video:** [Play `08-enterprise-p0-p3-suite.mp4`](media/08-enterprise-p0-p3-suite.mp4)
+
 Built with dark-theme cards matching `ui/styles.css`, accessible WAI-ARIA roving `tabindex` keyboard controls, and zero inline styles, **Tab 10** provides a unified DevSecOps & Enterprise AppSec control plane organized into 5 operator sub-tabs (without a competitor comparison table in the UI; run `node bin/cli.js --cve-lab` if you need the internal CLI benchmark matrix):
 
 ### 1. `🧪 CVE Verification Labs` (`#es-subpanel-labs`)
@@ -164,7 +192,13 @@ Built with dark-theme cards matching `ui/styles.css`, accessible WAI-ARIA roving
 - **1-Click Tri-State CVE Lab Verification (`GET /api/cves/labs`, `POST /api/cves/labs/run`)**: Inspect container security hardening (`127.0.0.1`, `cap_drop:ALL`, `non-root`) across all **11 Tri-State Labs** and run all 33 personas (`vulnerable`, `patched`, `fp_trap`) live to view precision, false-positive rate (`0%`), Confusion Matrix rows, and S1 PoE L3 verbatim receipt verification.
 
 ### 2. `🕸️ SPA & OAST Discovery` (`#es-subpanel-p0-discovery`)
-- **1-Click Scan Configuration Jump**: Explains Headless/Static SPA crawling (`#opt-spa-crawl`) and multi-protocol blind OAST verification (`#opt-oast-mode` defaulting to smart `auto`, plus `off`, `local-http`, `local-dns-http`, `interactsh`, and `remote-relay` via `#opt-oast-relay`), with a **🚀 Configure SPA & OAST in New Scan** shortcut directly into Tab 1 **`⚙️ Advanced Options`**. See [📡 OAST Blind Callback Guide](oast-blind-callbacks.md).
+
+![OAST Blind Callback Generator, Self-Test and Live Telemetry](media/02-oast-blind-callbacks.gif)
+
+> 🎥 **HD Video:** [Play `02-oast-blind-callbacks.mp4`](media/02-oast-blind-callbacks.mp4) · 📖 [OAST Blind Callback Guide](oast-blind-callbacks.md)
+
+- **1-Click Scan Configuration Jump**: Explains Headless/Static SPA crawling (`#opt-spa-crawl`) and multi-protocol blind OAST verification (`#opt-oast-mode` defaulting to smart `auto`, plus `off`, `local-http`, `local-dns-http`, `interactsh`, and `remote-relay` via `#opt-oast-relay`), with a **🚀 Configure SPA & OAST in New Scan** shortcut directly into Tab 1 **`⚙️ Advanced Options`**.
+- **📡 Local OAST Callback Generator & Live Inspector (`#es-oast-workbench-card`)**: Interactive tenant-isolated OAST workbench powered by `/api/oast/workbench/*` (`status`, `start`, `probe`, `self-test`, `stop`) letting operators **`Start Local Listener`** (loopback-only `127.0.0.1`), **`Generate Callback URL`** + **`Copy URL`**, **`Run Loopback Self-Test`** (verifying `200` genuine ack vs. `403` spoof rejection with zero SSRF), **`Refresh Hits`**, and **`Stop Listener`**. See [📡 OAST Blind Callback Guide](oast-blind-callbacks.md).
 
 ### 3. `📦 SBOM & CI Gate` (`#es-subpanel-p1-sbom-ci`)
 - **CycloneDX SBOM + DAST Reachability Correlator (`POST /api/sbom/correlate`)**: Paste or upload (`<= 2 MiB`) an inline CycloneDX JSON SBOM (`cyclonedx`) or load the built-in sample alongside observed DAST stacks to score CVEs across 4 reachability tiers (`REACHABLE_CONFIRMED`, `INSTALLED_EXPOSED`, `INSTALLED_UNVERIFIED_EXPOSURE`, `POTENTIAL_RANGE`). *(For security, the HTTP API requires inline JSON rather than server filesystem paths; use CLI `--repo <path>` for local repository scanning.)*
@@ -183,3 +217,15 @@ Built with dark-theme cards matching `ui/styles.css`, accessible WAI-ARIA roving
 - **🛰️ Outbound VPC Runner Fleet & Job Queue (`POST /api/runners/register`, `GET /api/runners`, `POST|GET /api/runners/jobs`)**: Monitor outbound HMAC-signed VPC runner heartbeats (`lastSeenAt`) and enqueue private-network scan jobs without opening inbound firewall ports.
 - **🌍 EASM Attack Surface Drift Monitor (`POST /api/easm/diff`)**: Compare `currentInventory` against `baselineInventory` (or latest tenant snapshot) to surface added/removed hosts, newly exposed ports, TLS issuer/expiry changes, and risk score delta.
 - **📊 Executive Board & Compliance Report (`GET|POST /api/reports/executive?format=html`)**: View live executive grade, risk score trend, SLA compliance (`CRITICAL` 3d / `HIGH` 7d / `MEDIUM` 30d / `LOW` 90d), MTTR, `Accepted Risk` / `False Positive Suppressed` pills when present, and 5-framework readiness (`PCI-DSS v4.0`, `ISO 27001:2022`, `SOC 2`, `HIPAA`, `NIST SP 800-53`), or open the printable `/web-standards` HTML/PDF Board Report in one click.
+
+---
+
+## Tab 11: `📚 Docs & Guides` (`#tab-docs-guides` & `/docs`)
+
+Built right into the Web UI and available at standalone **`http://127.0.0.1:4321/docs`**, **Tab 11** provides a comprehensive interactive documentation portal featuring:
+- **9 Separate Per-Functionality Guides**: Fully integrated documentation covering all core workflows, OAST, authentication/LSR, CLI/API reference, and enterprise suites.
+- **HD MP4 ↔ Animated GIF Video Switcher**: Instant toggle between high-definition `.mp4` videos and animated `.gif` walkthroughs for every guide.
+- **Interactive Follow-Along Checklists**: Checkable step-by-step progress items for each workflow.
+- **Live Search & Category Filters**: Real-time filtering across all guides and topics.
+- **Copy-Paste CLI & API Recipes**: Ready-to-use curl and CLI commands for every feature.
+- **1-Click "Try It Now" Deep Jumps**: Direct action buttons that jump immediately into the corresponding live scanner tabs (e.g. New Scan, OAST Workbench, DevSecOps Suite).

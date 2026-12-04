@@ -150,6 +150,27 @@ function isAwsIpv6MetadataWords(words) {
   );
 }
 
+const FORBIDDEN_METADATA_HOSTS = [
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.internal',
+  'metadata.local',
+  'metadata.lan',
+  'instance-data',
+  'instance-data.ec2.internal',
+  'instance-data.internal',
+  'instance-data.local'
+];
+
+const LOCAL_INTERNAL_TLDS = [
+  'localhost',
+  'local',
+  'localdomain',
+  'internal',
+  'lan',
+  'home.arpa'
+];
+
 /**
  * Returns true if a hostname is a forbidden cloud metadata hostname or metadata IP literal
  * that must ALWAYS be blocked even when `allowPrivate: true`.
@@ -173,15 +194,9 @@ export function isForbiddenMetadataHost(hostname) {
 
   if (
     clean === 'metadata' ||
-    clean === 'metadata.google.internal' ||
-    clean.endsWith('.metadata.google.internal') ||
-    clean === 'metadata.goog' ||
-    clean.endsWith('.metadata.goog') ||
-    clean === 'instance-data' ||
-    clean.endsWith('.instance-data') ||
-    clean === 'instance-data.ec2.internal' ||
     clean === '169.254.169.254' ||
-    clean === '100.100.100.200'
+    clean === '100.100.100.200' ||
+    FORBIDDEN_METADATA_HOSTS.some(host => clean === host || clean.endsWith(`.${host}`))
   ) {
     return true;
   }
@@ -638,12 +653,7 @@ export function validateTargetUrl(rawUrl, { allowPrivate = false, normalize = fa
   // 3. Block loopback and local/internal domain names unless allowPrivate is enabled
   if (
     !permitPrivate &&
-    (cleanDomain === 'localhost' ||
-      cleanDomain.endsWith('.localhost') ||
-      cleanDomain === 'local' ||
-      cleanDomain.endsWith('.local') ||
-      cleanDomain === 'internal' ||
-      cleanDomain.endsWith('.internal'))
+    LOCAL_INTERNAL_TLDS.some(tld => cleanDomain === tld || cleanDomain.endsWith(`.${tld}`))
   ) {
     return {
       valid: false,

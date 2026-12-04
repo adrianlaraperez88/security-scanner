@@ -12,6 +12,38 @@ import { renderSessionExplorer } from './components/session-explorer.js';
 import { renderSystemGuardrails } from './components/system-guardrails.js';
 import { renderCveCoveragePanel } from './components/cve-coverage.js';
 import { renderEnterpriseSuitePanel } from './components/enterprise-suite.js';
+import { renderDocsHubPanel } from './components/docs-hub.js';
+
+const VALID_DASHBOARD_TABS = new Set([
+  'new-scan',
+  'scan-results',
+  'saved-scans',
+  'login-lsr',
+  'tasks-sessions',
+  'dual-graph',
+  'traffic-replay',
+  'history',
+  'catalog',
+  'enterprise-suite',
+  'docs-guides'
+]);
+
+const VALID_ENTERPRISE_SUBTABS = new Set([
+  'labs',
+  'p0-discovery',
+  'p1-sbom-ci',
+  'p2-templates-sync',
+  'p3-enterprise'
+]);
+
+const VALID_CATALOG_SUBVIEWS = new Set([
+  'browse',
+  'cve-coverage',
+  'builder',
+  'guardrails'
+]);
+
+let docsHubMounted = false;
 
 // ── Application State ────────────────────────────────────────────────────────
 const state = {
@@ -498,6 +530,7 @@ if (typeof document !== 'undefined') {
     initDualGraphTab();
     initHistoryAndDiff();
     initCatalogAndBuilder();
+    applyHashNavigation();
 
     loadMeta();
     loadHistory();
@@ -561,6 +594,63 @@ function initNavigation() {
       document.getElementById('btn-view-catalog-cve-coverage')?.click();
     });
   }
+
+  const btnOpenDocsGuide = document.getElementById('btn-open-docs-guide');
+  if (btnOpenDocsGuide) {
+    btnOpenDocsGuide.addEventListener('click', () => {
+      switchTab('docs-guides');
+    });
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('hashchange', applyHashNavigation);
+  }
+}
+
+/**
+ * Navigates to a validated dashboard tab and optional sub-tab/sub-view.
+ * @param {{ tab?: string, subtab?: string | null }} [opts]
+ */
+function onNavigateToFeature({ tab, subtab } = {}) {
+  const targetTab = typeof tab === 'string' ? tab.trim() : '';
+  if (!VALID_DASHBOARD_TABS.has(targetTab)) return;
+
+  switchTab(targetTab);
+
+  const targetSubtab = typeof subtab === 'string' ? subtab.trim() : '';
+  if (!targetSubtab) return;
+
+  if (targetTab === 'enterprise-suite' && VALID_ENTERPRISE_SUBTABS.has(targetSubtab)) {
+    const subtabBtn = document.querySelector(`[data-es-subtab="${targetSubtab}"]`);
+    subtabBtn?.click();
+  } else if (targetTab === 'catalog' && VALID_CATALOG_SUBVIEWS.has(targetSubtab)) {
+    const subviewBtn = document.getElementById(`btn-view-catalog-${targetSubtab}`);
+    subviewBtn?.click();
+  }
+}
+
+/**
+ * Parses URL hash deep-links (e.g. `/#tab=enterprise-suite&subtab=p0-discovery`)
+ * against strict allowlists and navigates without touching raw hash strings in DOM selectors.
+ */
+function applyHashNavigation() {
+  if (typeof window === 'undefined') return;
+  const rawHash = String(window.location?.hash || '').replace(/^#/, '');
+  if (!rawHash) return;
+
+  const params = new URLSearchParams(rawHash);
+  const rawTab = params.get('tab');
+  const rawSubtab = params.get('subtab');
+  if (!rawTab || !VALID_DASHBOARD_TABS.has(rawTab)) return;
+
+  const validSubtab =
+    rawTab === 'enterprise-suite' && rawSubtab && VALID_ENTERPRISE_SUBTABS.has(rawSubtab)
+      ? rawSubtab
+      : rawTab === 'catalog' && rawSubtab && VALID_CATALOG_SUBVIEWS.has(rawSubtab)
+        ? rawSubtab
+        : null;
+
+  onNavigateToFeature({ tab: rawTab, subtab: validSubtab });
 }
 
 function switchTab(rawTabId) {
@@ -626,6 +716,15 @@ function switchTab(rawTabId) {
           spaInput?.focus?.();
         }
       });
+    }
+  } else if (tabId === 'docs-guides') {
+    const root = document.getElementById('docs-hub-root');
+    if (root && (!docsHubMounted || !root.hasChildNodes())) {
+      renderDocsHubPanel(root, {
+        standalone: false,
+        onNavigateToFeature
+      });
+      docsHubMounted = true;
     }
   }
 }
@@ -2293,12 +2392,31 @@ async function startScan(options, prelaunchedData = null) {
     liveDeviceSummaryEl.classList.add('hidden');
     liveDeviceSummaryEl.innerHTML = '';
   }
+  const liveOastPanelEl = document.getElementById('live-oast-panel');
+  const liveOastModePillEl = document.getElementById('live-oast-mode-pill');
+  const liveOastEndpointEl = document.getElementById('live-oast-endpoint');
+  const liveOastHitsPillEl = document.getElementById('live-oast-hits-pill');
+  const liveOastReasonEl = document.getElementById('live-oast-reason');
+  const liveOastInteractionsEl = document.getElementById('live-oast-interactions');
+  if (liveOastPanelEl) liveOastPanelEl.classList.add('hidden');
+  if (liveOastModePillEl) {
+    liveOastModePillEl.textContent = 'auto → off';
+    liveOastModePillEl.className = 'badge-mini info';
+  }
+  if (liveOastEndpointEl) liveOastEndpointEl.textContent = 'Disabled';
+  if (liveOastHitsPillEl) {
+    liveOastHitsPillEl.textContent = '0 Verified Hits';
+    liveOastHitsPillEl.className = 'badge-mini success';
+  }
+  if (liveOastReasonEl) liveOastReasonEl.textContent = '';
+  if (liveOastInteractionsEl) liveOastInteractionsEl.innerHTML = '';
   activityFeed.innerHTML = '';
   hideInlineBanner('live-sse-banner');
 
   let vulnCount = 0;
   let suspiciousCount = 0;
   let safeCount = 0;
+  let oastVerifiedCount = 0;
   let eventCounter = 0;
   let streamFinished = false;
 
@@ -2348,6 +2466,75 @@ async function startScan(options, prelaunchedData = null) {
           oastDiv.textContent = `${data.type === 'oast_warning' ? '⚠️' : '📡'} ${data.message || `OAST mode: ${data.effectiveMode || data.oastMode || 'off'}`}`;
           capFeedNodes(activityFeed, 250);
           activityFeed.appendChild(oastDiv);
+
+          if (liveOastPanelEl) {
+            liveOastPanelEl.classList.remove('hidden');
+          }
+          if (data.type === 'oast_status') {
+            const reqMode = data.requestedMode || data.oastMode || 'auto';
+            const effMode = data.effectiveMode || (data.enabled ? 'local-http' : 'off');
+            if (liveOastModePillEl) {
+              liveOastModePillEl.textContent = reqMode === effMode ? String(effMode) : `${reqMode} → ${effMode}`;
+              liveOastModePillEl.className = data.enabled ? 'badge-mini success' : 'badge-mini info';
+            }
+            if (liveOastEndpointEl) {
+              let endpointText = data.httpBaseUrl || data.baseUrl || data.relayUrl || 'Disabled';
+              if (data.dnsPort) {
+                endpointText += ` · UDP DNS :${data.dnsPort}`;
+              }
+              liveOastEndpointEl.textContent = endpointText;
+            }
+            if (liveOastReasonEl) {
+              liveOastReasonEl.textContent = data.reason || data.message || '';
+            }
+          } else {
+            if (liveOastModePillEl) {
+              liveOastModePillEl.textContent = `${data.oastMode || 'oast'} → warning`;
+              liveOastModePillEl.className = 'badge-mini warning';
+            }
+            if (liveOastReasonEl) {
+              liveOastReasonEl.textContent = data.message || 'OAST provider warning.';
+            }
+          }
+        }
+
+        if (data.type === 'oast_interaction') {
+          if (liveOastPanelEl) {
+            liveOastPanelEl.classList.remove('hidden');
+          }
+          const item = data.interaction && typeof data.interaction === 'object' ? data.interaction : data;
+          const nextCount = Number.isFinite(Number(data.verifiedInteractionsCount))
+            ? Number(data.verifiedInteractionsCount)
+            : (++oastVerifiedCount);
+          oastVerifiedCount = nextCount;
+          if (liveOastHitsPillEl) {
+            liveOastHitsPillEl.textContent = `${nextCount} Verified ${nextCount === 1 ? 'Hit' : 'Hits'}`;
+            liveOastHitsPillEl.className = nextCount > 0 ? 'badge-mini warning' : 'badge-mini success';
+          }
+
+          const proto = String(item?.protocol || (item?.qname ? 'dns' : 'http')).toUpperCase();
+          const methodOrType = item?.method
+            ? String(item.method).toUpperCase()
+            : (item?.qtype !== undefined && item?.qtype !== null ? `DNS:${item.qtype}` : 'QUERY');
+          const pathOrQname = item?.path || item?.qname || '/';
+          const remoteAddr = item?.remoteAddress || 'unknown';
+          const rowSummary = `[${proto}] ${methodOrType} ${pathOrQname} ← ${remoteAddr} · Verified ✓`;
+
+          if (liveOastInteractionsEl) {
+            while (liveOastInteractionsEl.children.length >= 50) {
+              liveOastInteractionsEl.removeChild(liveOastInteractionsEl.lastElementChild);
+            }
+            const rowEl = document.createElement('div');
+            rowEl.className = 'live-oast-row';
+            rowEl.textContent = rowSummary;
+            liveOastInteractionsEl.prepend(rowEl);
+          }
+
+          const oastHitDiv = document.createElement('div');
+          oastHitDiv.className = 'feed-item warning';
+          oastHitDiv.textContent = `📡 OAST Callback: ${rowSummary}`;
+          capFeedNodes(activityFeed, 250);
+          activityFeed.appendChild(oastHitDiv);
         }
 
         if (data.type === 'fingerprint') {
@@ -2475,6 +2662,7 @@ async function startScan(options, prelaunchedData = null) {
       'auth_session',
       'oast_status',
       'oast_warning',
+      'oast_interaction',
       'fingerprinting',
       'fingerprint',
       'crawling',
@@ -2680,6 +2868,8 @@ function initResultsToolbar() {
           if (scaArr.length > 0) targetEl.classList.remove('hidden');
         } else if (jumpId === 'results-api-card') {
           if (cur?.apiCommunication?.usesApi) targetEl.classList.remove('hidden');
+        } else if (jumpId === 'results-oast-card') {
+          if (cur?.oastSummary) targetEl.classList.remove('hidden');
         }
         targetEl.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
         return;
@@ -2967,6 +3157,119 @@ function renderResultsCveCoverageBanner(cveCoverage) {
   banner.classList.remove('hidden');
 }
 
+export function renderOastTelemetryCardHtml(oastSummary) {
+  if (!oastSummary || typeof oastSummary !== 'object') return '';
+
+  const requestedMode = escapeHtml(oastSummary.mode || 'auto');
+  const resolvedMode = escapeHtml(
+    oastSummary.resolvedMode || (oastSummary.enabled ? 'local-http' : 'off')
+  );
+  const modeDisplay = requestedMode === resolvedMode
+    ? resolvedMode
+    : `${requestedMode} → ${resolvedMode}`;
+
+  const rawEndpoint = oastSummary.httpBaseUrl || oastSummary.relayUrl || (oastSummary.enabled ? 'Active Listener' : 'Disabled');
+  const endpointParts = [escapeHtml(rawEndpoint)];
+  if (oastSummary.dnsPort) {
+    endpointParts.push(`UDP DNS :${escapeHtml(oastSummary.dnsPort)}`);
+  }
+  if (oastSummary.baseDomain) {
+    endpointParts.push(`Domain: ${escapeHtml(oastSummary.baseDomain)}`);
+  }
+  const listenerDisplay = endpointParts.join(' · ');
+
+  const issuedProbes = Number.isFinite(Number(oastSummary.issuedTokensCount))
+    ? Number(oastSummary.issuedTokensCount)
+    : 0;
+  const interactions = Array.isArray(oastSummary.interactions) ? oastSummary.interactions : [];
+  const verifiedCallbacks = Number.isFinite(Number(oastSummary.verifiedInteractionsCount))
+    ? Number(oastSummary.verifiedInteractionsCount)
+    : interactions.length;
+
+  const reasonNote = oastSummary.reason
+    ? escapeHtml(oastSummary.reason)
+    : (oastSummary.enabled
+        ? 'Out-of-band blind callback listener active during scan.'
+        : 'Out-of-band listener disabled for this scan.');
+
+  const rowsHtml = interactions.length > 0
+    ? `
+      <div class="history-table-container">
+        <table class="history-table oast-telemetry-table">
+          <thead>
+            <tr>
+              <th>Protocol</th>
+              <th>Method / Type</th>
+              <th>Path / QNAME</th>
+              <th>Source IP</th>
+              <th>User-Agent</th>
+              <th>HMAC</th>
+              <th>Status</th>
+              <th>Time</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${interactions.map(item => {
+              const proto = escapeHtml((item?.protocol || (item?.qname ? 'dns' : 'http')).toUpperCase());
+              const methodOrType = item?.method
+                ? escapeHtml(String(item.method).toUpperCase())
+                : (item?.qtype !== undefined && item?.qtype !== null ? escapeHtml(String(item.qtype)) : 'DNS');
+              const pathOrQname = escapeHtml(item?.path || item?.qname || '—');
+              const remoteAddr = escapeHtml(item?.remoteAddress || '—');
+              const ua = escapeHtml(item?.userAgent || '—');
+              const hmac = escapeHtml(item?.hmacPreview || '—');
+              const isVerified = item?.verified !== false;
+              const statusBadge = isVerified
+                ? '<span class="finding-status-badge safe">Verified ✓</span>'
+                : '<span class="finding-status-badge suspicious">Unverified</span>';
+              const timeStr = item?.timestamp
+                ? escapeHtml(new Date(item.timestamp).toLocaleString())
+                : '—';
+              return `
+                <tr>
+                  <td><span class="badge-mini info">${proto}</span></td>
+                  <td><code>${methodOrType}</code></td>
+                  <td class="oast-cell-mono"><code>${pathOrQname}</code></td>
+                  <td><code>${remoteAddr}</code></td>
+                  <td class="oast-cell-ua">${ua}</td>
+                  <td><code>${hmac}</code></td>
+                  <td>${statusBadge}</td>
+                  <td>${timeStr}</td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+      ${oastSummary.interactionsTruncated ? '<p class="oast-truncation-note">Showing capped OAST interaction telemetry (additional verified callbacks occurred during scan).</p>' : ''}
+    `
+    : '<p class="oast-empty-note">No blind out-of-band callbacks received during this scan.</p>';
+
+  return `
+    <div class="stack-card-header">
+      <div class="stack-card-title-group">
+        <span class="stack-card-icon">📡</span>
+        <div>
+          <h3 class="stack-card-title">OAST Blind Callback Telemetry</h3>
+          <p class="stack-card-subtitle">${reasonNote}</p>
+        </div>
+      </div>
+      <div class="oast-summary-pills">
+        <span class="badge-mini ${oastSummary.enabled ? 'success' : 'info'}">Mode: ${modeDisplay}</span>
+        <span class="badge-mini info">Issued Probes: ${issuedProbes}</span>
+        <span class="badge-mini ${verifiedCallbacks > 0 ? 'warning' : 'success'}">Verified Callbacks: ${verifiedCallbacks}</span>
+      </div>
+    </div>
+    <div class="stack-card-body">
+      <div class="oast-meta-bar">
+        <span class="oast-meta-label">Listener:</span>
+        <code class="oast-meta-value">${listenerDisplay}</code>
+      </div>
+      ${rowsHtml}
+    </div>
+  `;
+}
+
 export function renderScanResults(resultData) {
   const emptyState = document.getElementById('results-empty-state');
   const resultsContent = document.getElementById('results-content');
@@ -3121,6 +3424,13 @@ export function renderScanResults(resultData) {
     || results.find(r => r && (r.name === 'runtime-sca' || r.checkId === 'runtime-sca') && r.runtimeSca)?.runtimeSca
     || null;
   renderRuntimeScaTable(runtimeSca);
+
+  const oastCard = document.getElementById('results-oast-card');
+  if (oastCard) {
+    const oastHtml = renderOastTelemetryCardHtml(resultData.oastSummary);
+    oastCard.innerHTML = oastHtml;
+    oastCard.classList.toggle('hidden', !oastHtml);
+  }
 
   renderCrawlInventorySection(resultData);
   renderResultsCveCoverageBanner(resultData.cveCoverage);

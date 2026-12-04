@@ -20,6 +20,7 @@ import {
   normalizeStacksList,
   renderDeviceInfoHtml,
   renderMatchedEvidenceHtml,
+  renderOastTelemetryCardHtml,
   renderScanResults,
   getCanonicalOrigin,
   scanBrowserWebStorageForTokens,
@@ -55,6 +56,14 @@ import {
   isSafeExternalOrApiUrl,
   MAX_SBOM_CLIENT_BYTES
 } from '../../ui/components/enterprise-suite.js';
+import {
+  DOCS_CATEGORIES,
+  DOCS_GUIDES,
+  filterDocsGuides,
+  resolveGuideIdFromHash,
+  renderDocsHubPanel
+} from '../../ui/components/docs-hub.js';
+import { initDocsStandalonePage } from '../../ui/docs-standalone.js';
 import { evaluateAssetGate } from '../../core/guard.js';
 import { normalizeTargetInput } from '../../core/validator.js';
 
@@ -2253,6 +2262,578 @@ describe('UI Components, Accessibility, CSP Hygiene & CVE Coverage (M5)', () => 
     } finally {
       globalThis.fetch = prevFetch;
       globalThis.document = prevDocument;
+    }
+  });
+});
+
+describe('OAST Live Telemetry & Interactive OAST Workbench UI', () => {
+  test('ui/index.html exposes live OAST monitor and results OAST telemetry hooks', () => {
+    const html = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
+    for (const id of [
+      'live-oast-panel',
+      'live-oast-mode-pill',
+      'live-oast-endpoint',
+      'live-oast-hits-pill',
+      'results-oast-card'
+    ]) {
+      assert.match(html, new RegExp(`id="${id}"`), `Missing #${id} in ui/index.html`);
+    }
+  });
+
+  test('renderOastTelemetryCardHtml escapes XSS payloads and handles empty & truncated states', () => {
+    assert.equal(renderOastTelemetryCardHtml(null), '');
+    assert.equal(renderOastTelemetryCardHtml(undefined), '');
+
+    const emptyHtml = renderOastTelemetryCardHtml({
+      mode: 'auto',
+      resolvedMode: 'off',
+      reason: 'Public target defaults to off',
+      enabled: false,
+      httpBaseUrl: null,
+      issuedTokensCount: 0,
+      verifiedInteractionsCount: 0,
+      interactions: [],
+      interactionsTruncated: false
+    });
+    assert.match(emptyHtml, /No blind out-of-band callbacks received during this scan/);
+    assert.match(emptyHtml, /auto → off/);
+    assert.equal(emptyHtml.includes('oast-truncation-note'), false);
+
+    const xssImg = '<img src=x onerror=alert(1)>';
+    const xssScript = '"><script>alert(1)</script>';
+    const xssHtml = renderOastTelemetryCardHtml({
+      mode: 'auto',
+      resolvedMode: 'local-http',
+      reason: `Local target ${xssImg}`,
+      enabled: true,
+      httpBaseUrl: `http://127.0.0.1:4567/${xssScript}`,
+      dnsPort: 5353,
+      baseDomain: 'oast.local',
+      issuedTokensCount: 2,
+      verifiedInteractionsCount: 55,
+      interactionsTruncated: true,
+      interactions: [
+        {
+          protocol: 'http',
+          method: 'GET',
+          path: `/oast/tok1/abcd...1234/${xssImg}`,
+          remoteAddress: `127.0.0.1${xssScript}`,
+          userAgent: `${xssImg}${xssScript}`,
+          hmacPreview: 'abcd...1234',
+          verified: true,
+          timestamp: Date.parse('2026-12-03T12:00:00.000Z')
+        },
+        {
+          protocol: 'dns',
+          qtype: 'A',
+          qname: `tok2.efgh...5678.${xssScript}.oast.local`,
+          remoteAddress: xssImg,
+          userAgent: null,
+          hmacPreview: 'efgh...5678',
+          verified: false,
+          timestamp: Date.parse('2026-12-03T12:01:00.000Z')
+        }
+      ]
+    });
+
+    assert.equal(xssHtml.includes('<img'), false, 'Unescaped <img> tag in renderOastTelemetryCardHtml');
+    assert.equal(xssHtml.includes('<script>'), false, 'Unescaped <script> tag in renderOastTelemetryCardHtml');
+    assert.equal(/<[^>]*\sstyle\s*=/i.test(xssHtml), false);
+    assert.equal(/<[^>]*\s+on[a-z]+\s*=/i.test(xssHtml), false);
+    assert.ok(xssHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(xssHtml.includes('&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;'));
+    assert.match(xssHtml, /oast-truncation-note/);
+    assert.match(xssHtml, /Showing capped OAST interaction telemetry/);
+    assert.match(xssHtml, /Verified ✓/);
+    assert.match(xssHtml, /Unverified/);
+  });
+
+  test('ui/components/enterprise-suite.js exposes OAST Workbench controls, escapes telemetry XSS, and obeys CSP hygiene', async () => {
+    const src = fs.readFileSync(path.join(UI_COMPONENTS_DIR, 'enterprise-suite.js'), 'utf8');
+    assert.match(src, /id="es-oast-workbench-card"/);
+    assert.match(src, /id="es-oast-wb-mode"/);
+    for (const action of ['oast-wb-start', 'oast-wb-probe', 'oast-wb-selftest', 'oast-wb-stop']) {
+      assert.match(src, new RegExp(`data-es-action="${action}"`), `Missing ${action} in enterprise-suite.js`);
+    }
+
+    const prevFetch = globalThis.fetch;
+    const makeMockEl = () => {
+      const listeners = new Map();
+      const classes = new Set();
+      const attrs = new Map();
+      return {
+        value: '',
+        innerHTML: '',
+        textContent: '',
+        checked: false,
+        files: [],
+        classList: {
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+          contains(c) { return classes.has(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (classes.has(c)) { classes.delete(c); return false; }
+              classes.add(c); return true;
+            }
+            if (force) classes.add(c);
+            else classes.delete(c);
+            return !!force;
+          }
+        },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        addEventListener(evt, fn) {
+          if (!listeners.has(evt)) listeners.set(evt, []);
+          listeners.get(evt).push(fn);
+        },
+        async dispatchEvent(evt, payload = {}) {
+          for (const fn of listeners.get(evt) || []) {
+            await fn({ preventDefault() {}, ...payload });
+          }
+        },
+        querySelector() { return makeMockEl(); },
+        querySelectorAll() { return []; }
+      };
+    };
+
+    const idMap = {
+      'es-oast-wb-mode': Object.assign(makeMockEl(), { value: 'local-dns-http' }),
+      'es-oast-wb-check': Object.assign(makeMockEl(), { value: 'ssrf-wb-test' }),
+      'es-oast-wb-param': Object.assign(makeMockEl(), { value: 'webhookUrl' }),
+      'es-oast-wb-status': makeMockEl(),
+      'es-oast-wb-feedback': makeMockEl(),
+      'es-oast-wb-generated-probe': makeMockEl(),
+      'es-oast-wb-selftest-result': makeMockEl(),
+      'es-oast-wb-probes-body': makeMockEl(),
+      'es-oast-wb-hits-body': makeMockEl()
+    };
+    const actionMap = {
+      'oast-wb-start': makeMockEl(),
+      'oast-wb-probe': makeMockEl(),
+      'oast-wb-selftest': makeMockEl(),
+      'oast-wb-stop': makeMockEl(),
+      'oast-wb-refresh': makeMockEl()
+    };
+    const fallbackEl = makeMockEl();
+
+    const mockRoot = {
+      innerHTML: '',
+      querySelector(sel) {
+        const idMatch = sel.match(/^#([A-Za-z0-9_-]+)$/);
+        if (idMatch && idMap[idMatch[1]]) return idMap[idMatch[1]];
+        const actMatch = sel.match(/^\[data-es-action="([^"]+)"\]$/);
+        if (actMatch && actionMap[actMatch[1]]) return actionMap[actMatch[1]];
+        return fallbackEl;
+      },
+      querySelectorAll() {
+        return [];
+      }
+    };
+
+    const calls = [];
+    const activeSnapshot = {
+      running: true,
+      mode: 'local-dns-http',
+      httpBaseUrl: 'http://127.0.0.1:49999',
+      dnsPort: 53535,
+      baseDomain: 'oast.local',
+      issuedTokensCount: 1,
+      verifiedInteractionsCount: 1,
+      probes: [
+        {
+          tokenId: 'tok_wb_1',
+          hmacPreview: 'abcd...1234',
+          checkId: '<img src=x onerror=alert(1)>',
+          parameter: '"><script>alert(1)</script>',
+          interactionsCount: 1,
+          expiresAt: Date.now() + 60000
+        }
+      ],
+      interactions: [
+        {
+          protocol: 'http',
+          method: 'GET',
+          path: '/oast/tok_wb_1/abcd...1234/<img src=x onerror=alert(1)>',
+          remoteAddress: '127.0.0.1',
+          userAgent: '"><script>alert(1)</script>',
+          bodyPreview: '<img src=x onerror=alert(1)>',
+          timestamp: Date.now()
+        }
+      ]
+    };
+
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      calls.push({ url: urlStr, method: init.method || 'GET', body: init.body || null });
+      if (urlStr.includes('/api/oast/workbench/start')) {
+        return { ok: true, status: 200, async json() { return activeSnapshot; } };
+      }
+      if (urlStr.includes('/api/oast/workbench/probe')) {
+        return {
+          ok: true,
+          status: 201,
+          async json() {
+            return {
+              tokenId: 'tok_wb_1',
+              hmacPreview: 'abcd...1234',
+              callbackUrl: 'http://127.0.0.1:49999/oast/tok_wb_1/0123456789abcdef0123',
+              dnsHost: 'tok_wb_1.0123456789abcdef0123.oast.local',
+              ttlMs: 900000,
+              expiresAt: Date.now() + 900000,
+              status: activeSnapshot
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/oast/workbench/self-test')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              validProbe: { status: 200, body: 'oast_ack_tok_wb_1' },
+              spoofCheck: { status: 403, rejected: true },
+              status: activeSnapshot
+            };
+          }
+        };
+      }
+      if (urlStr.includes('/api/oast/workbench/stop')) {
+        return { ok: true, status: 200, async json() { return { stopped: true, running: false }; } };
+      }
+      if (urlStr.includes('/api/oast/workbench/status')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { running: false, probes: [], interactions: [] };
+          }
+        };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    };
+
+    try {
+      await renderEnterpriseSuitePanel(mockRoot);
+      assert.match(mockRoot.innerHTML, /id="es-oast-workbench-card"/);
+      assert.match(mockRoot.innerHTML, /id="es-oast-wb-mode"/);
+      assert.equal(/\sstyle\s*=/i.test(mockRoot.innerHTML), false);
+      assert.equal(/\s+on[a-z]+\s*=/i.test(mockRoot.innerHTML), false);
+
+      await actionMap['oast-wb-start'].dispatchEvent('click');
+      await actionMap['oast-wb-probe'].dispatchEvent('click');
+      await actionMap['oast-wb-selftest'].dispatchEvent('click');
+
+      assert.ok(calls.some(c => c.url === '/api/oast/workbench/start' && c.method === 'POST'));
+      assert.ok(calls.some(c => c.url === '/api/oast/workbench/probe' && c.method === 'POST'));
+      assert.ok(calls.some(c => c.url === '/api/oast/workbench/self-test' && c.method === 'POST'));
+
+      // Verify rendered workbench tables escape XSS payloads & have zero inline styles/handlers
+      for (const fragment of [
+        idMap['es-oast-wb-status'].innerHTML,
+        idMap['es-oast-wb-generated-probe'].innerHTML,
+        idMap['es-oast-wb-selftest-result'].innerHTML,
+        idMap['es-oast-wb-probes-body'].innerHTML,
+        idMap['es-oast-wb-hits-body'].innerHTML
+      ]) {
+        assert.equal(fragment.includes('<img'), false);
+        assert.equal(fragment.includes('<script>'), false);
+        assert.equal(/<[^>]*\sstyle\s*=/i.test(fragment), false);
+        assert.equal(/<[^>]*\s+on[a-z]+\s*=/i.test(fragment), false);
+      }
+      assert.ok(idMap['es-oast-wb-probes-body'].innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'));
+      assert.ok(idMap['es-oast-wb-hits-body'].innerHTML.includes('&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+      await actionMap['oast-wb-stop'].dispatchEvent('click');
+      assert.ok(calls.some(c => c.url === '/api/oast/workbench/stop' && c.method === 'POST'));
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+describe('Interactive Documentation & Video Guides Hub (Tab 11 & /docs)', () => {
+  test('ui/index.html exposes Tab 11 (#tab-btn-docs-guides, #tab-docs-guides) with matching WAI-ARIA, #docs-hub-root, #btn-open-docs-guide, and /docs-hub.css', () => {
+    const html = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
+    assert.match(html, /<link\s+rel="stylesheet"\s+href="\/docs-hub\.css"/i);
+    assert.match(html, /id="btn-open-docs-guide"/);
+    assert.match(html, /id="tab-btn-docs-guides"/);
+    assert.match(html, /data-tab="docs-guides"[^>]*role="tab"|role="tab"[^>]*data-tab="docs-guides"/);
+    assert.match(html, /aria-controls="tab-docs-guides"/);
+    assert.match(html, /id="tab-docs-guides"[^>]*role="tabpanel"|role="tabpanel"[^>]*id="tab-docs-guides"/);
+    assert.match(html, /aria-labelledby="tab-btn-docs-guides"/);
+    assert.match(html, /id="docs-hub-root"/);
+  });
+
+  test('ui/docs.html loads /styles.css, /docs-hub.css, and /docs-standalone.js (type="module") with zero inline scripts, styles, or event handlers', () => {
+    const docsHtml = fs.readFileSync(path.join(UI_DIR, 'docs.html'), 'utf8');
+    assert.match(docsHtml, /<link\s+rel="stylesheet"\s+href="\/styles\.css"/i);
+    assert.match(docsHtml, /<link\s+rel="stylesheet"\s+href="\/docs-hub\.css"/i);
+    assert.match(docsHtml, /<script\s+type="module"\s+src="\/docs-standalone\.js"><\/script>/i);
+    assert.match(docsHtml, /id="docs-standalone-root"/);
+
+    const scriptTags = docsHtml.match(/<script\b[^>]*>/gi) || [];
+    assert.equal(scriptTags.length, 1, 'ui/docs.html must contain exactly one external module <script>');
+    assert.ok(/\bsrc="\/docs-standalone\.js"/.test(scriptTags[0]));
+    assert.equal(/\sstyle\s*=/i.test(docsHtml), false, 'ui/docs.html must not contain inline style= attributes');
+    assert.equal(/\s+on[a-z]+\s*=/i.test(docsHtml), false, 'ui/docs.html must not contain inline on* event handlers');
+  });
+
+  test('ui/docs-hub.css obeys mobile-first CSS rules with zero !important and zero max-width media queries', () => {
+    const css = fs.readFileSync(path.join(UI_DIR, 'docs-hub.css'), 'utf8');
+    assert.equal(css.includes('!important'), false, 'ui/docs-hub.css must not use !important');
+    assert.equal(/@media[^{]*max-width/i.test(css), false, 'ui/docs-hub.css must not use max-width media queries');
+    assert.match(css, /@media\s*\(\s*min-width:/i, 'ui/docs-hub.css should use mobile-first min-width media queries');
+  });
+
+  test('DOCS_GUIDES contains 9 distinct guides with existing MP4 & GIF assets on disk, non-empty sections, and zero real secrets', () => {
+    assert.equal(DOCS_GUIDES.length, 9);
+    const seenIds = new Set();
+    const seenNumbers = new Set();
+    const realSecretPatterns = [
+      /\bsk-[A-Za-z0-9]{20,}\b/,
+      /\bghp_[A-Za-z0-9]{20,}\b/,
+      /\bAIza[0-9A-Za-z_-]{30,}\b/,
+      /\bAKIA[0-9A-Z]{16}\b/,
+      /\bxoxb-[0-9A-Za-z-]{20,}\b/,
+      /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/
+    ];
+
+    for (const guide of DOCS_GUIDES) {
+      assert.ok(guide.id && !seenIds.has(guide.id), `Duplicate or empty guide id: ${guide.id}`);
+      seenIds.add(guide.id);
+      assert.ok(Number.isInteger(guide.number) && !seenNumbers.has(guide.number), `Duplicate guide number: ${guide.number}`);
+      seenNumbers.add(guide.number);
+
+      assert.match(guide.mp4Url, /^\/docs\/media\/[a-z0-9._-]+\.mp4$/);
+      assert.match(guide.gifUrl, /^\/docs\/media\/[a-z0-9._-]+\.gif$/);
+
+      const mp4DiskPath = path.join(REPO_ROOT, guide.mp4Url.replace(/^\//, ''));
+      const gifDiskPath = path.join(REPO_ROOT, guide.gifUrl.replace(/^\//, ''));
+      assert.ok(fs.existsSync(mp4DiskPath) && fs.statSync(mp4DiskPath).size > 0, `Missing MP4 on disk: ${mp4DiskPath}`);
+      assert.ok(fs.existsSync(gifDiskPath) && fs.statSync(gifDiskPath).size > 0, `Missing GIF on disk: ${gifDiskPath}`);
+
+      assert.ok(Array.isArray(guide.steps) && guide.steps.length > 0, `Guide ${guide.id} must have non-empty steps`);
+      assert.ok(Array.isArray(guide.cliSnippets) && guide.cliSnippets.length > 0, `Guide ${guide.id} must have non-empty cliSnippets`);
+      assert.ok(Array.isArray(guide.troubleshooting) && guide.troubleshooting.length > 0, `Guide ${guide.id} must have non-empty troubleshooting`);
+
+      const serialized = JSON.stringify(guide);
+      for (const re of realSecretPatterns) {
+        assert.equal(re.test(serialized), false, `Real secret pattern ${re} detected in guide ${guide.id}`);
+      }
+    }
+  });
+
+  test('filterDocsGuides filters accurately by category and search query (title, CLI flags, API paths, symptoms)', () => {
+    assert.equal(filterDocsGuides(DOCS_GUIDES, { category: 'all', query: '' }).length, 9);
+
+    const oastCat = filterDocsGuides(DOCS_GUIDES, { category: 'oast' });
+    assert.equal(oastCat.length, 1);
+    assert.equal(oastCat[0].id, 'oast-blind-callbacks');
+
+    const byFlag = filterDocsGuides(DOCS_GUIDES, { query: '--oast-mode' });
+    assert.ok(byFlag.some(g => g.id === 'oast-blind-callbacks'));
+    assert.ok(byFlag.some(g => g.id === 'cli-api'));
+
+    const byApiPath = filterDocsGuides(DOCS_GUIDES, { query: '/api/oast/workbench/self-test' });
+    assert.equal(byApiPath.length, 1);
+    assert.equal(byApiPath[0].id, 'oast-blind-callbacks');
+
+    const bySymptom = filterDocsGuides(DOCS_GUIDES, { query: 'HTTP 413 Payload too large' });
+    assert.equal(bySymptom.length, 1);
+    assert.equal(bySymptom[0].id, 'cli-api');
+
+    const byTitle = filterDocsGuides(DOCS_GUIDES, { query: 'Login Sequence Recorder' });
+    assert.equal(byTitle.length, 1);
+    assert.equal(byTitle[0].id, 'login-lsr');
+
+    assert.equal(filterDocsGuides(DOCS_GUIDES, { category: 'oast', query: 'SARIF' }).length, 0);
+  });
+
+  test('resolveGuideIdFromHash validates allowlisted guide IDs and falls back strictly to overview for XSS/prototype/unknown hashes', () => {
+    assert.equal(resolveGuideIdFromHash('#oast-blind-callbacks'), 'oast-blind-callbacks');
+    assert.equal(resolveGuideIdFromHash('new-scan'), 'new-scan');
+    assert.equal(resolveGuideIdFromHash('#overview'), 'overview');
+    assert.equal(resolveGuideIdFromHash(''), 'overview');
+    assert.equal(resolveGuideIdFromHash(null), 'overview');
+    assert.equal(resolveGuideIdFromHash('#<img src=x>'), 'overview');
+    assert.equal(resolveGuideIdFromHash('#__proto__'), 'overview');
+    assert.equal(resolveGuideIdFromHash('#constructor'), 'overview');
+    assert.equal(resolveGuideIdFromHash('#toString'), 'overview');
+    assert.equal(resolveGuideIdFromHash('#nonexistent'), 'overview');
+  });
+
+  test('renderDocsHubPanel renders overview & guide views, supports MP4/GIF switcher, checklist progress, XSS-safe search, and Try It Now navigation', async () => {
+    function createMockNode(attrs = {}, tagName = 'DIV') {
+      const listeners = new Map();
+      const classes = new Set();
+      const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+      return {
+        tagName,
+        value: '',
+        innerHTML: '',
+        textContent: '',
+        checked: false,
+        classList: {
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+          contains(c) { return classes.has(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (classes.has(c)) { classes.delete(c); return false; }
+              classes.add(c); return true;
+            }
+            if (force) classes.add(c);
+            else classes.delete(c);
+            return !!force;
+          }
+        },
+        setAttribute(k, v) { attrMap.set(k, String(v)); },
+        getAttribute(k) { return attrMap.get(k) ?? null; },
+        removeAttribute(k) { attrMap.delete(k); },
+        addEventListener(evt, fn) {
+          if (!listeners.has(evt)) listeners.set(evt, []);
+          listeners.get(evt).push(fn);
+        },
+        async dispatchEvent(evt, payload = {}) {
+          for (const fn of listeners.get(evt) || []) {
+            await fn({ preventDefault() {}, ...payload });
+          }
+        },
+        matches(sel) {
+          if (sel === '.docs-step-check') return classes.has('docs-step-check');
+          const attrMatch = sel.match(/^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i);
+          if (attrMatch) {
+            const [, name, expected] = attrMatch;
+            if (!attrMap.has(name)) return false;
+            return expected === undefined ? true : attrMap.get(name) === expected;
+          }
+          return false;
+        },
+        closest(sel) {
+          return this.matches(sel) ? this : null;
+        }
+      };
+    }
+
+    const searchInputEl = createMockNode({ id: 'docs-search-input' }, 'INPUT');
+    const navListEl = createMockNode({ id: 'docs-nav-list' }, 'NAV');
+    const overviewNavBtn = createMockNode({ id: 'docs-nav-overview', 'data-docs-guide': 'overview' }, 'BUTTON');
+    const progressTextEl = createMockNode({ 'data-docs-role': 'progress-text' }, 'SPAN');
+    const progressEl = createMockNode({}, 'PROGRESS');
+    const stageEl = Object.assign(createMockNode({ id: 'docs-stage' }, 'SECTION'), {
+      querySelector(sel) {
+        if (sel === '[data-docs-role="progress-text"]') return progressTextEl;
+        if (sel === '.docs-progress') return progressEl;
+        return null;
+      }
+    });
+    const categoryButtons = DOCS_CATEGORIES.map(c =>
+      createMockNode({ 'data-docs-category': c.id }, 'BUTTON')
+    );
+
+    const rootEl = Object.assign(createMockNode({ id: 'docs-hub-root' }, 'DIV'), {
+      querySelector(sel) {
+        if (sel === '#docs-search-input') return searchInputEl;
+        if (sel === '#docs-nav-list') return navListEl;
+        if (sel === '#docs-nav-overview') return overviewNavBtn;
+        if (sel === '#docs-stage') return stageEl;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-docs-category]') return categoryButtons;
+        if (sel === 'video') return [];
+        return [];
+      }
+    });
+
+    const navCalls = [];
+    const controller = renderDocsHubPanel(rootEl, {
+      standalone: false,
+      onNavigateToFeature: payload => navCalls.push(payload)
+    });
+
+    // 1. Overview stage initially rendered
+    assert.ok(controller);
+    assert.equal(controller.getActiveGuideId(), 'overview');
+    assert.match(rootEl.innerHTML, /class="docs-hub-shell"/);
+    assert.match(rootEl.innerHTML, /All 9 Interactive Feature Guides/);
+
+    // 2. Search XSS payload must be escaped in empty-state banner
+    searchInputEl.value = '<script>alert(1)</script>';
+    await searchInputEl.dispatchEvent('input');
+    assert.equal(stageEl.innerHTML.includes('<script>alert(1)</script>'), false);
+    assert.ok(stageEl.innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+    // Clear search
+    searchInputEl.value = '';
+    await searchInputEl.dispatchEvent('input');
+    assert.match(stageEl.innerHTML, /All 9 Interactive Feature Guides/);
+
+    // 3. Navigate to OAST guide
+    await rootEl.dispatchEvent('click', {
+      target: createMockNode({ 'data-docs-guide': 'oast-blind-callbacks' }, 'BUTTON')
+    });
+    assert.equal(controller.getActiveGuideId(), 'oast-blind-callbacks');
+    assert.match(stageEl.innerHTML, /data-docs-active-guide="oast-blind-callbacks"/);
+    assert.match(stageEl.innerHTML, /<video[^>]+src="\/docs\/media\/02-oast-blind-callbacks\.mp4"/);
+
+    // 4. Switch MP4 -> GIF and back to MP4
+    await rootEl.dispatchEvent('click', {
+      target: createMockNode({ 'data-docs-media': 'gif' }, 'BUTTON')
+    });
+    assert.match(stageEl.innerHTML, /<img[^>]+src="\/docs\/media\/02-oast-blind-callbacks\.gif"/);
+    assert.equal(/<video\b/.test(stageEl.innerHTML), false);
+
+    await rootEl.dispatchEvent('click', {
+      target: createMockNode({ 'data-docs-media': 'mp4' }, 'BUTTON')
+    });
+    assert.match(stageEl.innerHTML, /<video[^>]+src="\/docs\/media\/02-oast-blind-callbacks\.mp4"/);
+
+    // 5. Toggle checklist checkbox & verify progress update
+    const stepItemEl = createMockNode({}, 'LI');
+    const stepCheckbox = Object.assign(
+      createMockNode({ 'data-docs-step-index': '0' }, 'INPUT'),
+      {
+        checked: true,
+        closest(sel) {
+          return sel === '.docs-step-item' ? stepItemEl : null;
+        }
+      }
+    );
+    stepCheckbox.classList.add('docs-step-check');
+    await rootEl.dispatchEvent('change', { target: stepCheckbox });
+
+    const oastGuide = DOCS_GUIDES.find(g => g.id === 'oast-blind-callbacks');
+    assert.equal(stepItemEl.classList.contains('is-done'), true);
+    assert.equal(progressTextEl.textContent, `1 / ${oastGuide.steps.length} Steps Completed`);
+    assert.equal(progressEl.value, 1);
+    assert.equal(progressEl.getAttribute('value'), '1');
+
+    // 6. Click "Try It Now" and verify onNavigateToFeature callback
+    await rootEl.dispatchEvent('click', {
+      target: createMockNode({
+        'data-docs-action': 'try-in-scanner',
+        'data-tab-target': oastGuide.tabTarget,
+        'data-subtab-target': oastGuide.subtabTarget
+      }, 'BUTTON')
+    });
+    assert.equal(navCalls.length, 1);
+    assert.deepEqual(navCalls[0], {
+      tab: 'enterprise-suite',
+      subtab: 'p0-discovery',
+      guideId: 'oast-blind-callbacks'
+    });
+
+    // 7. Standalone initializer returns null cleanly when #docs-standalone-root is absent
+    const prevDoc = globalThis.document;
+    globalThis.document = { getElementById: () => null };
+    try {
+      assert.equal(initDocsStandalonePage(), null);
+    } finally {
+      globalThis.document = prevDoc;
     }
   });
 });

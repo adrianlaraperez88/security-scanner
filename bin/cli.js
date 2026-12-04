@@ -2171,7 +2171,7 @@ if (options.ui) {
     ]);
 
     let managedOast = null;
-    const { OastProviderManager, resolveAutoOastMode } = await import('../core/oast-server.js');
+    const { OastProviderManager, resolveAutoOastMode, maskRelayUrlSecrets } = await import('../core/oast-server.js');
     const cliOastResolution = resolveAutoOastMode({
       requestedMode: options.oastMode || 'auto',
       targets: validation.targets,
@@ -2186,7 +2186,8 @@ if (options.ui) {
       });
       const oastStatus = await managedOast.start();
       if (!options.json) {
-        const endpointHint = oastStatus?.baseUrl || options.oastRelay || cliOastResolution.effectiveMode;
+        const maskedRelayFallback = options.oastRelay ? maskRelayUrlSecrets(options.oastRelay) : null;
+        const endpointHint = oastStatus?.httpBaseUrl || oastStatus?.baseUrl || oastStatus?.relayUrl || maskedRelayFallback || cliOastResolution.effectiveMode;
         const autoTag = cliOastResolution.autoResolved ? ' (auto)' : '';
         console.log(`📡  OAST Callback     → ${cliOastResolution.effectiveMode}${autoTag} (${endpointHint})`);
       }

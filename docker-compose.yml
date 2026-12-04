@@ -31,6 +31,7 @@ services:
       - ./bin:/app/bin
       - ./templates:/app/templates
       - ./cve-labs:/app/cve-labs
+      - ./docs:/app/docs
       - ./scan.js:/app/scan.js
       - ./reports:/app/reports
       - ./.secscan-history:/app/.secscan-history
@@ -54,6 +55,9 @@ services:
         - action: sync
           path: ./cve-labs
           target: /app/cve-labs
+        - action: sync
+          path: ./docs
+          target: /app/docs
         - action: rebuild
           path: ./package.json
     restart: unless-stopped

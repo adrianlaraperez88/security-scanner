@@ -140,7 +140,14 @@ import {
   renderExecutiveHtmlReport
 } from './executive-report.js';
 import { redactSecretsInText, redactEndpointQuery } from './ai-advisor.js';
-import { OastProviderManager, resolveAutoOastMode } from './oast-server.js';
+import {
+  OastProviderManager,
+  resolveAutoOastMode,
+  serializeOastInteractionForUi,
+  maskOastHmacSig,
+  redactOastCallbackSignaturesInText,
+  redactOastCallbackSignaturesInHeaders
+} from './oast-server.js';
 import { crawlSpaWithBrowser } from './spa-crawler.js';
 
 export const OAST_SCAN_MODES = Object.freeze([
@@ -152,11 +159,18 @@ export const OAST_SCAN_MODES = Object.freeze([
   'remote-relay'
 ]);
 const OAST_SCAN_MODES_SET = new Set(OAST_SCAN_MODES);
+const MAX_OAST_UI_INTERACTIONS = 50;
+const OAST_WORKBENCH_IDLE_MS = 15 * 60 * 1000;
+const MAX_OAST_WORKBENCH_TENANTS = 4;
+const OAST_WORKBENCH_MODES = new Set(['local-http', 'local-dns-http']);
+export const MAX_JOB_EVENTS = 500;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const UI_DIR = path.resolve(__dirname, '../ui');
 const UI_COMPONENTS_DIR = path.resolve(UI_DIR, 'components');
+const DOCS_MEDIA_DIR = path.resolve(__dirname, '../docs/media');
+const SAFE_DOCS_MEDIA_FILENAME_RE = /^[a-z0-9][a-z0-9._-]{0,120}\.(?:gif|mp4)$/i;
 const PKG_VERSION = (() => {
   try {
     const pkgPath = path.resolve(__dirname, '../package.json');
@@ -1310,7 +1324,9 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
-  '.ico': 'image/x-icon'
+  '.ico': 'image/x-icon',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4'
 };
 
 /**
@@ -1319,42 +1335,77 @@ const MIME_TYPES = {
 function applySecurityHeaders(res) {
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
   );
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
 }
 
+function normalizeLocalHostName(hostname) {
+  const lower = String(hostname || '').toLowerCase();
+  return lower === '::1' ? '[::1]' : lower;
+}
+
 /**
  * Validate Origin and Host headers against DNS rebinding & CSRF attacks.
  */
 function isOriginAndHostAllowed(req) {
-  const origin = req.headers['origin'];
-  if (origin) {
-    try {
-      const parsedOrigin = new URL(origin);
-      const originHost = parsedOrigin.hostname.toLowerCase();
-      if (
-        originHost !== 'localhost' &&
-        originHost !== '127.0.0.1' &&
-        originHost !== '[::1]' &&
-        originHost !== '::1'
-      ) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-
   const host = req.headers['host'];
   if (!host || typeof host !== 'string') {
     return false;
   }
 
-  if (!/^(\[::1\]|localhost|127\.0\.0\.1)(:\d+)?$/i.test(host.trim())) {
+  const trimmedHost = host.trim();
+  if (!/^(\[::1\]|localhost|127\.0\.0\.1)(:\d+)?$/i.test(trimmedHost)) {
     return false;
+  }
+
+  let parsedHost;
+  try {
+    parsedHost = new URL(`http://${trimmedHost}`);
+  } catch {
+    return false;
+  }
+
+  const origin = req.headers['origin'];
+  if (origin !== undefined) {
+    if (typeof origin !== 'string' || !origin.trim()) {
+      return false;
+    }
+    try {
+      const parsedOrigin = new URL(origin);
+      if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+        return false;
+      }
+      if (parsedOrigin.username || parsedOrigin.password) {
+        return false;
+      }
+      if (parsedOrigin.pathname !== '/' || parsedOrigin.search || parsedOrigin.hash) {
+        return false;
+      }
+      const originHost = normalizeLocalHostName(parsedOrigin.hostname);
+      if (
+        originHost !== 'localhost' &&
+        originHost !== '127.0.0.1' &&
+        originHost !== '[::1]'
+      ) {
+        return false;
+      }
+      const hostName = normalizeLocalHostName(parsedHost.hostname);
+      if (originHost !== hostName) {
+        return false;
+      }
+      const defaultPort = parsedOrigin.protocol === 'https:' ? '443' : '80';
+      const originPort = parsedOrigin.port || defaultPort;
+      const hostWithOriginProto = new URL(`${parsedOrigin.protocol}//${trimmedHost}`);
+      const hostPort = hostWithOriginProto.port || defaultPort;
+      if (originPort !== hostPort) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
   }
 
   return true;
@@ -1759,6 +1810,9 @@ function resolveApiRbacPolicy(req, pathname) {
   if (pathname === '/api/findings/triage') {
     return { permission: method === 'GET' ? 'scans:read' : 'scans:write' };
   }
+  if (pathname.startsWith('/api/oast/workbench/')) {
+    return { permission: method === 'GET' ? 'scans:read' : 'scans:write' };
+  }
   if (pathname === '/api/auth/sessions' || pathname.startsWith('/api/auth/sessions/')) {
     return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
   }
@@ -1798,14 +1852,15 @@ function resolveApiRbacPolicy(req, pathname) {
   return { permission: 'scans:write' };
 }
 
-function sendJson(res, status, data) {
-  if (res.headersSent) return;
+function sendJson(res, status, data, extraHeaders = {}, { headOnly = false } = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body)
+    'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders
   });
-  res.end(body);
+  res.end(headOnly ? undefined : body);
 }
 
 function capApiCommunicationInput(value, depth = 0) {
@@ -1828,25 +1883,220 @@ function capApiCommunicationInput(value, depth = 0) {
 /**
  * Broadcast an event to all connected SSE clients and record it in job events.
  */
-function broadcastJobEvent(job, evt) {
+export function broadcastJobEvent(job, evt) {
   const eventPayload = {
     ...evt,
     timestamp: new Date().toISOString(),
     progress: job.progress,
     phase: job.phase
   };
-  job.events.push(eventPayload);
+  if (!Array.isArray(job.events)) {
+    job.events = [];
+  }
+  while (job.events.length >= MAX_JOB_EVENTS) {
+    job.events.shift();
+  }
+  const storedEvent = eventPayload.type === 'complete'
+    ? { ...eventPayload, result: undefined, hasResult: true }
+    : eventPayload;
+  if (storedEvent.type === 'complete') {
+    delete storedEvent.result;
+  }
+  job.events.push(storedEvent);
 
   const eventName = eventPayload.type || 'message';
   const sseData = `event: ${eventName}\ndata: ${JSON.stringify(eventPayload)}\n\n`;
 
-  for (const client of job.clients) {
-    try {
-      client.write(sseData);
-    } catch {
-      job.clients.delete(client);
+  if (job.clients) {
+    for (const client of job.clients) {
+      try {
+        client.write(sseData);
+      } catch {
+        job.clients.delete(client);
+      }
     }
   }
+}
+
+function sanitizeWorkbenchText(str, maxLen = 128) {
+  return String(str ?? '')
+    .replace(/[\x00-\x1F\x7F]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function parseWorkbenchStringInput(raw, fieldName, defaultValue = '') {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: defaultValue };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: `${fieldName} must be a string` };
+  }
+  const clean = sanitizeWorkbenchText(raw, 128);
+  return { ok: true, value: clean || defaultValue };
+}
+
+function localWorkbenchHttpGet(port, reqPath, timeoutMs = 2500) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(
+      {
+        host: '127.0.0.1',
+        port,
+        path: reqPath,
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': 'SecScan-OAST-Workbench-SelfTest/1.0'
+        }
+      },
+      res => {
+        const chunks = [];
+        let totalBytes = 0;
+        res.on('error', reject);
+        res.on('data', chunk => {
+          totalBytes += chunk.length;
+          if (totalBytes <= 4096) {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            body: Buffer.concat(chunks).toString('utf8').slice(0, 4096)
+          });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('OAST workbench self-test loopback request timed out'));
+    });
+    req.on('error', reject);
+  });
+}
+
+function buildScanOastSummary(job, activeOastServer = null) {
+  const status = activeOastServer && typeof activeOastServer.getStatus === 'function'
+    ? activeOastServer.getStatus()
+    : null;
+  const snap = job?.oastStatusSnapshot || null;
+
+  const httpBaseUrl = status?.httpBaseUrl || status?.baseUrl || snap?.httpBaseUrl || null;
+  const httpPort = status?.httpPort ?? status?.port ?? snap?.httpPort ?? null;
+  const dnsPort = status?.dnsPort ?? snap?.dnsPort ?? null;
+  const baseDomain = status?.baseDomain || snap?.baseDomain || null;
+  const rawRelayUrl = status?.relayUrl || snap?.relayUrl || job?.oastRelay || null;
+  const relayUrl = rawRelayUrl ? redactEndpointQuery(rawRelayUrl) : null;
+
+  const jobInteractions = Array.isArray(job?.oastInteractions) ? job.oastInteractions : [];
+  let rawProviderInteractions = null;
+  if (jobInteractions.length === 0 && activeOastServer && typeof activeOastServer.getInteractions === 'function') {
+    try {
+      rawProviderInteractions = activeOastServer.getInteractions();
+    } catch {
+      rawProviderInteractions = null;
+    }
+  }
+
+  const interactions = jobInteractions.length > 0
+    ? jobInteractions.slice(0, MAX_OAST_UI_INTERACTIONS)
+    : (Array.isArray(rawProviderInteractions)
+        ? rawProviderInteractions.slice(0, MAX_OAST_UI_INTERACTIONS).map(serializeOastInteractionForUi)
+        : []);
+
+  const verifiedInteractionsCount = Number.isFinite(Number(status?.verifiedInteractionsCount))
+    ? Number(status.verifiedInteractionsCount)
+    : interactions.length;
+
+  const issuedTokensCount = Number.isFinite(Number(status?.issuedTokensCount))
+    ? Number(status.issuedTokensCount)
+    : 0;
+
+  const interactionsTruncated = Boolean(
+    job?.oastInteractionsTruncated ||
+    (Array.isArray(rawProviderInteractions) && rawProviderInteractions.length > MAX_OAST_UI_INTERACTIONS) ||
+    verifiedInteractionsCount > MAX_OAST_UI_INTERACTIONS
+  );
+
+  return {
+    mode: job?.oastMode || 'auto',
+    resolvedMode: job?.oastResolvedMode || (job?.oastMode === 'off' ? 'off' : 'off'),
+    reason: job?.oastResolutionReason || null,
+    enabled: Boolean(activeOastServer),
+    httpBaseUrl,
+    httpPort,
+    dnsPort,
+    baseDomain,
+    relayUrl,
+    issuedTokensCount,
+    verifiedInteractionsCount,
+    interactions,
+    interactionsTruncated
+  };
+}
+
+function redactErrMessageForUi(msg) {
+  return redactSecretsInText(redactOastCallbackSignaturesInText(String(msg ?? '')));
+}
+
+function sanitizeTrafficExchangeForApi(exchange) {
+  if (!exchange || typeof exchange !== 'object') return exchange;
+  const reqHeaders = redactOastCallbackSignaturesInHeaders(exchange.reqHeaders || {});
+  const resHeaders = redactOastCallbackSignaturesInHeaders(exchange.resHeaders || {});
+  return {
+    ...exchange,
+    ...(typeof exchange.url === 'string' ? { url: redactOastCallbackSignaturesInText(exchange.url) } : {}),
+    ...(typeof exchange.path === 'string' ? { path: redactOastCallbackSignaturesInText(exchange.path) } : {}),
+    reqHeaders,
+    resHeaders,
+    ...(typeof exchange.req_headers_json === 'string' ? { req_headers_json: JSON.stringify(reqHeaders) } : {}),
+    ...(typeof exchange.res_headers_json === 'string' ? { res_headers_json: JSON.stringify(resHeaders) } : {}),
+    ...(typeof exchange.reqBody === 'string' ? { reqBody: redactOastCallbackSignaturesInText(exchange.reqBody) } : {}),
+    ...(typeof exchange.resBody === 'string' ? { resBody: redactOastCallbackSignaturesInText(exchange.resBody) } : {})
+  };
+}
+
+function sanitizeEvidenceSnapshotForApi(snap) {
+  if (!snap || typeof snap !== 'object') return snap;
+  const reqHeaders = redactOastCallbackSignaturesInHeaders(snap.reqHeaders || {});
+  const resHeaders = redactOastCallbackSignaturesInHeaders(snap.resHeaders || {});
+  const safeReqBodyText = typeof snap.reqBodyText === 'string'
+    ? redactOastCallbackSignaturesInText(snap.reqBodyText)
+    : snap.reqBodyText;
+  const safeResBodyText = typeof snap.resBodyText === 'string'
+    ? redactOastCallbackSignaturesInText(snap.resBodyText)
+    : snap.resBodyText;
+  return {
+    ...snap,
+    ...(typeof snap.url === 'string' ? { url: redactOastCallbackSignaturesInText(snap.url) } : {}),
+    reqHeaders,
+    resHeaders,
+    ...(typeof snap.req_headers_json === 'string' ? { req_headers_json: JSON.stringify(reqHeaders) } : {}),
+    ...(typeof snap.res_headers_json === 'string' ? { res_headers_json: JSON.stringify(resHeaders) } : {}),
+    ...(typeof safeReqBodyText === 'string'
+      ? { reqBodyText: safeReqBodyText, req_body_text: safeReqBodyText, reqBody: safeReqBodyText }
+      : {}),
+    ...(typeof safeResBodyText === 'string'
+      ? { resBodyText: safeResBodyText, res_body_text: safeResBodyText, resBody: safeResBodyText }
+      : {})
+  };
+}
+
+function sanitizeFindingEvidenceForApi(evidence) {
+  if (!evidence || typeof evidence !== 'object') return evidence;
+  return {
+    ...evidence,
+    bindings: Array.isArray(evidence.bindings)
+      ? evidence.bindings.map(b => ({
+          ...b,
+          ...(typeof b.quote === 'string' ? { quote: redactOastCallbackSignaturesInText(b.quote) } : {}),
+          ...(typeof b.note === 'string' ? { note: redactOastCallbackSignaturesInText(b.note) } : {}),
+          ...(b.snapshot ? { snapshot: sanitizeEvidenceSnapshotForApi(b.snapshot) } : {})
+        }))
+      : [],
+    snapshots: Array.isArray(evidence.snapshots)
+      ? evidence.snapshots.map(sanitizeEvidenceSnapshotForApi)
+      : []
+  };
 }
 
 /**
@@ -1855,6 +2105,7 @@ function broadcastJobEvent(job, evt) {
 async function executeScanJob(job, ctx = {}) {
   let activeGovernedFetch = null;
   let ownedOastProvider = null;
+  let activeOastServer = ctx.oastServer || null;
   try {
     const jobTenantId = normalizeTenantId(job.tenantId);
     const scanTaskId = job.taskId || `scan_${job.id}`;
@@ -2080,7 +2331,9 @@ async function executeScanJob(job, ctx = {}) {
 
     const scanners = await getScanners();
 
-    let activeOastServer = ctx.oastServer || null;
+    if (!Array.isArray(job.oastInteractions)) job.oastInteractions = [];
+    if (typeof job.oastInteractionsTruncated !== 'boolean') job.oastInteractionsTruncated = false;
+
     const oastResolution = resolveAutoOastMode({
       requestedMode: job.oastMode || 'auto',
       targets: job.targets,
@@ -2088,6 +2341,29 @@ async function executeScanJob(job, ctx = {}) {
     });
     job.oastResolvedMode = oastResolution.effectiveMode || 'off';
     job.oastResolutionReason = oastResolution.reason;
+    job._activeOastServer = activeOastServer;
+
+    let sseOastInteractionCount = 0;
+    const handleScanOastInteraction = item => {
+      const sanitized = serializeOastInteractionForUi(item);
+      if (job.oastInteractions.length < MAX_OAST_UI_INTERACTIONS) {
+        job.oastInteractions.push(sanitized);
+      } else {
+        job.oastInteractionsTruncated = true;
+      }
+      if (sseOastInteractionCount < MAX_OAST_UI_INTERACTIONS) {
+        sseOastInteractionCount++;
+        const statusSnap = ownedOastProvider?.getStatus?.();
+        const verifiedInteractionsCount = Number.isFinite(Number(statusSnap?.verifiedInteractionsCount))
+          ? Number(statusSnap.verifiedInteractionsCount)
+          : job.oastInteractions.length;
+        broadcastJobEvent(job, {
+          type: 'oast_interaction',
+          interaction: sanitized,
+          verifiedInteractionsCount
+        });
+      }
+    };
 
     if (!activeOastServer && oastResolution.enabled && oastResolution.effectiveMode) {
       try {
@@ -2097,22 +2373,40 @@ async function executeScanJob(job, ctx = {}) {
           ...(Array.isArray(activeScopeRules) && activeScopeRules.length ? { scopeRules: activeScopeRules } : {}),
           ...(ctx.dnsResolver ? { dnsResolver: ctx.dnsResolver } : {}),
           ...(ctx.fetcher ? { fetcher: ctx.fetcher } : {}),
+          onInteraction: handleScanOastInteraction,
           allowPrivate
         });
         const oastStatus = await ownedOastProvider.start();
         activeOastServer = ownedOastProvider;
+        job._activeOastServer = activeOastServer;
+        const httpBaseUrl = oastStatus?.httpBaseUrl || oastStatus?.baseUrl || null;
+        const rawRelayUrl = oastStatus?.relayUrl || job.oastRelay || null;
+        const maskedRelayUrl = rawRelayUrl ? redactEndpointQuery(rawRelayUrl) : null;
+        job.oastStatusSnapshot = {
+          httpBaseUrl,
+          httpPort: oastStatus?.httpPort ?? null,
+          dnsPort: oastStatus?.dnsPort ?? null,
+          baseDomain: oastStatus?.baseDomain || null,
+          relayUrl: maskedRelayUrl
+        };
         broadcastJobEvent(job, {
           type: 'oast_status',
           requestedMode: oastResolution.requestedMode,
           effectiveMode: oastResolution.effectiveMode,
           enabled: true,
           autoResolved: oastResolution.autoResolved,
-          baseUrl: oastStatus?.baseUrl || null,
+          baseUrl: httpBaseUrl,
+          httpBaseUrl,
+          httpPort: oastStatus?.httpPort ?? null,
+          dnsPort: oastStatus?.dnsPort ?? null,
+          baseDomain: oastStatus?.baseDomain || null,
+          relayUrl: maskedRelayUrl,
           reason: oastResolution.reason,
-          message: `OAST blind callback listener active (${oastResolution.effectiveMode}${oastStatus?.baseUrl ? ` → ${oastStatus.baseUrl}` : ''})`
+          message: `OAST blind callback listener active (${oastResolution.effectiveMode}${httpBaseUrl ? ` → ${httpBaseUrl}` : ''})`
         });
       } catch (oastErr) {
         ownedOastProvider = null;
+        job._activeOastServer = null;
         job.oastResolvedMode = 'off';
         broadcastJobEvent(job, {
           type: 'oast_warning',
@@ -2128,6 +2422,11 @@ async function executeScanJob(job, ctx = {}) {
         enabled: false,
         autoResolved: true,
         baseUrl: null,
+        httpBaseUrl: null,
+        httpPort: null,
+        dnsPort: null,
+        baseDomain: null,
+        relayUrl: null,
         reason: oastResolution.reason,
         message: oastResolution.reason
       });
@@ -2574,13 +2873,14 @@ async function executeScanJob(job, ctx = {}) {
                   });
                 } catch (err) {
                   const meta = scanner.meta || getCheckMeta(scanner.name);
+                  const safeErrMessage = redactErrMessageForUi(err?.message);
                   const errorFinding = enrichEngine.enrichFinding({
                     target: targetForCheck,
                     checkId: scanner.name,
                     name: scanner.name,
                     status: 'ERROR',
                     severity: 'LOW',
-                    reason: err.message,
+                    reason: safeErrMessage,
                     meta
                   }, { allowPrivate });
                   targetPageResults.push(errorFinding);
@@ -2597,7 +2897,7 @@ async function executeScanJob(job, ctx = {}) {
                     name: errorFinding.name || scanner.name,
                     title: meta?.title || errorFinding.name || scanner.name,
                     fix: errorFinding.fix || meta?.defaultFix || null,
-                    reason: errorFinding.reason || err.message || null,
+                    reason: errorFinding.reason || safeErrMessage || null,
                     cwe: errorFinding.cwe,
                     owasp: errorFinding.owasp,
                     cvssScore: errorFinding.cvssScore,
@@ -2847,6 +3147,9 @@ async function executeScanJob(job, ctx = {}) {
       }
     }
 
+    const oastSummary = buildScanOastSummary(job, activeOastServer);
+    job.oastSummary = oastSummary;
+
     job.status = 'completed';
     job.progress = 100;
     job.phase = 'completed';
@@ -2859,6 +3162,7 @@ async function executeScanJob(job, ctx = {}) {
       oastResolvedMode: job.oastResolvedMode || (job.oastMode === 'off' ? 'off' : job.oastMode || 'off'),
       ...(job.oastResolutionReason ? { oastResolutionReason: job.oastResolutionReason } : {}),
       ...(job.oastRelay ? { oastRelay: redactEndpointQuery(job.oastRelay) } : {}),
+      oastSummary,
       ...(allSpaDiscoveries.length > 0 ? { spaDiscoveries: allSpaDiscoveries } : {}),
       ...(targetSystemSummary ? { targetSystemSummary } : {}),
       results: allResults,
@@ -2897,15 +3201,16 @@ async function executeScanJob(job, ctx = {}) {
     }
     job.clients.clear();
   } catch (err) {
+    const safeErrMessage = redactErrMessageForUi(err?.message);
     job.status = 'failed';
     job.phase = 'failed';
-    job.error = err.message;
+    job.error = safeErrMessage;
 
     broadcastJobEvent(job, {
       type: 'error',
       status: 'failed',
-      error: err.message,
-      message: `Scan failed: ${err.message}`
+      error: safeErrMessage,
+      message: `Scan failed: ${safeErrMessage}`
     });
 
     for (const client of job.clients) {
@@ -2915,6 +3220,12 @@ async function executeScanJob(job, ctx = {}) {
     }
     job.clients.clear();
   } finally {
+    if (!job.oastSummary) {
+      try {
+        job.oastSummary = buildScanOastSummary(job, activeOastServer);
+      } catch {}
+    }
+    job._activeOastServer = null;
     if (ownedOastProvider) {
       try {
         await ownedOastProvider.stop();
@@ -2930,16 +3241,19 @@ async function executeScanJob(job, ctx = {}) {
  * Serves static files strictly confined within the `ui/` folder.
  */
 function serveStaticFile(req, res, pathname) {
+  const method = req.method ? req.method.toUpperCase() : 'GET';
+  const headOnly = method === 'HEAD';
+
   let decodedPath;
   try {
     decodedPath = decodeURIComponent(pathname);
   } catch {
-    sendJson(res, 400, { error: 'Malformed URL path' });
+    sendJson(res, 400, { error: 'Malformed URL path' }, {}, { headOnly });
     return;
   }
 
   if (decodedPath.includes('..') || decodedPath.includes('\0')) {
-    sendJson(res, 403, { error: 'Access denied' });
+    sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
     return;
   }
 
@@ -2947,18 +3261,20 @@ function serveStaticFile(req, res, pathname) {
   if (decodedPath.startsWith('/components/')) {
     const compName = decodedPath.slice('/components/'.length);
     if (!/^[a-z0-9-]+\.js$/.test(compName)) {
-      sendJson(res, 403, { error: 'Access denied' });
+      sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
       return;
     }
     filePath = path.resolve(UI_COMPONENTS_DIR, compName);
     if (!filePath.startsWith(UI_COMPONENTS_DIR + path.sep)) {
-      sendJson(res, 403, { error: 'Access denied' });
+      sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
       return;
     }
   } else {
     let cleanPath = decodedPath;
     if (cleanPath === '/' || cleanPath === '') {
       cleanPath = '/index.html';
+    } else if (cleanPath === '/docs' || cleanPath === '/docs/') {
+      cleanPath = '/docs.html';
     }
 
     // Sanitize path and prevent directory traversal
@@ -2966,13 +3282,13 @@ function serveStaticFile(req, res, pathname) {
     filePath = path.resolve(UI_DIR, '.' + normalized);
 
     if (!filePath.startsWith(UI_DIR + path.sep) && filePath !== path.join(UI_DIR, 'index.html')) {
-      sendJson(res, 403, { error: 'Access denied' });
+      sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
       return;
     }
   }
 
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-    sendJson(res, 404, { error: 'File not found' });
+    sendJson(res, 404, { error: 'File not found' }, {}, { headOnly });
     return;
   }
 
@@ -2985,7 +3301,308 @@ function serveStaticFile(req, res, pathname) {
     'Content-Length': fileContent.length,
     'Cache-Control': 'no-cache'
   });
-  res.end(fileContent);
+  res.end(headOnly ? undefined : fileContent);
+}
+
+/**
+ * Parses an RFC 9110 single byte-range header against `totalSize`.
+ */
+function parseSingleByteRange(rawRangeHeader, totalSize) {
+  const rangeHeader = rawRangeHeader.trim();
+  if (rangeHeader.includes(',')) {
+    return { kind: 'full' };
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+  if (!match) {
+    return { kind: 'invalid' };
+  }
+
+  const [, startStr, endStr] = match;
+  if (startStr === '' && endStr === '') {
+    return { kind: 'invalid' };
+  }
+
+  let start;
+  let end;
+  if (startStr === '') {
+    const suffix = Number.parseInt(endStr, 10);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+      return { kind: 'invalid' };
+    }
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else {
+    start = Number.parseInt(startStr, 10);
+    end = endStr === '' ? totalSize - 1 : Math.min(totalSize - 1, Number.parseInt(endStr, 10));
+  }
+
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    start >= totalSize ||
+    end < start
+  ) {
+    return { kind: 'invalid' };
+  }
+
+  return { kind: 'partial', start, end };
+}
+
+/**
+ * Streams a validated file or open file descriptor slice to the HTTP response
+ * with listener detachment and stream cleanup guards.
+ */
+function pipeReadStreamToResponse(filePathOrNull, res, streamOptions = undefined) {
+  const resolvedOptions =
+    streamOptions && streamOptions.fd !== undefined && streamOptions.autoClose === undefined
+      ? { ...streamOptions, autoClose: true }
+      : streamOptions;
+  const stream = fs.createReadStream(filePathOrNull, resolvedOptions);
+
+  const detachListeners = () => {
+    if (typeof res.off === 'function') {
+      res.off('close', cleanup);
+      res.off('error', cleanup);
+    } else if (typeof res.removeListener === 'function') {
+      res.removeListener('close', cleanup);
+      res.removeListener('error', cleanup);
+    }
+  };
+
+  const cleanup = () => {
+    detachListeners();
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+  };
+
+  stream.on('error', () => {
+    cleanup();
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      sendJson(res, 500, { error: 'Failed to stream media file' });
+      return;
+    }
+    if (!res.writableEnded && !res.destroyed) {
+      if (typeof res.destroy === 'function') {
+        res.destroy();
+      } else if (typeof res.end === 'function') {
+        res.end();
+      }
+    }
+  });
+
+  stream.once('close', detachListeners);
+
+  if (typeof res.on === 'function') {
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+  }
+
+  if (typeof res.on === 'function' && typeof res.once === 'function' && typeof res.emit === 'function') {
+    stream.pipe(res);
+  } else {
+    stream.on('data', chunk => {
+      if (!res.destroyed && !res.writableEnded) {
+        res.write(chunk);
+      } else {
+        cleanup();
+      }
+    });
+    stream.on('close', () => {
+      detachListeners();
+      if (!res.destroyed && !res.writableEnded) {
+        res.end();
+      }
+    });
+  }
+}
+
+/**
+ * Serves `.gif` and `.mp4` assets strictly confined to `docs/media/` with symlink
+ * rejection, canonical realpath validation, FD-pinned O_NOFOLLOW open, and RFC 9110 byte-range streaming.
+ */
+function serveDocsMedia(req, res, pathname) {
+  const method = req.method ? req.method.toUpperCase() : 'GET';
+  const headOnly = method === 'HEAD';
+
+  if (typeof pathname !== 'string' || !pathname.startsWith('/docs/media/')) {
+    sendJson(res, 404, { error: 'Media file not found' }, {}, { headOnly });
+    return;
+  }
+
+  const rawSlice = pathname.slice('/docs/media/'.length);
+  if (!rawSlice || /(?:%2f|%5c|\/|\\|\0)/i.test(rawSlice)) {
+    sendJson(res, 400, { error: 'Invalid media filename' }, {}, { headOnly });
+    return;
+  }
+
+  let filename;
+  try {
+    filename = decodeURIComponent(rawSlice);
+  } catch {
+    sendJson(res, 400, { error: 'Malformed URL encoding' }, {}, { headOnly });
+    return;
+  }
+
+  if (!SAFE_DOCS_MEDIA_FILENAME_RE.test(filename) || filename.includes('..')) {
+    sendJson(res, 400, { error: 'Invalid or unsupported media filename' }, {}, { headOnly });
+    return;
+  }
+
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(DOCS_MEDIA_DIR);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      sendJson(res, 404, { error: 'Media directory not found' }, {}, { headOnly });
+      return;
+    }
+    sendJson(res, 500, { error: 'Failed to inspect media directory' }, {}, { headOnly });
+    return;
+  }
+
+  if (rootStat.isSymbolicLink()) {
+    sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
+    return;
+  }
+  if (!rootStat.isDirectory()) {
+    sendJson(res, 404, { error: 'Media directory not found' }, {}, { headOnly });
+    return;
+  }
+
+  const candidatePath = path.resolve(DOCS_MEDIA_DIR, filename);
+  if (!candidatePath.startsWith(DOCS_MEDIA_DIR + path.sep)) {
+    sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
+    return;
+  }
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(candidatePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      sendJson(res, 404, { error: 'Media file not found' }, {}, { headOnly });
+      return;
+    }
+    sendJson(res, 500, { error: 'Failed to inspect media file' }, {}, { headOnly });
+    return;
+  }
+
+  if (lstat.isSymbolicLink()) {
+    sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
+    return;
+  }
+  if (!lstat.isFile()) {
+    sendJson(res, 404, { error: 'Media file not found' }, {}, { headOnly });
+    return;
+  }
+
+  let realRoot;
+  let realFile;
+  try {
+    realRoot = fs.realpathSync(DOCS_MEDIA_DIR);
+    realFile = fs.realpathSync(candidatePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      sendJson(res, 404, { error: 'Media file not found' }, {}, { headOnly });
+      return;
+    }
+    sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
+    return;
+  }
+
+  if (!realFile.startsWith(realRoot + path.sep)) {
+    sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
+    return;
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  let fd = null;
+  let fdHandedOff = false;
+  try {
+    fd = fs.openSync(realFile, openFlags);
+    const fdStat = fs.fstatSync(fd);
+    if (!fdStat.isFile()) {
+      sendJson(res, 404, { error: 'Media file not found' }, {}, { headOnly });
+      return;
+    }
+
+    const totalSize = fdStat.size;
+    const ext = path.extname(realFile).toLowerCase();
+    const mime = MIME_TYPES[ext] || 'application/octet-stream';
+
+    const rangeParsed = typeof req.headers?.range === 'string'
+      ? parseSingleByteRange(req.headers.range, totalSize)
+      : { kind: 'full' };
+
+    if (rangeParsed.kind === 'invalid') {
+      sendJson(
+        res,
+        416,
+        { error: 'Range Not Satisfiable' },
+        {
+          'Content-Range': `bytes */${totalSize}`,
+          'Accept-Ranges': 'bytes'
+        },
+        { headOnly }
+      );
+      return;
+    }
+
+    if (rangeParsed.kind === 'partial') {
+      const { start, end } = rangeParsed;
+      res.writeHead(206, {
+        'Content-Type': mime,
+        'Content-Length': end - start + 1,
+        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'public, max-age=300'
+      });
+      if (headOnly) {
+        res.end();
+        return;
+      }
+      pipeReadStreamToResponse(null, res, { fd, start, end, autoClose: true });
+      fdHandedOff = true;
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Content-Length': totalSize,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'public, max-age=300'
+    });
+    if (headOnly || totalSize === 0) {
+      res.end();
+      return;
+    }
+    pipeReadStreamToResponse(null, res, { fd, autoClose: true });
+    fdHandedOff = true;
+  } catch (err) {
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      const code = err?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        sendJson(res, 404, { error: 'Media file not found' }, {}, { headOnly });
+      } else if (code === 'ELOOP' || code === 'EACCES' || code === 'EPERM') {
+        sendJson(res, 403, { error: 'Access denied' }, {}, { headOnly });
+      } else {
+        sendJson(res, 500, { error: 'Failed to open media file' }, {}, { headOnly });
+      }
+    } else if (!res.writableEnded && !res.destroyed) {
+      if (typeof res.destroy === 'function') {
+        res.destroy();
+      } else if (typeof res.end === 'function') {
+        res.end();
+      }
+    }
+  } finally {
+    if (fd !== null && !fdHandedOff) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
 }
 
 /**
@@ -2998,9 +3615,120 @@ export function createAppServer(options = {}) {
   const savedSequences = new Map();
   const systemVariables = new Map();
   const targetSystems = new Map();
+  const oastWorkbenches = new Map();
+  let serverClosing = false;
+  let oastWorkbenchLifecycleChain = Promise.resolve();
   let cveLabBenchmarkInFlight = false;
   let pcLocalAuditInFlight = false;
   let cveDbSyncInFlight = false;
+
+  function runWorkbenchLifecycle(fn) {
+    const next = oastWorkbenchLifecycleChain.then(fn, fn);
+    oastWorkbenchLifecycleChain = next.catch(() => {});
+    return next;
+  }
+
+  async function stopWorkbenchForTenant(tenantId) {
+    const tid = normalizeTenantId(tenantId);
+    const entry = oastWorkbenches.get(tid);
+    if (!entry) return false;
+    oastWorkbenches.delete(tid);
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    try {
+      await entry.provider?.stop?.();
+    } catch {}
+    return true;
+  }
+
+  function touchWorkbenchActivity(entry) {
+    if (!entry || serverClosing || oastWorkbenches.get(entry.tenantId) !== entry || !entry.provider?.running) {
+      return;
+    }
+    entry.lastActivityAt = Date.now();
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+    }
+    const timer = setTimeout(() => {
+      if (oastWorkbenches.get(entry.tenantId) === entry) {
+        stopWorkbenchForTenant(entry.tenantId).catch(() => {});
+      }
+    }, OAST_WORKBENCH_IDLE_MS);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    entry.idleTimer = timer;
+  }
+
+  function buildWorkbenchStatusSnapshot(entry = null) {
+    if (!entry || !entry.provider) {
+      return {
+        running: false,
+        mode: null,
+        httpBaseUrl: null,
+        httpPort: null,
+        dnsPort: null,
+        baseDomain: null,
+        issuedTokensCount: 0,
+        verifiedInteractionsCount: 0,
+        startedAt: null,
+        idleTimeoutMs: OAST_WORKBENCH_IDLE_MS,
+        probes: [],
+        interactions: []
+      };
+    }
+
+    const rawInteractions = entry.provider.getInteractions();
+    const status = entry.provider.getStatus();
+    const httpBaseUrl = status?.httpBaseUrl || status?.baseUrl || null;
+
+    const probes = [];
+    if (entry.provider.probes instanceof Map) {
+      const probeValues = Array.from(entry.provider.probes.values()).slice(-MAX_OAST_UI_INTERACTIONS);
+      for (const p of probeValues) {
+        const hmacPreview = maskOastHmacSig(p?.hmacSig);
+        const cleanTokenId = String(p?.tokenId || '').replace(/[\x00-\x1F\x7F]+/g, '').trim();
+        const callbackPathMasked = cleanTokenId ? `/oast/${cleanTokenId}/${hmacPreview || '***'}` : null;
+        const dnsDomain = status?.baseDomain || entry.provider.dnsServer?.baseDomain || null;
+        const dnsHostMasked = (entry.provider.dnsServer && cleanTokenId && dnsDomain)
+          ? `${cleanTokenId}.${hmacPreview || '***'}.${dnsDomain}`
+          : null;
+        probes.push({
+          tokenId: cleanTokenId || null,
+          hmacPreview,
+          callbackPathMasked,
+          dnsHostMasked,
+          checkId: sanitizeWorkbenchText(p?.checkId ?? '', 128) || 'unknown',
+          target: sanitizeWorkbenchText(p?.target ?? '', 128),
+          parameter: sanitizeWorkbenchText(p?.parameter ?? '', 128),
+          createdAt: p?.createdAt ?? null,
+          expiresAt: p?.expiresAt ?? null,
+          interactionsCount: Array.isArray(p?.interactions) ? p.interactions.length : 0
+        });
+      }
+    }
+
+    const interactions = Array.isArray(rawInteractions)
+      ? rawInteractions.slice(-MAX_OAST_UI_INTERACTIONS).map(serializeOastInteractionForUi)
+      : [];
+
+    return {
+      running: Boolean(status?.running),
+      mode: status?.mode || entry.mode || null,
+      httpBaseUrl,
+      httpPort: status?.httpPort ?? null,
+      dnsPort: status?.dnsPort ?? null,
+      baseDomain: status?.baseDomain || null,
+      issuedTokensCount: Number(status?.issuedTokensCount ?? probes.length),
+      verifiedInteractionsCount: Number(status?.verifiedInteractionsCount ?? 0),
+      startedAt: entry.startedAt,
+      idleTimeoutMs: OAST_WORKBENCH_IDLE_MS,
+      probes,
+      interactions
+    };
+  }
 
   const historyDir = options.historyDir || path.join(process.cwd(), '.secscan-history');
   const useInMemory = Boolean(options.inMemory);
@@ -3668,6 +4396,9 @@ export function createAppServer(options = {}) {
       checks: Array.isArray(checks) && checks.length > 0 ? [...checks] : null,
       authSessionConfig,
       authSession: null,
+      oastInteractions: [],
+      oastInteractionsTruncated: false,
+      oastSummary: null,
       createdAt: new Date().toISOString(),
       events: [],
       clients: new Set(),
@@ -5398,6 +6129,331 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    // ── API: Interactive OAST Callback Workbench (/api/oast/workbench/*) ─────
+    if (method === 'GET' && pathname === '/api/oast/workbench/status') {
+      const requestedTenant = authEnabled
+        ? (parsedUrl.searchParams.get('tenantId') ?? undefined)
+        : undefined;
+      const authz = requirePrincipalAuthz(req, res, 'scans:read', requestedTenant);
+      if (!authz) return;
+      const callerTenantId = authEnabled ? normalizeTenantId(authz.tenantId) : 'default';
+      const entry = oastWorkbenches.get(callerTenantId) || null;
+      if (entry) {
+        touchWorkbenchActivity(entry);
+      }
+      sendJson(res, 200, buildWorkbenchStatusSnapshot(entry));
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/oast/workbench/start') {
+      const body = await parseJsonBody(req, res);
+      if (res.headersSent) return;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = authEnabled && body.tenantId !== undefined && body.tenantId !== null
+        ? body.tenantId
+        : undefined;
+      const authz = requirePrincipalAuthz(req, res, 'scans:write', requestedTenant);
+      if (!authz) return;
+      const callerTenantId = authEnabled ? normalizeTenantId(authz.tenantId) : 'default';
+
+      let mode = 'local-http';
+      if (body.mode !== undefined) {
+        if (typeof body.mode !== 'string') {
+          sendJson(res, 400, { error: 'Invalid mode: expected "local-http" or "local-dns-http"' });
+          return;
+        }
+        const normMode = body.mode.trim().toLowerCase();
+        if (!OAST_WORKBENCH_MODES.has(normMode)) {
+          sendJson(res, 400, { error: 'Invalid mode: expected "local-http" or "local-dns-http"' });
+          return;
+        }
+        mode = normMode;
+      }
+
+      const outcome = await runWorkbenchLifecycle(async () => {
+        if (serverClosing) {
+          return { statusCode: 503, payload: { error: 'Server is shutting down' } };
+        }
+        const existing = oastWorkbenches.get(callerTenantId);
+        if (existing && existing.mode === mode && existing.provider?.running) {
+          touchWorkbenchActivity(existing);
+          return { statusCode: 200, payload: buildWorkbenchStatusSnapshot(existing) };
+        }
+        if (!existing && oastWorkbenches.size >= MAX_OAST_WORKBENCH_TENANTS) {
+          return {
+            statusCode: 429,
+            payload: {
+              error: `Maximum concurrent OAST workbench limit (${MAX_OAST_WORKBENCH_TENANTS} tenants) reached`
+            }
+          };
+        }
+        if (existing) {
+          await stopWorkbenchForTenant(callerTenantId);
+        }
+
+        let entryRef = null;
+        const provider = new OastProviderManager({
+          mode,
+          host: '127.0.0.1',
+          port: 0,
+          dnsHost: '127.0.0.1',
+          dnsPort: 0,
+          onInteraction: () => {
+            if (entryRef && oastWorkbenches.get(callerTenantId) === entryRef) {
+              touchWorkbenchActivity(entryRef);
+            }
+          }
+        });
+
+        try {
+          await provider.start();
+        } catch (err) {
+          try {
+            await provider.stop();
+          } catch {}
+          return {
+            statusCode: 500,
+            payload: { error: `Failed to start OAST workbench: ${redactSecretsInText(err.message)}` }
+          };
+        }
+
+        if (serverClosing) {
+          try {
+            await provider.stop();
+          } catch {}
+          return { statusCode: 503, payload: { error: 'Server is shutting down' } };
+        }
+
+        entryRef = {
+          provider,
+          tenantId: callerTenantId,
+          startedAt: new Date().toISOString(),
+          lastActivityAt: Date.now(),
+          mode,
+          idleTimer: null
+        };
+        oastWorkbenches.set(callerTenantId, entryRef);
+        touchWorkbenchActivity(entryRef);
+        return { statusCode: 200, payload: buildWorkbenchStatusSnapshot(entryRef) };
+      });
+
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, outcome.statusCode, outcome.payload);
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/oast/workbench/probe') {
+      const body = await parseJsonBody(req, res);
+      if (res.headersSent) return;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = authEnabled && body.tenantId !== undefined && body.tenantId !== null
+        ? body.tenantId
+        : undefined;
+      const authz = requirePrincipalAuthz(req, res, 'scans:write', requestedTenant);
+      if (!authz) return;
+      const callerTenantId = authEnabled ? normalizeTenantId(authz.tenantId) : 'default';
+
+      const checkIdRes = parseWorkbenchStringInput(body.checkId, 'checkId', 'workbench-manual');
+      if (!checkIdRes.ok) {
+        sendJson(res, 400, { error: checkIdRes.error });
+        return;
+      }
+      const targetRes = parseWorkbenchStringInput(body.target, 'target', '');
+      if (!targetRes.ok) {
+        sendJson(res, 400, { error: targetRes.error });
+        return;
+      }
+      const paramRes = parseWorkbenchStringInput(body.parameter, 'parameter', '');
+      if (!paramRes.ok) {
+        sendJson(res, 400, { error: paramRes.error });
+        return;
+      }
+
+      if (serverClosing) {
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, 503, { error: 'Server is shutting down' });
+        }
+        return;
+      }
+
+      const entry = oastWorkbenches.get(callerTenantId);
+      if (!entry || !entry.provider?.running) {
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, 409, { error: 'OAST workbench listener is not running' });
+        }
+        return;
+      }
+
+      touchWorkbenchActivity(entry);
+      const probe = entry.provider.generateProbe({
+        checkId: checkIdRes.value,
+        target: targetRes.value,
+        parameter: paramRes.value
+      });
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, 201, {
+          tokenId: probe.tokenId,
+          hmacPreview: maskOastHmacSig(probe.hmacSig),
+          callbackUrl: probe.callbackUrl,
+          callbackPath: probe.callbackPath,
+          dnsHost: probe.dnsHost,
+          expiresAt: probe.expiresAt,
+          ttlMs: entry.provider.tokenTtlMs,
+          status: buildWorkbenchStatusSnapshot(entry)
+        });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/oast/workbench/self-test') {
+      const body = await parseJsonBody(req, res);
+      if (res.headersSent) return;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = authEnabled && body.tenantId !== undefined && body.tenantId !== null
+        ? body.tenantId
+        : undefined;
+      const authz = requirePrincipalAuthz(req, res, 'scans:write', requestedTenant);
+      if (!authz) return;
+      const callerTenantId = authEnabled ? normalizeTenantId(authz.tenantId) : 'default';
+
+      for (const disallowedKey of ['url', 'callbackUrl', 'httpUrl', 'targetUrl', 'endpoint', 'host', 'port']) {
+        if (body[disallowedKey] !== undefined && body[disallowedKey] !== null) {
+          sendJson(res, 400, { error: `self-test does not accept external "${disallowedKey}" parameter` });
+          return;
+        }
+      }
+
+      if (serverClosing) {
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, 503, { error: 'Server is shutting down' });
+        }
+        return;
+      }
+
+      const currentEntry = oastWorkbenches.get(callerTenantId);
+      const actualPort = currentEntry?.provider?.httpServer?.actualPort;
+      if (!currentEntry || !currentEntry.provider?.running || !Number.isInteger(actualPort) || actualPort <= 0) {
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, 409, { error: 'OAST workbench listener is not running' });
+        }
+        return;
+      }
+
+      const ensureSelfTestActive = () => {
+        if (serverClosing) {
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(res, 503, { error: 'Server is shutting down' });
+          }
+          return false;
+        }
+        if (oastWorkbenches.get(callerTenantId) !== currentEntry || !currentEntry.provider?.running) {
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(res, 409, { error: 'OAST workbench listener was stopped during self-test' });
+          }
+          return false;
+        }
+        return true;
+      };
+
+      touchWorkbenchActivity(currentEntry);
+      const probe = currentEntry.provider.generateProbe({
+        checkId: 'workbench-self-test',
+        target: 'loopback',
+        parameter: 'self-test'
+      });
+      const spoofSig = probe.hmacSig === '00000000000000000000'
+        ? 'ffffffffffffffffffff'
+        : '00000000000000000000';
+      const spoofPath = `/oast/${probe.tokenId}/${spoofSig}`;
+
+      try {
+        const validRes = await localWorkbenchHttpGet(actualPort, probe.callbackPath);
+        if (!ensureSelfTestActive()) return;
+
+        const spoofRes = await localWorkbenchHttpGet(actualPort, spoofPath);
+        if (!ensureSelfTestActive()) return;
+
+        await currentEntry.provider.waitForCallback(probe.tokenId, { timeoutMs: 1000, protocol: 'http' });
+        if (!ensureSelfTestActive()) return;
+
+        touchWorkbenchActivity(currentEntry);
+
+        const tokenInteractions = currentEntry.provider.getInteractions(probe.tokenId);
+        const rawLatest = Array.isArray(tokenInteractions) && tokenInteractions.length > 0
+          ? tokenInteractions[tokenInteractions.length - 1]
+          : null;
+        const latestInteraction = rawLatest ? serializeOastInteractionForUi(rawLatest) : null;
+
+        const ok = validRes.status === 200 &&
+          validRes.body === `oast_ack_${probe.tokenId}` &&
+          spoofRes.status === 403;
+
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, 200, {
+            ok,
+            validProbe: {
+              status: validRes.status,
+              body: validRes.body,
+              tokenId: probe.tokenId,
+              hmacPreview: maskOastHmacSig(probe.hmacSig)
+            },
+            spoofCheck: {
+              status: spoofRes.status,
+              body: spoofRes.body,
+              rejected: spoofRes.status === 403
+            },
+            latestInteraction,
+            status: buildWorkbenchStatusSnapshot(currentEntry)
+          });
+        }
+      } catch (err) {
+        if (res.writableEnded || res.destroyed || res.headersSent) return;
+        if (serverClosing) {
+          sendJson(res, 503, { error: 'Server is shutting down' });
+          return;
+        }
+        if (oastWorkbenches.get(callerTenantId) !== currentEntry || !currentEntry.provider?.running) {
+          sendJson(res, 409, { error: 'OAST workbench listener was stopped during self-test' });
+          return;
+        }
+        sendJson(res, 500, { error: `OAST workbench self-test failed: ${redactSecretsInText(err.message)}` });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/oast/workbench/stop') {
+      const body = await parseJsonBody(req, res);
+      if (res.headersSent) return;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = authEnabled && body.tenantId !== undefined && body.tenantId !== null
+        ? body.tenantId
+        : undefined;
+      const authz = requirePrincipalAuthz(req, res, 'scans:write', requestedTenant);
+      if (!authz) return;
+      const callerTenantId = authEnabled ? normalizeTenantId(authz.tenantId) : 'default';
+
+      await runWorkbenchLifecycle(async () => {
+        await stopWorkbenchForTenant(callerTenantId);
+      });
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, 200, { stopped: true, running: false });
+      }
+      return;
+    }
+
     // ── API: POST /api/scan ──────────────────────────────────────────────────
     if (method === 'POST' && pathname === '/api/scan') {
       const body = await parseJsonBody(req, res);
@@ -5494,9 +6550,9 @@ export function createAppServer(options = {}) {
       const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
 
       let validatedOastRelay = null;
-      if (effectiveOastMode === 'remote-relay' || rawOastRelay.length > 0) {
+      if (effectiveOastMode === 'remote-relay' || effectiveOastMode === 'interactsh' || rawOastRelay.length > 0) {
         if (!rawOastRelay) {
-          sendJson(res, 400, { error: 'oastRelay is required when oastMode is "remote-relay"' });
+          sendJson(res, 400, { error: `oastRelay is required when oastMode is "${effectiveOastMode}"` });
           return;
         }
         const relayCheck = await validateOastRelayUrl(rawOastRelay, {
@@ -5911,6 +6967,9 @@ export function createAppServer(options = {}) {
             : null,
         authSessionConfig,
         authSession: null,
+        oastInteractions: [],
+        oastInteractionsTruncated: false,
+        oastSummary: null,
         createdAt: new Date().toISOString(),
         events: [],
         clients: new Set(),
@@ -5969,7 +7028,12 @@ export function createAppServer(options = {}) {
       // Stream buffered prior events
       for (const evt of job.events) {
         const eventName = evt.type || 'message';
-        res.write(`event: ${eventName}\ndata: ${JSON.stringify(evt)}\n\n`);
+        let replayPayload = evt;
+        if (evt?.type === 'complete' && evt.hasResult && !evt.result && job.result) {
+          const { hasResult: _omitHasResult, ...rest } = evt;
+          replayPayload = { ...rest, result: job.result };
+        }
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(replayPayload)}\n\n`);
       }
 
       if (job.status === 'completed' || job.status === 'failed') {
@@ -6000,12 +7064,19 @@ export function createAppServer(options = {}) {
         return;
       }
 
+      const oastSummary = job.result?.oastSummary
+        || job.oastSummary
+        || (job._activeOastServer || job.status === 'running'
+            ? buildScanOastSummary(job, job._activeOastServer || null)
+            : null);
+
       sendJson(res, 200, {
         id: job.id,
         status: job.status,
         progress: job.progress,
         phase: job.phase,
         targets: job.targets,
+        ...(oastSummary ? { oastSummary } : {}),
         result: job.result,
         error: job.error
       });
@@ -7089,7 +8160,7 @@ export function createAppServer(options = {}) {
         sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
-      sendJson(res, 200, evidenceStore.getFindingEvidence(findingId));
+      sendJson(res, 200, sanitizeFindingEvidenceForApi(evidenceStore.getFindingEvidence(findingId)));
       return;
     }
 
@@ -7722,7 +8793,7 @@ export function createAppServer(options = {}) {
         sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
-      sendJson(res, 200, { exchange });
+      sendJson(res, 200, { exchange: sanitizeTrafficExchangeForApi(exchange) });
       return;
     }
 
@@ -10122,8 +11193,18 @@ export function createAppServer(options = {}) {
       }
     }
 
+    // ── Docs Media Assets (GIF / MP4 with RFC 9110 Range support) ───────────
+    if (pathname.startsWith('/docs/media/')) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { error: 'Method Not Allowed' }, { Allow: 'GET, HEAD' });
+        return;
+      }
+      serveDocsMedia(req, res, pathname);
+      return;
+    }
+
     // ── Static Assets (UI) ──────────────────────────────────────────────────
-    if (method === 'GET') {
+    if (method === 'GET' || method === 'HEAD') {
       serveStaticFile(req, res, pathname);
       return;
     }
@@ -10157,11 +11238,23 @@ export function createAppServer(options = {}) {
     secretVault,
     triageStore,
     runnerBroker,
-    easmHistoryDir
+    easmHistoryDir,
+    oastWorkbenches
   };
 
   server.on('close', () => {
+    serverClosing = true;
     if (scheduleTimer) clearInterval(scheduleTimer);
+    for (const entry of oastWorkbenches.values()) {
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+      try {
+        entry.provider?.stop?.().catch?.(() => {});
+      } catch {}
+    }
+    oastWorkbenches.clear();
     if (ownsEvidenceStore) evidenceStore.close();
     if (ownsTrafficStore) trafficStore.close();
     if (ownsGraphStore) graphStore.close();

@@ -6,10 +6,12 @@ import {
   validateTargetUrl,
   resolveAndValidateTarget,
   isPrivateOrReservedIP,
-  isMetadataOrForbiddenIP
+  isMetadataOrForbiddenIP,
+  isForbiddenMetadataHost
 } from './validator.js';
 import { evaluateAssetGate } from './guard.js';
 import { dialPinnedSourceIpRequest } from './fetch.js';
+import { redactSecretsInText, redactEndpointQuery } from './ai-advisor.js';
 
 const MAX_CALLBACK_BODY_BYTES = 8192;
 const MAX_SOCKET_DRAIN_BYTES = 65536;
@@ -19,22 +21,15 @@ const DNS_HEADER_BYTES = 12;
 const MAX_DNS_PACKET_BYTES = 512;
 const MAX_DNS_LABEL_BYTES = 63;
 const MAX_DNS_NAME_CHARS = 253;
+const MAX_SIGNED_DNS_DOMAIN_CHARS = MAX_DNS_NAME_CHARS - 46; // 207 (24-hex tokenId + '.' + 20-hex hmacSig + '.')
 const MAX_DNS_COMPRESSION_JUMPS = 16;
 const MAX_REMOTE_RELAY_RESPONSE_BYTES = 256 * 1024;
-const OAST_PATH_RE = /^\/oast\/([^/]+)\/([^/]+)(?:\/.*)?$/;
+const OAST_PATH_RE = /^\/oast\/([^/?#]+)\/([^/?#]+)(?:[/?#].*)?$/;
+const OAST_CALLBACK_PATH_OR_ENCODED_RE = /(\/|%(?:25)?2f)(oast)(\/|%(?:25)?2f)((?:[A-Za-z0-9._-]|%(?!2f|252f)[0-9a-f]{2}){1,64})(\/|%(?:25)?2f)((?:[0-9a-f]|%3[0-9]|%[46][1-6]|%253[0-9]|%25[46][1-6]){16,64})(?![0-9a-f]|%3[0-9]|%[46][1-6]|%253[0-9]|%25[46][1-6])/gi;
+const OAST_CALLBACK_DNS_RE = /(?<![0-9a-z_-])([0-9a-f]{24})\.([0-9a-f]{20})\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)/gi;
 const VALID_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
-const SENSITIVE_QUERY_KEYS = new Set([
-  'access_token',
-  'token',
-  'key',
-  'secret',
-  'api_key',
-  'apikey',
-  'password',
-  'sig',
-  'signature',
-  'auth'
-]);
+const SENSITIVE_RELAY_QUERY_KEY_RE = /^(?:.*(?:token|secret|key|pass|auth|bearer|sig|hmac|session|cred).*)$/i;
+const SENSITIVE_INTERACTION_HEADER_RE = /(?:authorization|cookie|token|secret|api[-_]?key|password|passwd|session|credential|csrf|xsrf|amz-security|signature|hmac|(?<![a-z])(?:auth|bearer|jwt)(?![a-z]))/i;
 
 export const DNS_TYPE = Object.freeze({
   A: 1,
@@ -116,12 +111,11 @@ export function isLocalOrPrivateTarget(rawTarget) {
     .toLowerCase();
   if (!clean) return false;
 
+  // Never classify cloud metadata hostnames as local OAST targets
+  if (isForbiddenMetadataHost(clean)) return false;
+
   if (LOCAL_OAST_HOSTNAMES.has(clean)) return true;
   if (LOCAL_OAST_SUFFIXES.some(suffix => clean.endsWith(suffix))) {
-    // Never classify cloud metadata hostnames as local OAST targets
-    if (clean === 'metadata.google.internal' || clean.endsWith('.metadata.google.internal') || clean === 'instance-data.ec2.internal') {
-      return false;
-    }
     return true;
   }
 
@@ -275,6 +269,21 @@ function appendBoundedInteraction(
       }
     }
     tokenRecord.interactions.push(interaction);
+  } else if (interaction && interaction.tokenId && maxInteractionsPerToken > 0) {
+    let tokenCount = 0;
+    for (const item of globalInteractions) {
+      if (item && item.tokenId === interaction.tokenId) {
+        tokenCount++;
+      }
+    }
+    while (tokenCount >= maxInteractionsPerToken) {
+      const oldestIdx = globalInteractions.findIndex(
+        item => item && item.tokenId === interaction.tokenId
+      );
+      if (oldestIdx === -1) break;
+      globalInteractions.splice(oldestIdx, 1);
+      tokenCount--;
+    }
   }
   while (globalInteractions.length >= maxInteractions) {
     const evictedGlobal = globalInteractions.shift();
@@ -347,16 +356,122 @@ function registerTokenWaiter(waitersMap, tokenId, timeoutMs, predicate = null) {
   });
 }
 
-function maskRelayUrlSecrets(rawUrl) {
+/**
+ * Validates a remote OAST `publicDomain` / callback hostname against SSRF, metadata,
+ * IP-literal, and private/internal network policies.
+ *
+ * @param {string} domain
+ * @param {{ allowPrivate?: boolean }} [options={}]
+ * @returns {{ valid: boolean, domain?: string, code?: string, error?: string }}
+ */
+export function validateRemotePublicDomain(domain, { allowPrivate = false } = {}) {
+  if (typeof domain !== 'string' || !domain.trim()) {
+    return {
+      valid: false,
+      code: 'INVALID_TARGET_URL',
+      error: 'Remote OAST publicDomain must be a non-empty string'
+    };
+  }
+
+  const raw = domain.trim();
+  if (/[\x00-\x1f\x7f\s/\\?#@]/.test(raw)) {
+    return {
+      valid: false,
+      code: 'INVALID_TARGET_URL',
+      error: 'Remote OAST publicDomain contains invalid characters'
+    };
+  }
+
+  const clean = raw.toLowerCase().replace(/^\[|\]$/g, '').replace(/^\.+|\.+$/g, '');
+  if (!clean || clean.length > MAX_DNS_NAME_CHARS) {
+    return {
+      valid: false,
+      code: 'INVALID_TARGET_URL',
+      error: 'Remote OAST publicDomain is empty or exceeds 253 characters'
+    };
+  }
+
+  if (isForbiddenMetadataHost(clean)) {
+    return {
+      valid: false,
+      code: 'SSRF_POLICY_BLOCKED',
+      error: `Cloud metadata or forbidden publicDomain is blocked: "${clean}"`
+    };
+  }
+
+  const ipFamily = net.isIP(clean);
+  if (ipFamily !== 0) {
+    if (isMetadataOrForbiddenIP(clean)) {
+      return {
+        valid: false,
+        code: 'SSRF_POLICY_BLOCKED',
+        error: `Cloud metadata or forbidden IP publicDomain is blocked: "${clean}"`
+      };
+    }
+    if (!allowPrivate) {
+      if (isPrivateOrReservedIP(clean)) {
+        return {
+          valid: false,
+          code: 'SSRF_POLICY_BLOCKED',
+          error: `Private or loopback IP publicDomain is blocked: "${clean}"`
+        };
+      }
+      return {
+        valid: false,
+        code: 'SSRF_POLICY_BLOCKED',
+        error: `IP literal publicDomain is blocked unless allowPrivate is enabled: "${clean}"`
+      };
+    }
+    return { valid: true, domain: clean };
+  }
+
+  if (!VALID_HOSTNAME_RE.test(clean)) {
+    return {
+      valid: false,
+      code: 'INVALID_TARGET_URL',
+      error: `Invalid remote OAST publicDomain hostname: "${clean}"`
+    };
+  }
+
+  if (!allowPrivate && isLocalOrPrivateTarget(clean)) {
+    return {
+      valid: false,
+      code: 'SSRF_POLICY_BLOCKED',
+      error: `Internal or private publicDomain is blocked: "${clean}"`
+    };
+  }
+
+  const urlCheck = validateTargetUrl(`https://${clean}`, { allowPrivate: Boolean(allowPrivate) });
+  if (!urlCheck.valid) {
+    return {
+      valid: false,
+      code: 'SSRF_POLICY_BLOCKED',
+      error: urlCheck.error || `Disallowed remote OAST publicDomain: "${clean}"`
+    };
+  }
+
+  return { valid: true, domain: clean };
+}
+
+/**
+ * Masks credentials, sensitive query parameters, and URL fragments on remote OAST relay URLs.
+ *
+ * @param {string} rawUrl
+ * @returns {string|null}
+ */
+export function maskRelayUrlSecrets(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
   try {
     const parsed = new URL(rawUrl);
     parsed.username = '';
     parsed.password = '';
+    parsed.hash = '';
     let modified = false;
     const maskedEntries = [];
     for (const [k, v] of parsed.searchParams.entries()) {
-      if (SENSITIVE_QUERY_KEYS.has(k.toLowerCase()) && v) {
+      const keySensitive = SENSITIVE_RELAY_QUERY_KEY_RE.test(k);
+      const valSensitive = Boolean(v) && redactSecretsInText(v) !== v;
+      if ((keySensitive || valSensitive) && v) {
         maskedEntries.push([k, '__masked__']);
         modified = true;
       } else {
@@ -393,6 +508,315 @@ function sanitizeHeaders(rawHeaders = {}) {
     out[key] = sanitizeControl(valStr, 512);
   }
   return out;
+}
+
+/**
+ * Masks an OAST HMAC signature into a short preview (e.g. `abcd...ef01`).
+ * Never returns the raw signature.
+ *
+ * @param {string|null|undefined} sig
+ * @returns {string|null}
+ */
+export function maskOastHmacSig(sig) {
+  if (sig === null || sig === undefined) return null;
+  const clean = String(sig)
+    .replace(/[\x00-\x1F\x7F]+/g, '')
+    .trim()
+    .slice(0, 128);
+  if (!clean) return null;
+  if (clean.length <= 2) return '***';
+  if (clean.length <= 8) return `${clean.slice(0, 2)}...`;
+  return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
+}
+
+function escapeRegExpChars(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildPercentEncodedSigRegex(rawSig) {
+  const parts = [];
+  for (const ch of rawSig) {
+    const escaped = escapeRegExpChars(ch);
+    const code = ch.charCodeAt(0);
+    if (code < 128) {
+      const lowerHex = ch.toLowerCase().charCodeAt(0).toString(16).padStart(2, '0');
+      const upperHex = ch.toUpperCase().charCodeAt(0).toString(16).padStart(2, '0');
+      const alts = [escaped, `%${lowerHex}`, `%25${lowerHex}`];
+      if (upperHex !== lowerHex) {
+        alts.push(`%${upperHex}`, `%25${upperHex}`);
+      }
+      parts.push(`(?:${alts.join('|')})`);
+    } else {
+      parts.push(escaped);
+    }
+  }
+  return new RegExp(parts.join(''), 'gi');
+}
+
+/**
+ * Masks raw OAST HMAC callback signatures in arbitrary text across:
+ * - literal `/oast/<tokenId>/<16..64 hex>`
+ * - percent-encoded `%2Foast%2F<tokenId>%2F<hex/percent-encoded sig>` (case-insensitive `%2f`)
+ * - DNS `<24-hex-tokenId>.<20-hex-hmacSig>.<domain>`
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function redactOastCallbackSignaturesInText(text) {
+  const str = String(text ?? '');
+  if (!str) return '';
+
+  let out = str.replace(
+    OAST_CALLBACK_PATH_OR_ENCODED_RE,
+    (full, s1, oastWord, s2, tokenId, s3, rawEncodedSig) => {
+      let decodedSig = rawEncodedSig;
+      for (let pass = 0; pass < 2 && decodedSig.includes('%'); pass++) {
+        try {
+          const next = decodeURIComponent(decodedSig);
+          if (next === decodedSig) break;
+          decodedSig = next;
+        } catch {
+          return full;
+        }
+      }
+      if (!/^[0-9a-f]{16,64}$/i.test(decodedSig)) {
+        return full;
+      }
+      const masked = maskOastHmacSig(decodedSig);
+      return masked ? `${s1}${oastWord}${s2}${tokenId}${s3}${masked}` : full;
+    }
+  );
+
+  out = out.replace(OAST_CALLBACK_DNS_RE, (full, tokenId, sig, domain) => {
+    const masked = maskOastHmacSig(sig);
+    return masked ? `${tokenId}.${masked}.${domain}` : full;
+  });
+
+  return out;
+}
+
+/**
+ * Redacts raw OAST HMAC callback signatures in HTTP header maps without altering key casing.
+ *
+ * @param {object|null|undefined} headers
+ * @returns {object}
+ */
+export function redactOastCallbackSignaturesInHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (Array.isArray(v)) {
+      out[k] = v.map(item => (typeof item === 'string' ? redactOastCallbackSignaturesInText(item) : item));
+    } else if (typeof v === 'string') {
+      out[k] = redactOastCallbackSignaturesInText(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * Safely redacts raw OAST HMAC callback signatures in uncompressed UTF-8 text buffers,
+ * leaving binary or compressed payloads untouched.
+ *
+ * @param {Buffer|Uint8Array} buf
+ * @param {string} [contentEncoding='']
+ * @returns {Buffer}
+ */
+export function redactOastCallbackSignaturesInBuffer(buf, contentEncoding = '') {
+  const raw = Buffer.isBuffer(buf)
+    ? buf
+    : buf instanceof Uint8Array
+      ? Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength)
+      : Buffer.alloc(0);
+  if (raw.byteLength === 0) return raw;
+  const enc = String(contentEncoding || '').trim().toLowerCase();
+  if (enc && enc !== 'identity' && enc !== 'none') return raw;
+  if (raw.includes(0)) return raw;
+  const str = raw.toString('utf8');
+  if (!Buffer.from(str, 'utf8').equals(raw)) return raw;
+  const scrubbed = redactOastCallbackSignaturesInText(str);
+  return scrubbed === str ? raw : Buffer.from(scrubbed, 'utf8');
+}
+
+function redactHmacSigInText(text, rawSig, hmacPreview) {
+  if (!text || typeof text !== 'string') return text;
+  let out = text;
+  if (rawSig && hmacPreview && rawSig.length >= 8) {
+    if (out.includes(rawSig)) {
+      out = out.split(rawSig).join(hmacPreview);
+    }
+    const lowerSig = rawSig.toLowerCase();
+    if (out.toLowerCase().includes(lowerSig)) {
+      out = out.replace(new RegExp(escapeRegExpChars(lowerSig), 'gi'), hmacPreview);
+    }
+    if (out.includes('%')) {
+      out = out.replace(buildPercentEncodedSigRegex(rawSig), hmacPreview);
+    }
+  }
+  return redactOastCallbackSignaturesInText(out);
+}
+
+/**
+ * Pure, hardened serializer for OAST interaction telemetry exposed to SSE/UI/API consumers.
+ * Strips control characters, caps field lengths, redacts sensitive headers, and masks HMAC signatures.
+ *
+ * @param {object|null|undefined} interaction
+ * @returns {object}
+ */
+export function serializeOastInteractionForUi(interaction) {
+  const item = interaction && typeof interaction === 'object' ? interaction : {};
+
+  const rawSig = typeof item.hmacSig === 'string'
+    ? item.hmacSig.replace(/[\x00-\x1F\x7F]+/g, '').trim().slice(0, 128)
+    : '';
+  const hmacPreview = rawSig
+    ? maskOastHmacSig(rawSig)
+    : (typeof item.hmacPreview === 'string' && item.hmacPreview.includes('...')
+        ? (sanitizeControl(item.hmacPreview, 32) || null)
+        : maskOastHmacSig(item.hmacPreview));
+
+  const id = sanitizeControl(item.id ?? '', 64) || null;
+  const tokenId = sanitizeControl(item.tokenId ?? '', 64) || null;
+
+  const inferredProtocol = item.qname
+    ? 'dns'
+    : (item.path || item.method ? 'http' : '');
+  const protocol = sanitizeControl(item.protocol ?? inferredProtocol, 16).toLowerCase() || null;
+
+  const method = item.method !== undefined && item.method !== null && String(item.method).trim()
+    ? sanitizeControl(item.method, 16).toUpperCase()
+    : null;
+
+  let path = item.path !== undefined && item.path !== null && String(item.path).trim()
+    ? sanitizeControl(item.path, 512)
+    : null;
+  if (path) {
+    if (rawSig && hmacPreview) {
+      path = redactHmacSigInText(path, rawSig, hmacPreview);
+    } else {
+      path = redactOastCallbackSignaturesInText(path);
+      const pathMatch = OAST_PATH_RE.exec(path);
+      if (pathMatch && /^[0-9a-f]{16,}$/i.test(pathMatch[2])) {
+        const maskedSeg = maskOastHmacSig(pathMatch[2]);
+        if (maskedSeg) {
+          path = path.replace(pathMatch[2], maskedSeg);
+        }
+      }
+    }
+    path = redactEndpointQuery(path);
+    path = redactSecretsInText(path);
+    path = sanitizeControl(path, 256) || null;
+  }
+
+  let qname = item.qname !== undefined && item.qname !== null && String(item.qname).trim()
+    ? sanitizeControl(item.qname, 512).toLowerCase()
+    : null;
+  if (qname) {
+    if (rawSig && hmacPreview) {
+      qname = redactHmacSigInText(qname, rawSig, hmacPreview);
+    } else {
+      const before = qname;
+      if (tokenId) {
+        qname = qname.replace(
+          new RegExp(`(^|\\.)(${escapeRegExpChars(tokenId.toLowerCase())})\\.([0-9a-f]{16,64})(?=\\.|$)`, 'gi'),
+          (full, prefix, tok, sig) => {
+            const masked = maskOastHmacSig(sig);
+            return masked ? `${prefix}${tok}.${masked}` : full;
+          }
+        );
+      }
+      qname = redactOastCallbackSignaturesInText(qname);
+      if (qname === before) {
+        qname = qname.replace(
+          /(^|\.)([a-z0-9_-]{1,64})\.([0-9a-f]{16,64})(?=\.|$)/gi,
+          (full, prefix, tok, sig) => {
+            const masked = maskOastHmacSig(sig);
+            return masked ? `${prefix}${tok}.${masked}` : full;
+          }
+        );
+      }
+    }
+    qname = sanitizeControl(qname, 256).toLowerCase() || null;
+  }
+
+  let qtype = null;
+  if (item.qtype !== undefined && item.qtype !== null && String(item.qtype).trim() !== '') {
+    if (typeof item.qtype === 'number' && Number.isFinite(item.qtype)) {
+      qtype = item.qtype;
+    } else {
+      qtype = sanitizeControl(item.qtype, 16) || null;
+    }
+  }
+
+  const remoteAddress = item.remoteAddress !== undefined && item.remoteAddress !== null && String(item.remoteAddress).trim()
+    ? sanitizeControl(item.remoteAddress, 64)
+    : null;
+
+  const rawUa = item.userAgent ?? item.headers?.['user-agent'] ?? item.headers?.['User-Agent'] ?? '';
+  let userAgent = rawUa !== undefined && rawUa !== null && String(rawUa).trim()
+    ? sanitizeControl(rawUa, 512)
+    : null;
+  if (userAgent) {
+    userAgent = redactHmacSigInText(userAgent, rawSig, hmacPreview);
+    userAgent = redactSecretsInText(userAgent);
+    userAgent = sanitizeControl(userAgent, 256) || null;
+  }
+
+  const headers = {};
+  if (item.headers && typeof item.headers === 'object' && !Array.isArray(item.headers)) {
+    let headerCount = 0;
+    for (const [rawKey, rawVal] of Object.entries(item.headers)) {
+      if (headerCount >= 20) break;
+      const key = sanitizeControl(rawKey, 80).toLowerCase();
+      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (SENSITIVE_INTERACTION_HEADER_RE.test(key)) {
+        headers[key] = '[REDACTED]';
+      } else {
+        const valStr = Array.isArray(rawVal) ? rawVal.join(', ') : String(rawVal ?? '');
+        let cleanVal = sanitizeControl(valStr, 512);
+        cleanVal = redactHmacSigInText(cleanVal, rawSig, hmacPreview);
+        cleanVal = redactSecretsInText(cleanVal);
+        headers[key] = sanitizeControl(cleanVal, 512);
+      }
+      headerCount++;
+    }
+  }
+
+  let bodyPreview = item.bodyPreview !== undefined && item.bodyPreview !== null
+    ? sanitizeControl(item.bodyPreview, 1024)
+    : '';
+  if (bodyPreview) {
+    bodyPreview = redactHmacSigInText(bodyPreview, rawSig, hmacPreview);
+    bodyPreview = redactSecretsInText(bodyPreview);
+  }
+  bodyPreview = sanitizeControl(bodyPreview, 512);
+
+  let timestamp = null;
+  const numTs = Number(item.timestamp);
+  if (item.timestamp !== undefined && item.timestamp !== null && item.timestamp !== '' && Number.isFinite(numTs) && numTs > 0) {
+    timestamp = numTs;
+  } else if (typeof item.timestamp === 'string' && !Number.isNaN(Date.parse(item.timestamp))) {
+    timestamp = Date.parse(item.timestamp);
+  }
+
+  return {
+    id,
+    tokenId,
+    hmacPreview,
+    protocol,
+    method,
+    path,
+    qname,
+    qtype,
+    remoteAddress,
+    userAgent,
+    headers,
+    bodyPreview,
+    timestamp,
+    verified: Boolean(item.verified)
+  };
 }
 
 function formatHostForUrl(host) {
@@ -1033,6 +1457,11 @@ export class OastDnsServer {
     const rawBase = typeof options.baseDomain === 'string'
       ? options.baseDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
       : '';
+    if (rawBase && rawBase.length > MAX_SIGNED_DNS_DOMAIN_CHARS) {
+      throw new Error(
+        `OastDnsServer baseDomain is too long (${rawBase.length} chars; max ${MAX_SIGNED_DNS_DOMAIN_CHARS}) to embed HMAC signature within ${MAX_DNS_NAME_CHARS}-char DNS limit`
+      );
+    }
     this.baseDomain = rawBase && VALID_HOSTNAME_RE.test(rawBase) ? rawBase : 'oast.local';
     this.baseLabels = this.baseDomain.split('.').filter(Boolean);
 
@@ -1161,6 +1590,12 @@ export class OastDnsServer {
     const normTarget = String(target ?? '');
     const normParam = String(parameter ?? '');
     const hmacSig = computeProbeHmac(this.secret, tokenId, normCheckId, normTarget);
+    const dnsHost = `${tokenId}.${hmacSig}.${this.baseDomain}`;
+    if (dnsHost.length > MAX_DNS_NAME_CHARS) {
+      throw new Error(
+        `OastDnsServer baseDomain is too long to embed HMAC signature within ${MAX_DNS_NAME_CHARS}-char DNS limit`
+      );
+    }
 
     while (this.tokens.size >= this.maxTokens) {
       const oldestKey = this.tokens.keys().next().value;
@@ -1178,7 +1613,6 @@ export class OastDnsServer {
       interactions: []
     });
 
-    const dnsHost = `${tokenId}.${hmacSig}.${this.baseDomain}`;
     return {
       tokenId,
       hmacSig,
@@ -1455,23 +1889,39 @@ export class OastProviderManager {
     const rawBaseDomain = typeof options.baseDomain === 'string'
       ? options.baseDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
       : '';
-    this.baseDomain = rawBaseDomain && VALID_HOSTNAME_RE.test(rawBaseDomain) ? rawBaseDomain : 'oast.local';
+    if (this.mode === 'local-dns-http' && rawBaseDomain && rawBaseDomain.length > MAX_SIGNED_DNS_DOMAIN_CHARS) {
+      throw new Error(
+        `OAST local-dns-http baseDomain is too long (${rawBaseDomain.length} chars; max ${MAX_SIGNED_DNS_DOMAIN_CHARS}) to embed HMAC signature within ${MAX_DNS_NAME_CHARS}-char DNS limit`
+      );
+    }
+    this.baseDomain = rawBaseDomain && VALID_HOSTNAME_RE.test(rawBaseDomain) && rawBaseDomain.length <= MAX_SIGNED_DNS_DOMAIN_CHARS
+      ? rawBaseDomain
+      : 'oast.local';
 
     this.running = false;
     this.interactions = [];
     this.probes = new Map();
     this.waiters = new Map();
     this._verifiedCount = 0;
+    this._onInteraction = typeof options.onInteraction === 'function' ? options.onInteraction : null;
 
     this.httpServer = null;
     this.dnsServer = null;
 
     // Remote relay configuration
     this.relayUrl = typeof options.relayUrl === 'string' ? options.relayUrl.trim() : '';
-    const rawPublicDomain = typeof options.publicDomain === 'string'
-      ? options.publicDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
-      : '';
-    this.publicDomain = rawPublicDomain && VALID_HOSTNAME_RE.test(rawPublicDomain) ? rawPublicDomain : '';
+    if (options.publicDomain !== undefined && options.publicDomain !== null && options.publicDomain !== '') {
+      const domainCheck = validateRemotePublicDomain(options.publicDomain, { allowPrivate: this.allowPrivate });
+      if (!domainCheck.valid) {
+        const err = new Error(`Invalid or disallowed OAST publicDomain: ${domainCheck.error}`);
+        err.code = domainCheck.code || 'SSRF_POLICY_BLOCKED';
+        throw err;
+      }
+      this.publicDomain = domainCheck.domain;
+    } else {
+      this.publicDomain = '';
+    }
+    this._validatedPublicDomain = null;
     this._hasCustomFetcher = typeof options.fetcher === 'function' && options.fetcher !== globalThis.fetch;
     this.fetcher = this._hasCustomFetcher ? options.fetcher : null;
     this.pinnedDialer = typeof options.pinnedDialer === 'function'
@@ -1578,6 +2028,80 @@ export class OastProviderManager {
     );
     this._verifiedCount++;
     wakeTokenWaiters(this.waiters, tokenId, cleanInteraction);
+    try {
+      this._onInteraction?.(cleanInteraction);
+    } catch {}
+  }
+
+  _getDenyScopeRules() {
+    const hasScopeRules = Array.isArray(this.scopeRules) && this.scopeRules.length > 0;
+    if (!hasScopeRules) {
+      return { hasScopeRules: false, denyOnlyRules: [] };
+    }
+    const denyOnlyRules = this.scopeRules.filter(
+      r =>
+        r &&
+        r.enabled !== false &&
+        (r.isAllowed === false ||
+          r.is_allowed === false ||
+          r.is_allowed === 0 ||
+          ['deny', 'block'].includes(String(r.action || r.effect || r.constraint_type || r.constraintType || '').toLowerCase()))
+    );
+    return { hasScopeRules: true, denyOnlyRules };
+  }
+
+  async _validateAndResolvePublicDomain(domain) {
+    const domainCheck = validateRemotePublicDomain(domain, { allowPrivate: this.allowPrivate });
+    if (!domainCheck.valid) {
+      const err = new Error(`Remote OAST publicDomain blocked by SSRF policy: ${domainCheck.error}`);
+      err.code = domainCheck.code || 'SSRF_POLICY_BLOCKED';
+      throw err;
+    }
+
+    const cleanDomain = domainCheck.domain;
+    const domainUrl = `https://${formatHostForUrl(cleanDomain)}`;
+    const { hasScopeRules, denyOnlyRules } = this._getDenyScopeRules();
+
+    if (hasScopeRules) {
+      const preGate = evaluateAssetGate(domainUrl, { rules: denyOnlyRules });
+      if (!preGate.allowed) {
+        const err = new Error(`Remote OAST publicDomain blocked by scope policy: ${preGate.reason}`);
+        err.code = preGate.code || 'TARGET_RULE_BLOCKED';
+        throw err;
+      }
+    }
+
+    const dnsCheck = await resolveAndValidateTarget(domainUrl, {
+      allowPrivate: this.allowPrivate,
+      resolver: this.dnsResolver
+    });
+    if (!dnsCheck.valid) {
+      const err = new Error(`Remote OAST publicDomain failed DNS/SSRF validation: ${dnsCheck.reason || dnsCheck.error}`);
+      err.code = dnsCheck.code || 'DNS_REBIND_OR_PRIVATE_IP';
+      throw err;
+    }
+
+    const resolvedIps = Array.isArray(dnsCheck.resolvedIps) ? dnsCheck.resolvedIps : [];
+    if (hasScopeRules) {
+      const postGate = evaluateAssetGate(
+        {
+          url: domainUrl,
+          hostname: dnsCheck.hostname || cleanDomain,
+          resolvedIps
+        },
+        { rules: denyOnlyRules }
+      );
+      if (!postGate.allowed) {
+        const err = new Error(`Remote OAST publicDomain blocked by post-DNS scope policy: ${postGate.reason}`);
+        err.code = postGate.code || 'TARGET_RULE_BLOCKED';
+        throw err;
+      }
+    }
+
+    return {
+      domain: cleanDomain,
+      resolvedIps
+    };
   }
 
   async _validateAndResolveRelayUrl(rawUrl) {
@@ -1602,18 +2126,7 @@ export class OastProviderManager {
     }
 
     const normalizedUrl = baseCheck.normalized || rawUrl;
-    const hasScopeRules = Array.isArray(this.scopeRules) && this.scopeRules.length > 0;
-    const denyOnlyRules = hasScopeRules
-      ? this.scopeRules.filter(
-          r =>
-            r &&
-            r.enabled !== false &&
-            (r.isAllowed === false ||
-              r.is_allowed === false ||
-              r.is_allowed === 0 ||
-              ['deny', 'block'].includes(String(r.action || r.effect || r.constraint_type || r.constraintType || '').toLowerCase()))
-        )
-      : [];
+    const { hasScopeRules, denyOnlyRules } = this._getDenyScopeRules();
 
     if (hasScopeRules) {
       const preGate = evaluateAssetGate(normalizedUrl, { rules: denyOnlyRules });
@@ -1771,11 +2284,29 @@ export class OastProviderManager {
       return this.getStatus();
     }
 
+    this._validatedPublicDomain = null;
     const normalizedRelay = await this._validateRelayUrl(this.relayUrl);
     const parsedRelay = new URL(normalizedRelay);
-    if (!this.publicDomain) {
-      this.publicDomain = parsedRelay.hostname.toLowerCase();
+    const relayHostname = parsedRelay.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    let resolvedPublicDomain = '';
+
+    if (this.publicDomain) {
+      if (this.publicDomain === relayHostname) {
+        resolvedPublicDomain = this.publicDomain;
+      } else {
+        const domainCheck = await this._validateAndResolvePublicDomain(this.publicDomain);
+        resolvedPublicDomain = domainCheck.domain;
+      }
+    } else {
+      const fallbackCheck = validateRemotePublicDomain(parsedRelay.hostname, { allowPrivate: this.allowPrivate });
+      if (!fallbackCheck.valid) {
+        const err = new Error(`Remote OAST publicDomain blocked by SSRF policy: ${fallbackCheck.error}`);
+        err.code = fallbackCheck.code || 'SSRF_POLICY_BLOCKED';
+        throw err;
+      }
+      resolvedPublicDomain = fallbackCheck.domain;
     }
+
     if (!this.correlationId) {
       this.correlationId = crypto.randomBytes(10).toString('hex');
     }
@@ -1799,15 +2330,15 @@ export class OastProviderManager {
         this.correlationId = returnedCorr;
       }
 
-      const returnedDomain = String(regData?.publicDomain || regData?.domain || '')
-        .trim()
-        .toLowerCase()
-        .replace(/^\.+|\.+$/g, '');
-      if (returnedDomain && VALID_HOSTNAME_RE.test(returnedDomain)) {
-        this.publicDomain = returnedDomain;
+      const rawReturnedDomain = regData?.publicDomain ?? regData?.domain;
+      if (rawReturnedDomain !== undefined && rawReturnedDomain !== null && String(rawReturnedDomain).trim() !== '') {
+        const returnedCheck = await this._validateAndResolvePublicDomain(String(rawReturnedDomain));
+        resolvedPublicDomain = returnedCheck.domain;
       }
     }
 
+    this.publicDomain = resolvedPublicDomain;
+    this._validatedPublicDomain = resolvedPublicDomain;
     this.running = true;
     return this.getStatus();
   }
@@ -1861,6 +2392,12 @@ export class OastProviderManager {
       const dnsHost = this.dnsServer
         ? `${httpProbe.tokenId}.${httpProbe.hmacSig}.${this.dnsServer.baseDomain}`
         : null;
+      if (dnsHost && dnsHost.length > MAX_DNS_NAME_CHARS) {
+        this.httpServer?.tokens?.delete(httpProbe.tokenId);
+        throw new Error(
+          `Local OAST baseDomain is too long to embed HMAC signature within ${MAX_DNS_NAME_CHARS}-char DNS limit`
+        );
+      }
       const httpUrl = this.httpServer.baseUrl ? httpProbe.callbackUrl : null;
 
       while (this.probes.size >= this.maxTokens) {
@@ -1911,6 +2448,22 @@ export class OastProviderManager {
     if (!domain) {
       throw new Error('Cannot generate remote OAST probe without publicDomain or relayUrl');
     }
+    const domainCheck = validateRemotePublicDomain(domain, { allowPrivate: this.allowPrivate });
+    if (!domainCheck.valid) {
+      const err = new Error(`Cannot generate remote OAST probe with disallowed publicDomain: ${domainCheck.error}`);
+      err.code = domainCheck.code || 'SSRF_POLICY_BLOCKED';
+      throw err;
+    }
+    domain = domainCheck.domain;
+
+    const httpScheme = this.allowPrivate && this.relayUrl.startsWith('http://') ? 'http:' : 'https:';
+    const callbackPath = `/oast/${tokenId}/${hmacSig}`;
+    const httpUrl = `${httpScheme}//${formatHostForUrl(domain)}${callbackPath}`;
+    const signedDnsHost = `${tokenId}.${hmacSig}.${domain}`;
+    if (signedDnsHost.length > MAX_DNS_NAME_CHARS) {
+      throw new Error('Remote OAST publicDomain is too long to embed HMAC signature within 253-char DNS limit');
+    }
+    const dnsHost = signedDnsHost;
 
     while (this.probes.size >= this.maxTokens) {
       const oldestKey = this.probes.keys().next().value;
@@ -1929,12 +2482,6 @@ export class OastProviderManager {
       expiresAt,
       interactions: []
     });
-
-    const httpScheme = this.allowPrivate && this.relayUrl.startsWith('http://') ? 'http:' : 'https:';
-    const callbackPath = `/oast/${tokenId}/${hmacSig}`;
-    const httpUrl = `${httpScheme}//${domain}${callbackPath}`;
-    const signedDnsHost = `${tokenId}.${hmacSig}.${domain}`;
-    const dnsHost = signedDnsHost.length <= MAX_DNS_NAME_CHARS ? signedDnsHost : `${tokenId}.${domain}`;
 
     return {
       tokenId,
@@ -1982,20 +2529,33 @@ export class OastProviderManager {
 
     let tokenId = '';
     let hmacSig = '';
-    let itemPath = sanitizeControl(item.path || '', 256);
+    let itemPath = '';
+    if (typeof item.path === 'string' && item.path.trim()) {
+      const rawItemPath = sanitizeControl(item.path, 512);
+      if (/^https?:\/\//i.test(rawItemPath)) {
+        try {
+          itemPath = new URL(rawItemPath).pathname;
+        } catch {
+          itemPath = rawItemPath.split(/[?#]/)[0];
+        }
+      } else {
+        itemPath = rawItemPath.split(/[?#]/)[0];
+      }
+    }
     if (!itemPath && typeof item.url === 'string') {
       try {
         itemPath = new URL(item.url).pathname;
       } catch {
-        itemPath = sanitizeControl(item.url, 256);
+        itemPath = sanitizeControl(item.url, 512).split(/[?#]/)[0];
       }
     }
     if (!itemPath && rawReqStr) {
       const reqLineMatch = /^[A-Z]+\s+(\S+)/.exec(rawReqStr);
       if (reqLineMatch) {
-        itemPath = reqLineMatch[1].split('?')[0];
+        itemPath = reqLineMatch[1].split(/[?#]/)[0];
       }
     }
+    itemPath = sanitizeControl(itemPath, 256);
 
     const qname = sanitizeControl(
       item.qname || item.domain || item['full-id'] || item.fullId || '',
@@ -2020,19 +2580,23 @@ export class OastProviderManager {
       }
     }
 
-    if (!tokenId && qname) {
+    if (qname) {
       const qLabels = qname.split('.').filter(Boolean);
-      for (const candidateId of this.probes.keys()) {
-        if (qLabels.includes(candidateId) || qname.startsWith(`${candidateId}.`)) {
-          tokenId = candidateId;
-          const idx = qLabels.indexOf(candidateId);
-          if (idx !== -1 && idx + 1 < qLabels.length && qLabels[idx + 1].length === 20) {
-            const possibleSig = qLabels[idx + 1];
-            if (/^[0-9a-f]{20}$/i.test(possibleSig)) {
-              hmacSig = possibleSig;
-            }
+      if (!tokenId) {
+        for (const candidateId of this.probes.keys()) {
+          if (qLabels.includes(candidateId) || qname.startsWith(`${candidateId}.`)) {
+            tokenId = candidateId;
+            break;
           }
-          break;
+        }
+      }
+      if (tokenId && !hmacSig) {
+        const idx = qLabels.indexOf(tokenId);
+        if (idx !== -1 && idx + 1 < qLabels.length && qLabels[idx + 1].length === 20) {
+          const possibleSig = qLabels[idx + 1];
+          if (/^[0-9a-f]{20}$/i.test(possibleSig)) {
+            hmacSig = possibleSig;
+          }
         }
       }
     }
@@ -2049,13 +2613,8 @@ export class OastProviderManager {
       return null;
     }
 
-    // Unconditionally enforce constant-time HMAC verification for HTTP callbacks;
-    // for DNS callbacks, enforce constant-time match whenever an HMAC tag is supplied.
-    if (proto === 'http') {
-      if (!hmacSig || !timingSafeEqualStrings(hmacSig, probe.hmacSig)) {
-        return null;
-      }
-    } else if (hmacSig && !timingSafeEqualStrings(hmacSig, probe.hmacSig)) {
+    // Unconditionally enforce constant-time HMAC verification for BOTH HTTP and DNS callbacks
+    if (!hmacSig || !timingSafeEqualStrings(hmacSig, probe.hmacSig)) {
       return null;
     }
 
@@ -2099,11 +2658,7 @@ export class OastProviderManager {
       correlationId: this.correlationId,
       ...(proto === 'dns'
         ? {
-            qname: qname || (
-              `${probe.tokenId}.${probe.hmacSig}.${this.publicDomain}`.length <= MAX_DNS_NAME_CHARS
-                ? `${probe.tokenId}.${probe.hmacSig}.${this.publicDomain}`
-                : `${probe.tokenId}.${this.publicDomain}`
-            ),
+            qname: qname || `${probe.tokenId}.${probe.hmacSig}.${this.publicDomain}`,
             qtype: item.qtype ?? item['q-type'] ?? 1
           }
         : {
@@ -2226,10 +2781,12 @@ export class OastProviderManager {
    * Returns provider status and metrics without ever exposing HMAC secrets or bearer tokens.
    */
   getStatus() {
+    const httpBaseUrl = this.httpServer ? this.httpServer.baseUrl : null;
     return {
       mode: this.mode,
       running: this.running,
-      httpBaseUrl: this.httpServer ? this.httpServer.baseUrl : null,
+      baseUrl: httpBaseUrl,
+      httpBaseUrl,
       httpPort: this.httpServer ? (this.httpServer.actualPort ?? this.httpServer.port) : null,
       dnsHost: this.dnsServer ? this.dnsServer.host : null,
       dnsPort: this.dnsServer ? (this.dnsServer.actualPort ?? this.dnsServer.port) : null,
