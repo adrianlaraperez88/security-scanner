@@ -1987,14 +1987,18 @@ describe('Cycle 3 FINDING-1: Admin RBAC Enforcement & Persisted Scan Tenant Owne
         (await fetch(`${baseUrl}/api/system/pc-audit`, { headers: { Authorization: `Bearer ${analystSession.token}` } })).status,
         403
       );
-      assert.equal(
-        (await fetch(`${baseUrl}/api/system/doctor`, { headers: { Authorization: `Bearer ${analystSession.token}` } })).status,
-        403
-      );
-      assert.equal(
-        (await fetch(`${baseUrl}/api/system/doctor`, { method: 'POST', headers: hdrAnalyst })).status,
-        403
-      );
+      const analystDoctorGet = await fetch(`${baseUrl}/api/system/doctor`, {
+        headers: { Authorization: `Bearer ${analystSession.token}` }
+      });
+      assert.equal(analystDoctorGet.status, 200);
+      const analystDoctorPost = await fetch(`${baseUrl}/api/system/doctor`, {
+        method: 'POST',
+        headers: hdrAnalyst
+      });
+      assert.equal(analystDoctorPost.status, 403);
+      const analystDoctorPostBody = await analystDoctorPost.json();
+      assert.equal(analystDoctorPostBody.code, 'PERMISSION_DENIED');
+      assert.equal(analystDoctorPostBody.requiredPermission, 'system:doctor:probe');
       assert.equal(
         (await fetch(`${baseUrl}/api/llm/posture-check`, {
           method: 'POST',
@@ -2030,10 +2034,13 @@ describe('Cycle 3 FINDING-1: Admin RBAC Enforcement & Persisted Scan Tenant Owne
         (await fetch(`${baseUrl}/api/guard/settings`, { headers: { Authorization: `Bearer ${viewerSession.token}` } })).status,
         403
       );
-      assert.equal(
-        (await fetch(`${baseUrl}/api/system/doctor`, { headers: { Authorization: `Bearer ${viewerSession.token}` } })).status,
-        403
-      );
+      const viewerDoctorGet = await fetch(`${baseUrl}/api/system/doctor`, {
+        headers: { Authorization: `Bearer ${viewerSession.token}` }
+      });
+      assert.equal(viewerDoctorGet.status, 403);
+      const viewerDoctorGetBody = await viewerDoctorGet.json();
+      assert.equal(viewerDoctorGetBody.code, 'PERMISSION_DENIED');
+      assert.equal(viewerDoctorGetBody.requiredPermission, 'system:doctor');
 
       // 3. Admin MUST still succeed (200) across authorized admin & vault:write endpoints
       const adminGuardGet = await fetch(`${baseUrl}/api/guard/settings`, { headers: { Authorization: `Bearer ${adminSession.token}` } });

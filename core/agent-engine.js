@@ -1112,6 +1112,7 @@ export class AgentEngine {
       ...(ctx.guard !== undefined && ctx.guard !== null ? { guard: ctx.guard } : {}),
       ...(ctx.scopeRules !== undefined && ctx.scopeRules !== null ? { scopeRules: ctx.scopeRules } : {}),
       ...(typeof ctx.getScopeRules === 'function' ? { getScopeRules: ctx.getScopeRules } : {}),
+      ...(typeof ctx.deploymentGuardCheck === 'function' ? { deploymentGuardCheck: ctx.deploymentGuardCheck } : {}),
     };
   }
 
@@ -1177,6 +1178,12 @@ export class AgentEngine {
       this.targetPinStore ||
       (enforceDnsValidation || dnsResolver ? this._getPinStore(taskId, allowPrivate) : null);
     const { guard, scopeRules } = this._resolveGovernance(safeOpts);
+    const deploymentGuardCheck =
+      typeof safeOpts.deploymentGuardCheck === 'function'
+        ? safeOpts.deploymentGuardCheck
+        : typeof safeOpts.onTargetGovernance === 'function'
+          ? safeOpts.onTargetGovernance
+          : null;
     const expectedHost = safeOpts.targetHost || null;
     const expectedUrl = safeOpts.targetUrl || null;
 
@@ -1193,6 +1200,7 @@ export class AgentEngine {
         dnsResolver,
         targetPinStore,
         allowPrivate,
+        ...(deploymentGuardCheck ? { deploymentGuardCheck } : {}),
       });
       if (expectedHost) {
         this._assertSameTargetHost(currentUrl, expectedHost, expectedUrl, { isRedirect: false });
@@ -1234,6 +1242,7 @@ export class AgentEngine {
             dnsResolver,
             targetPinStore,
             allowPrivate,
+            ...(deploymentGuardCheck ? { deploymentGuardCheck } : {}),
           });
           if (expectedHost) {
             this._assertSameTargetHost(resolvedUrl, expectedHost, expectedUrl, { isRedirect: true });
@@ -1276,6 +1285,7 @@ export class AgentEngine {
       scopeRules,
       enforceDnsValidation,
       targetPinStore,
+      ...(deploymentGuardCheck ? { deploymentGuardCheck } : {}),
       ...(this.trafficStore && !safeOpts.trafficStore ? { trafficStore: this.trafficStore } : {}),
       ...(dnsResolver ? { dnsResolver } : {}),
     });
@@ -1633,6 +1643,11 @@ export class AgentEngine {
       guard: options.guard !== undefined ? options.guard : null,
       scopeRules: options.scopeRules !== undefined ? options.scopeRules : null,
       getScopeRules: typeof options.getScopeRules === 'function' ? options.getScopeRules : null,
+      deploymentGuardCheck: typeof options.deploymentGuardCheck === 'function'
+        ? options.deploymentGuardCheck
+        : typeof options.onTargetGovernance === 'function'
+          ? options.onTargetGovernance
+          : null,
       targetHost: this._targetHost(task),
       targetUrl: this._targetUrl(task),
       allowedChecks: new Set(intentChecks),

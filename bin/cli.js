@@ -115,6 +115,10 @@ function printUsage() {
     '  --record-session          Test login with --username & --password, print recorded session, and exit',
     '',
     'Code/SBOM, CI/CD Gate & Advisory Sync:',
+    '  --config-yml <path>       Load and validate declarative secscan.yml policy & scan config',
+    '  --changed-routes <diff>   Extract modified routes from a git diff file for scoped scanning',
+    '  --repo-audit <path>       Scan local repo/IaC (Dockerfile/K8s/Terraform) & secrets (masked)',
+    '  --attack-paths            Synthesize multi-step attack paths with scan or --review-report',
     '  --repo <path>             Scan local repository manifests & framework configs for dependencies/flags',
     '  --sbom <file>             Parse CycloneDX JSON SBOM and correlate CVEs against DAST signals',
     '  --baseline <file>         Baseline SecScan JSON report file for differential CI/CD comparison',
@@ -225,6 +229,10 @@ const cli = {
   getRealIp        : false,
   scanRealIp       : false,
   checks           : null,
+  configYml        : null,
+  changedRoutes    : null,
+  repoAudit        : null,
+  attackPaths      : false,
   reviewReport     : null,
   postureCheck     : null,
   help             : false,
@@ -332,6 +340,10 @@ for (let i = 0; i < args.length; i++) {
   else if (a === '--oast-relay')  cli.oastRelay  = requireArgValue('--oast-relay');
   else if (a === '--spa')         cli.spa        = true;
   else if (a === '--templates')   cli.templates  = requireArgValue('--templates');
+  else if (a === '--config-yml')  cli.configYml  = requireArgValue('--config-yml');
+  else if (a === '--changed-routes') cli.changedRoutes = requireArgValue('--changed-routes');
+  else if (a === '--repo-audit')  cli.repoAudit  = requireArgValue('--repo-audit');
+  else if (a === '--attack-paths') cli.attackPaths = true;
   else if (a === '--repo')        cli.repo       = requireArgValue('--repo');
   else if (a === '--sbom')        cli.sbom       = requireArgValue('--sbom');
   else if (a === '--baseline')    cli.baseline   = requireArgValue('--baseline');
@@ -527,6 +539,10 @@ const options = {
   oastRelay: cli.oastRelay ?? config.oastRelay ?? null,
   spa: Boolean(cli.spa || config.spa),
   templates: cli.templates ?? config.templates ?? null,
+  configYml: cli.configYml ?? config.configYml ?? null,
+  changedRoutes: cli.changedRoutes ?? config.changedRoutes ?? null,
+  repoAudit: cli.repoAudit ?? config.repoAudit ?? null,
+  attackPaths: Boolean(cli.attackPaths || config.attackPaths),
   repo: cli.repo ?? config.repo ?? null,
   sbom: cli.sbom ?? config.sbom ?? null,
   baseline: cli.baseline ?? config.baseline ?? null,
@@ -672,10 +688,142 @@ const DEVICE_PROFILE_SET = new Set([
   'pc', 'workstation', 'server', 'pc-workstation', 'pc_workstation', 'lan'
 ]);
 const isDeviceProfile = DEVICE_PROFILE_SET.has(String(options.profile || '').toLowerCase());
-const deviceMode = Boolean(options.deviceMode || cli.device || isDeviceProfile || options.deviceCategory !== 'all');
-const allowPrivate = Boolean(options.allowPrivate || cli.device || isDeviceProfile);
+let deviceMode = Boolean(options.deviceMode || cli.device || isDeviceProfile || options.deviceCategory !== 'all');
+let allowPrivate = Boolean(options.allowPrivate || cli.device || isDeviceProfile);
 options.deviceMode = deviceMode;
 options.allowPrivate = allowPrivate;
+
+// ── Load declarative secscan.yml (--config-yml <path>) ─────────────────────
+let secScanConfig = null;
+if (options.configYml) {
+  try {
+    const { loadSecScanConfigFile } = await import('../core/config-as-code.js');
+    secScanConfig = loadSecScanConfigFile(options.configYml);
+    options.secScanConfig = secScanConfig;
+
+    if (!options.targets.length && secScanConfig.app?.host) {
+      options.targets = [secScanConfig.app.host];
+    }
+    if (!cli.profile && secScanConfig.app?.profile) {
+      options.profile = secScanConfig.app.profile;
+      const cfgDeviceProfile = DEVICE_PROFILE_SET.has(String(options.profile).toLowerCase());
+      deviceMode = Boolean(options.deviceMode || cfgDeviceProfile);
+      options.deviceMode = deviceMode;
+      if (cfgDeviceProfile) {
+        allowPrivate = true;
+        options.allowPrivate = true;
+      }
+    }
+    if (!cli.allowPrivate && secScanConfig.app?.allowPrivate) {
+      allowPrivate = true;
+      options.allowPrivate = true;
+    }
+    if (!options.loginUrl && secScanConfig.auth?.loginUrl) {
+      options.loginUrl = secScanConfig.auth.loginUrl;
+    }
+    if (!cli.concurrency && secScanConfig.policy?.maxConcurrency) {
+      options.concurrency = secScanConfig.policy.maxConcurrency;
+    }
+    if (cli.failOnNew === null && secScanConfig.policy?.failOnNew === true) {
+      options.failOnNew = 'high';
+    }
+    if (!cli.checks && Array.isArray(secScanConfig.checks?.include) && secScanConfig.checks.include.length > 0) {
+      options.checks = [...secScanConfig.checks.include];
+    }
+    if (Array.isArray(secScanConfig.checks?.exclude) && secScanConfig.checks.exclude.length > 0) {
+      const excludedSet = new Set(secScanConfig.checks.exclude.map(c => String(c).trim().toLowerCase()));
+      if (Array.isArray(options.checks) && options.checks.length > 0) {
+        options.checks = options.checks.filter(c => !excludedSet.has(String(c).trim().toLowerCase()));
+      } else {
+        const [{ getProfileChecks }, { getScanners }] = await Promise.all([
+          import('../core/profiles.js'),
+          import('../core/registry.js')
+        ]);
+        const profileChecks = options.forceAll ? null : getProfileChecks(options.profile || 'smart');
+        const baseCheckNames = Array.isArray(profileChecks)
+          ? profileChecks
+          : (await getScanners()).map(s => s.name);
+        options.checks = baseCheckNames.filter(c => !excludedSet.has(String(c).trim().toLowerCase()));
+      }
+    }
+    if (Array.isArray(secScanConfig.policy?.blackoutWindows) && secScanConfig.policy.blackoutWindows.length > 0) {
+      options.blackoutWindows = secScanConfig.policy.blackoutWindows;
+    }
+  } catch (err) {
+    console.error(`❌  Failed to load --config-yml "${options.configYml}": ${err.message}`);
+    process.exit(1);
+  }
+}
+
+function formatAttackPathsSummary(report) {
+  const bar = '─'.repeat(60);
+  const lines = ['', '🕸️  Attack-Path Synthesis', bar];
+  const modeLabel = report.mode === 'ai'
+    ? `AI (${report.provider || 'llm'}/${report.model || 'unknown'})${report.cached ? ' [cached]' : ''}`
+    : `Deterministic${report.fallbackReason ? ` (${report.fallbackReason})` : ''}`;
+  lines.push(`  Mode     : ${modeLabel}`);
+  lines.push(`  Summary  : ${report.summary || 'No attack paths synthesized.'}`);
+  if (Array.isArray(report.attackPaths) && report.attackPaths.length > 0) {
+    lines.push(`  Chains   : ${report.attackPaths.length}`);
+    for (const p of report.attackPaths) {
+      lines.push(`    • [${p.severity || 'HIGH'}] ${p.title}`);
+      if (p.narrative) lines.push(`      ${p.narrative}`);
+      if (p.breakChainAt) lines.push(`      ✂️  Break chain: ${p.breakChainAt}`);
+    }
+  }
+  if (Array.isArray(report.prioritizedBreakPoints) && report.prioritizedBreakPoints.length > 0) {
+    lines.push('  Prioritized Break Points:');
+    for (const bp of report.prioritizedBreakPoints) {
+      lines.push(`    - ${bp}`);
+    }
+  }
+  lines.push(bar, '');
+  return lines.join('\n');
+}
+
+function printRepoAuditSummary(report) {
+  const bar = '─'.repeat(72);
+  const s = report.summary || { critical: 0, high: 0, medium: 0, low: 0, total: 0 };
+  console.log('\n🔍 Repository IaC & Secret Security Audit');
+  console.log(bar);
+  console.log(`  Repo Path     : ${report.repoPath}`);
+  console.log(`  Files Scanned : ${report.filesScanned}${report.truncated ? ' (truncated at maxFiles limit)' : ''}`);
+  console.log(`  Findings      : ${s.total} total (CRITICAL: ${s.critical}, HIGH: ${s.high}, MEDIUM: ${s.medium}, LOW: ${s.low})`);
+  if (Array.isArray(report.findings) && report.findings.length > 0) {
+    console.log('');
+    console.log(`  ${'SEV'.padEnd(9)} ${'CAT'.padEnd(11)} ${'LOCATION'.padEnd(32)} TITLE`);
+    console.log(`  ${'─'.repeat(68)}`);
+    for (const f of report.findings.slice(0, 50)) {
+      const loc = `${f.file || ''}:${f.line ?? 1}`.slice(0, 31);
+      console.log(`  ${String(f.severity || 'INFO').padEnd(9)} ${String(f.category || '').padEnd(11)} ${loc.padEnd(32)} ${f.title}`);
+      if (f.snippetMasked) {
+        console.log(`            ↳ ${f.snippetMasked}`);
+      }
+    }
+    if (report.findings.length > 50) {
+      console.log(`  ... and ${report.findings.length - 50} more finding(s)`);
+    }
+  }
+  console.log(`${bar}\n`);
+}
+
+function loadChangedRoutesFromDiffFile(diffPath) {
+  if (typeof diffPath !== 'string' || !diffPath.trim() || diffPath.includes('\0')) {
+    throw new Error('Invalid diff file path');
+  }
+  const resolved = path.resolve(diffPath);
+  const stat = fs.lstatSync(resolved);
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing to read symlinked diff file "${diffPath}"`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Diff path "${diffPath}" is not a regular file`);
+  }
+  if (stat.size > 10 * 1024 * 1024) {
+    throw new Error(`Diff file "${diffPath}" exceeds maximum allowed size (10 MiB)`);
+  }
+  return fs.readFileSync(resolved, 'utf8');
+}
 
 // ── Pre-Submission VDP Report Review Mode (--review-report <file>) ─────────
 if (cli.reviewReport) {
@@ -689,8 +837,30 @@ if (cli.reviewReport) {
       } catch {}
     }
     const review = await reviewReportSubmission(parsedInput);
+    let attackPathReport = null;
+    if (options.attackPaths) {
+      const [{ synthesizeAttackPaths }, { LlmPool }] = await Promise.all([
+        import('../core/ai-advisor.js'),
+        import('../core/llmpool.js')
+      ]);
+      const findingsInput = Array.isArray(parsedInput)
+        ? parsedInput
+        : (parsedInput && typeof parsedInput === 'object'
+            ? (parsedInput.results || parsedInput.findings || [parsedInput])
+            : []);
+      const llmPool = new LlmPool({ autoDiscoverEnv: true });
+      attackPathReport = await synthesizeAttackPaths(
+        findingsInput,
+        {
+          target: parsedInput?.targets?.[0] || parsedInput?.target || null,
+          stacks: parsedInput?.stacks || null,
+          audience: options.audience || 'pro'
+        },
+        { llmPool }
+      );
+    }
     if (options.json) {
-      console.log(JSON.stringify(review, null, 2));
+      console.log(JSON.stringify(attackPathReport ? { ...review, attackPaths: attackPathReport } : review, null, 2));
     } else {
       console.log(`\n${review.submitReady ? '✅ SUBMIT-READY' : '❌ GAPS FOUND'} (${review.passedCount}/${review.totalChecks} checks pass)`);
       for (const v of review.failedChecks) {
@@ -698,6 +868,9 @@ if (cli.reviewReport) {
         if (v.fix) console.log(`       fix: ${v.fix}`);
       }
       console.log('');
+      if (attackPathReport) {
+        console.log(formatAttackPathsSummary(attackPathReport));
+      }
     }
     process.exit(review.exitCode);
   } catch (err) {
@@ -1533,7 +1706,53 @@ if (options.ui) {
     }
   }
 
-  // ── Standalone no-target modes (--repo/--sbom, --executive-report, --sync-issues) ──
+  // ── Standalone no-target modes (--repo-audit, --changed-routes, --repo/--sbom, --executive-report, --sync-issues) ──
+  if (options.repoAudit) {
+    try {
+      const { auditRepositorySecurity } = await import('../core/repo-iac-secrets.js');
+      const repoAuditReport = auditRepositorySecurity(options.repoAudit);
+      if (options.json) {
+        console.log(JSON.stringify(repoAuditReport, null, 2));
+      } else {
+        printRepoAuditSummary(repoAuditReport);
+      }
+      if (!options.targets.length) {
+        process.exit(0);
+      }
+    } catch (err) {
+      console.error(`❌  Repository audit failed: ${err.message}`);
+      process.exit(1);
+    }
+  }
+
+  let extractedChangedRoutes = null;
+  if (options.changedRoutes) {
+    try {
+      const { extractChangedRoutesFromDiff } = await import('../core/config-as-code.js');
+      const diffText = loadChangedRoutesFromDiffFile(options.changedRoutes);
+      extractedChangedRoutes = extractChangedRoutesFromDiff(diffText);
+      if (!options.targets.length) {
+        if (options.json) {
+          console.log(JSON.stringify({
+            diffPath: path.resolve(options.changedRoutes),
+            count: extractedChangedRoutes.length,
+            routes: extractedChangedRoutes
+          }, null, 2));
+        } else {
+          console.log(`\n🔀 Extracted Changed Routes (${extractedChangedRoutes.length}):`);
+          for (const rt of extractedChangedRoutes) {
+            console.log(`  • ${rt}`);
+          }
+          console.log('');
+        }
+        process.exit(0);
+      }
+    } catch (err) {
+      console.error(`❌  Failed to extract changed routes from "${options.changedRoutes}": ${err.message}`);
+      process.exit(1);
+    }
+  }
+
   if (!options.targets.length && (options.repo || options.sbom)) {
     try {
       const correlResult = await runRepoSbomCorrelation({
@@ -1643,6 +1862,32 @@ if (options.ui) {
       console.error(`❌  ${err}`);
     }
     process.exit(1);
+  }
+
+  if (Array.isArray(extractedChangedRoutes) && extractedChangedRoutes.length > 0) {
+    const expandedTargets = [];
+    const seenTargets = new Set();
+    for (const baseTarget of validation.targets) {
+      for (const route of extractedChangedRoutes) {
+        try {
+          const resolvedRouteUrl = new URL(route, baseTarget).toString();
+          if (!seenTargets.has(resolvedRouteUrl)) {
+            seenTargets.add(resolvedRouteUrl);
+            expandedTargets.push(resolvedRouteUrl);
+          }
+        } catch {}
+        if (expandedTargets.length >= 50) break;
+      }
+      if (expandedTargets.length >= 50) break;
+    }
+    if (expandedTargets.length > 0) {
+      validation.targets = expandedTargets;
+      if (!options.json) {
+        console.log(`🔀  Changed Routes    → Scoped to ${expandedTargets.length} route target(s) from ${options.changedRoutes}`);
+      }
+    }
+  } else if (Array.isArray(extractedChangedRoutes) && extractedChangedRoutes.length === 0 && !options.json) {
+    console.log(`ℹ️   No changed routes detected in ${options.changedRoutes}; scanning base target(s).`);
   }
 
   // ── Real / Origin IP Discovery (--get-real-ip / --scan-real-ip) ───────────
@@ -2164,6 +2409,31 @@ if (options.ui) {
       } catch {}
     }
   } else {
+    // ── Enforce UTC Blackout Window before launching scan ──────────────────
+    const rawCliBlackoutEnv = process.env.SECSCAN_SCAN_BLACKOUT_UTC;
+    if ((Array.isArray(options.blackoutWindows) && options.blackoutWindows.length > 0) || (rawCliBlackoutEnv && rawCliBlackoutEnv.trim())) {
+      const { parseBlackoutWindows, isInsideBlackoutWindow } = await import('../core/scan-policy.js');
+      const blackoutWindows = [
+        ...(Array.isArray(options.blackoutWindows) ? options.blackoutWindows : []),
+        ...(rawCliBlackoutEnv && rawCliBlackoutEnv.trim() ? parseBlackoutWindows(rawCliBlackoutEnv) : [])
+      ];
+      const blackoutStatus = isInsideBlackoutWindow(blackoutWindows, new Date());
+      if (blackoutStatus.blocked) {
+        const errPayload = {
+          error: 'Scan blocked during configured UTC blackout window',
+          code: 'SCAN_BLACKOUT_WINDOW',
+          activeWindow: blackoutStatus.activeWindow,
+          nextAllowedAt: blackoutStatus.nextAllowedAt
+        };
+        if (options.json) {
+          console.error(JSON.stringify(errPayload, null, 2));
+        } else {
+          console.error(`🚫  ${errPayload.error} (window: ${errPayload.activeWindow}${errPayload.nextAllowedAt ? `, next allowed: ${errPayload.nextAllowedAt}` : ''})`);
+        }
+        process.exit(1);
+      }
+    }
+
     // ── Run ────────────────────────────────────────────────────────────────────
     const [{ runScanner }, authMgr] = await Promise.all([
       import('../scan.js'),
@@ -2201,7 +2471,8 @@ if (options.ui) {
       options.prComment ||
       options.syncIssues ||
       options.executiveReport ||
-      options.spa
+      options.spa ||
+      options.attackPaths
     );
     const hasCiGate = Boolean(options.baseline || options.failOnNew || options.prComment);
 
@@ -2333,6 +2604,29 @@ if (options.ui) {
           outputPath: options.executiveReport,
           asJson: Boolean(options.json)
         });
+      }
+
+      if (options.attackPaths) {
+        const currentFindings = Array.isArray(scanOutput?.results) ? scanOutput.results : (Array.isArray(scanOutput) ? scanOutput : []);
+        const [{ synthesizeAttackPaths }, { LlmPool }] = await Promise.all([
+          import('../core/ai-advisor.js'),
+          import('../core/llmpool.js')
+        ]);
+        const llmPool = new LlmPool({ autoDiscoverEnv: true });
+        const attackPathReport = await synthesizeAttackPaths(
+          currentFindings,
+          {
+            target: validation.targets[0],
+            stacks: scanOutput?.stacks || null,
+            audience: options.audience || 'pro'
+          },
+          { llmPool }
+        );
+        if (options.json) {
+          console.log(JSON.stringify(attackPathReport, null, 2));
+        } else {
+          console.log(formatAttackPathsSummary(attackPathReport));
+        }
       }
     } catch (e) {
       console.error('Fatal:', e.message);

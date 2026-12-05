@@ -21,7 +21,7 @@
       </div>
 
       <nav class="nav-tabs" role="tablist" aria-label="Dashboard Sections">
-        <button type="button" class="tab-btn active" data-tab="new-scan" role="tab" aria-selected="true" aria-controls="tab-new-scan" tabindex="0" id="tab-btn-new-scan">
+        <button type="button" class="tab-btn active" data-tab="new-scan" role="tab" aria-selected="true" aria-controls="tab-new-scan" tabindex="0" id="tab-btn-new-scan" data-require-perm="scans:write">
           <span class="tab-icon">🚀</span>
           <span>New Scan</span>
         </button>
@@ -29,38 +29,38 @@
           <span class="tab-icon">📊</span>
           <span>Scan Results &amp; Evidence</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="saved-scans" role="tab" aria-selected="false" aria-controls="tab-saved-scans" tabindex="-1" id="tab-btn-saved-scans">
+        <button type="button" class="tab-btn" data-tab="saved-scans" role="tab" aria-selected="false" aria-controls="tab-saved-scans" tabindex="-1" id="tab-btn-saved-scans" data-require-any-perm="scans:read,scans:write">
           <span class="tab-icon">🗓️</span>
           <span>Saved Scans</span>
           <span class="tab-badge" id="saved-scans-tab-badge">0</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="login-lsr" role="tab" aria-selected="false" aria-controls="tab-login-lsr" tabindex="-1" id="tab-btn-login-lsr">
+        <button type="button" class="tab-btn" data-tab="login-lsr" role="tab" aria-selected="false" aria-controls="tab-login-lsr" tabindex="-1" id="tab-btn-login-lsr" data-require-any-perm="vault:read,vault:write">
           <span class="tab-icon">🔐</span>
           <span>Login &amp; LSR Studio</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="tasks-sessions" role="tab" aria-selected="false" aria-controls="tab-tasks-sessions" tabindex="-1" id="tab-btn-tasks-sessions">
+        <button type="button" class="tab-btn" data-tab="tasks-sessions" role="tab" aria-selected="false" aria-controls="tab-tasks-sessions" tabindex="-1" id="tab-btn-tasks-sessions" data-require-any-perm="scans:read,scans:write">
           <span class="tab-icon">🤖</span>
           <span>Tasks &amp; Sessions</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="dual-graph" role="tab" aria-selected="false" aria-controls="tab-dual-graph" tabindex="-1" id="tab-btn-dual-graph">
+        <button type="button" class="tab-btn" data-tab="dual-graph" role="tab" aria-selected="false" aria-controls="tab-dual-graph" tabindex="-1" id="tab-btn-dual-graph" data-require-perm="scans:read">
           <span class="tab-icon">🕸️</span>
           <span>Dual-Graph Explorer</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="traffic-replay" role="tab" aria-selected="false" aria-controls="tab-traffic-replay" tabindex="-1" id="tab-btn-traffic-replay">
+        <button type="button" class="tab-btn" data-tab="traffic-replay" role="tab" aria-selected="false" aria-controls="tab-traffic-replay" tabindex="-1" id="tab-btn-traffic-replay" data-require-perm="scans:read">
           <span class="tab-icon">📡</span>
           <span>Traffic &amp; Replay</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-history" tabindex="-1" id="tab-btn-history">
+        <button type="button" class="tab-btn" data-tab="history" role="tab" aria-selected="false" aria-controls="tab-history" tabindex="-1" id="tab-btn-history" data-require-perm="scans:read">
           <span class="tab-icon">🕓</span>
           <span>Past Scans &amp; Compare</span>
           <span class="tab-badge" id="history-badge">0</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="catalog" role="tab" aria-selected="false" aria-controls="tab-catalog" tabindex="-1" id="tab-btn-catalog">
+        <button type="button" class="tab-btn" data-tab="catalog" role="tab" aria-selected="false" aria-controls="tab-catalog" tabindex="-1" id="tab-btn-catalog" data-require-perm="scans:read">
           <span class="tab-icon">🛠️</span>
           <span>Checks &amp; System Guardrails</span>
           <span class="tab-badge" id="catalog-badge">0</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="enterprise-suite" role="tab" aria-selected="false" aria-controls="tab-enterprise-suite" tabindex="-1" id="tab-btn-enterprise-suite">
+        <button type="button" class="tab-btn" data-tab="enterprise-suite" role="tab" aria-selected="false" aria-controls="tab-enterprise-suite" tabindex="-1" id="tab-btn-enterprise-suite" data-require-any-perm="scans:read,reports:read,easm:read,vault:read,users:manage,targets:verify">
           <span class="tab-icon">🏢</span>
           <span>DevSecOps &amp; Enterprise</span>
         </button>
@@ -71,8 +71,13 @@
       </nav>
 
       <div class="header-right">
-        <button type="button" id="btn-open-system-doctor" class="btn-secondary btn-small">🩺 System Doctor</button>
+        <button type="button" id="btn-open-system-doctor" class="btn-secondary btn-small" data-require-perm="system:doctor">🩺 System Doctor</button>
         <button type="button" id="btn-open-docs-guide" class="btn-secondary btn-small">📚 Guide</button>
+        <div id="header-auth-controls" class="header-auth-controls">
+          <span id="header-auth-badge" class="auth-role-badge auth-role-badge--local" title="Authentication &amp; Tenant Status">Local Mode</span>
+          <button type="button" id="header-admin-access-btn" class="btn-secondary btn-small" data-require-any-perm="targets:verify,apikeys:manage,users:manage,audit:read" title="Domain Verification, API Keys, Roles, Users &amp; Audit Log">🛡️ Access &amp; Domains</button>
+          <button type="button" id="header-logout-btn" class="btn-secondary btn-small hidden" title="Sign out of current session">🚪 Sign Out</button>
+        </div>
         <div class="nav-status">
           <span class="status-indicator online" id="server-status-dot"></span>
           <span class="status-text" id="server-status-text">Server Connected</span>
@@ -1942,6 +1947,7 @@
         </div>
         <div class="doctor-header-actions">
           <button type="button" id="btn-refresh-system-doctor" class="btn-secondary btn-small">🔄 Refresh</button>
+          <button type="button" id="btn-probe-system-doctor" class="btn-secondary btn-small" data-require-perm="system:doctor:probe" title="Run active disk write/unlink probe">🧪 Write Probe</button>
           <button type="button" id="btn-close-system-doctor" class="btn-secondary btn-small" aria-label="Close System Doctor">✕ Close</button>
         </div>
       </div>
@@ -2132,6 +2138,82 @@
             </div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- App-Wide Enterprise Sign-In Gate Overlay -->
+  <div id="auth-gate-overlay" class="auth-gate-overlay hidden" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="auth-gate-title">
+    <div class="auth-gate-card">
+      <div class="auth-gate-header">
+        <span class="auth-gate-icon" aria-hidden="true">🔐</span>
+        <div>
+          <div class="evidence-eyebrow">Enterprise Multi-Tenant Access Control</div>
+          <h2 id="auth-gate-title" class="auth-gate-title">Sign In to Security Scanner</h2>
+        </div>
+      </div>
+      <p class="auth-gate-subtitle">
+        Authentication is enforced on this server. Sign in with your tenant credentials to access scans, findings, and vault controls.
+      </p>
+      <div id="auth-gate-error" class="feedback-banner error hidden" role="alert"></div>
+      <form id="auth-gate-form" class="auth-gate-form" novalidate>
+        <div class="form-group">
+          <label for="auth-gate-tenant" class="form-label">Tenant ID</label>
+          <input
+            type="text"
+            id="auth-gate-tenant"
+            class="form-input"
+            value="default"
+            placeholder="default"
+            autocomplete="organization"
+            spellcheck="false"
+          >
+        </div>
+        <div class="form-group">
+          <label for="auth-gate-email" class="form-label">Email or User ID</label>
+          <input
+            type="text"
+            id="auth-gate-email"
+            class="form-input"
+            placeholder="admin@example.com"
+            autocomplete="username"
+            spellcheck="false"
+            required
+          >
+        </div>
+        <div class="form-group">
+          <label for="auth-gate-password" class="form-label">Password</label>
+          <input
+            type="password"
+            id="auth-gate-password"
+            class="form-input"
+            placeholder="Enter your password"
+            autocomplete="current-password"
+            required
+          >
+        </div>
+        <div class="auth-gate-actions">
+          <button type="submit" id="auth-gate-submit-btn" class="btn-primary btn-large">🔐 Sign In</button>
+        </div>
+      </form>
+      <p class="auth-gate-footnote">
+        Protected by HttpOnly session cookies, double-submit CSRF tokens, and per-account lockout protection.
+      </p>
+    </div>
+  </div>
+
+  <!-- Security Admin & Domain Verification Modal -->
+  <div id="admin-access-modal" class="drawer-backdrop modal-backdrop hidden" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="admin-access-modal-title">
+    <div class="modal-card admin-access-modal-card">
+      <div class="modal-header">
+        <div>
+          <div class="evidence-eyebrow">Tenant Security &amp; Target Ownership</div>
+          <h2 id="admin-access-modal-title" class="modal-title">🛡️ Access Control, API Keys &amp; Domain Verification</h2>
+        </div>
+        <button type="button" id="admin-access-close-btn" class="btn-secondary btn-small" aria-label="Close Access Control modal">✕ Close</button>
+      </div>
+      <div id="admin-access-modal-body" class="modal-body">
+        <!-- Populated dynamically by mountAdminAccessPanel() -->
       </div>
     </div>
   </div>

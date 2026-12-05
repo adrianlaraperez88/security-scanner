@@ -7142,3 +7142,509 @@ body {
   font-size: 0.84rem;
   color: var(--text-secondary);
 }
+
+/* ==========================================================================
+   App-Wide Auth Gate, Header Controls & Security Admin Console
+   ========================================================================== */
+body.auth-locked {
+  overflow: hidden;
+}
+
+.header-auth-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.auth-role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.25rem 0.65rem;
+  border-radius: var(--radius-full);
+  font-size: 0.76rem;
+  font-weight: 600;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  max-width: 18rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-role-badge--local {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border-color: var(--border-default);
+}
+
+.auth-role-badge--auth {
+  background: var(--green-subtle);
+  color: var(--green-hover);
+  border-color: rgba(46, 160, 67, 0.4);
+}
+
+.auth-role-badge--anon {
+  background: var(--yellow-subtle);
+  color: var(--yellow-hover);
+  border-color: rgba(210, 153, 34, 0.45);
+}
+
+.auth-gate-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.25rem;
+  background: rgba(9, 13, 19, 0.9);
+  backdrop-filter: blur(8px);
+}
+
+.auth-gate-overlay.hidden {
+  display: none;
+}
+
+.auth-gate-card {
+  width: min(460px, 96vw);
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  padding: 1.75rem;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.auth-gate-header {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.auth-gate-icon {
+  font-size: 2rem;
+  line-height: 1;
+}
+
+.auth-gate-title {
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.auth-gate-subtitle {
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.auth-gate-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.auth-gate-actions {
+  display: flex;
+  flex-direction: column;
+  margin-top: 0.25rem;
+}
+
+.auth-gate-footnote {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border-muted);
+  padding-top: 0.75rem;
+}
+
+.admin-access-modal-card {
+  width: min(960px, 96vw);
+  max-height: 92vh;
+}
+
+.admin-access-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.admin-access-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  border-bottom: 1px solid var(--border-default);
+  padding-bottom: 0.75rem;
+}
+
+.admin-access-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.admin-access-section.hidden {
+  display: none;
+}
+
+.admin-section-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.admin-subsection-title {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.admin-inline-form {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+  align-items: end;
+  background: var(--bg-nav);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 0.9rem;
+}
+
+@media (min-width: 720px) {
+  .admin-inline-form {
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  }
+}
+
+.admin-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.admin-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.admin-audit-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.admin-users-audit-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.admin-users-audit-content.hidden {
+  display: none;
+}
+
+.verify-token-box {
+  background: var(--bg-nav);
+  border: 1px solid var(--blue);
+  border-radius: var(--radius-md);
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.verify-token-box--secret {
+  border-color: var(--yellow);
+  background: var(--yellow-subtle);
+}
+
+.verify-token-box.hidden {
+  display: none;
+}
+
+.verify-token-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.verify-token-title {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.verify-token-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  background: var(--bg-app);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-sm);
+  padding: 0.45rem 0.65rem;
+}
+
+.verify-token-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  min-width: 8.5rem;
+}
+
+.verify-token-code {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--blue-hover);
+  word-break: break-all;
+  flex: 1;
+}
+
+/* Role Policies, Scoped API Keys & Per-User Permission Overrides */
+.role-policy-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.role-policy-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  background: var(--bg-nav);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 0.65rem 0.85rem;
+}
+
+.role-policy-matrix,
+.user-perm-groups,
+.perm-scope-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.perm-category-group {
+  background: var(--bg-nav);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 0.75rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.perm-category-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-muted);
+  padding-bottom: 0.35rem;
+}
+
+.perm-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.5rem;
+}
+
+@media (min-width: 720px) {
+  .perm-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.perm-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-muted);
+  background: var(--bg-app);
+  cursor: pointer;
+  transition: border-color var(--transition), background var(--transition);
+}
+
+.perm-checkbox-row:hover {
+  border-color: var(--border-default);
+  background: var(--bg-card-hover);
+}
+
+.perm-checkbox-row input[type="checkbox"] {
+  margin-top: 0.2rem;
+  accent-color: var(--blue);
+  flex-shrink: 0;
+}
+
+.perm-override-row {
+  cursor: default;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.perm-row-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.perm-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.perm-row-label {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.perm-row-desc {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.perm-id-code {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--blue-hover);
+  background: var(--blue-subtle);
+  padding: 0.08rem 0.35rem;
+  border-radius: 4px;
+}
+
+.perm-danger-pill {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--yellow-hover);
+  background: var(--yellow-subtle);
+  border: 1px solid rgba(210, 153, 34, 0.35);
+  border-radius: var(--radius-full);
+  padding: 0.05rem 0.4rem;
+}
+
+.perm-badge-allow,
+.perm-badge-deny,
+.perm-badge-inherit {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.7rem;
+  font-weight: 700;
+  border-radius: var(--radius-full);
+  padding: 0.1rem 0.45rem;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.perm-badge-allow {
+  color: var(--green-hover);
+  background: var(--green-subtle);
+  border-color: rgba(46, 160, 67, 0.45);
+}
+
+.perm-badge-deny {
+  color: var(--red-hover);
+  background: var(--red-subtle);
+  border-color: rgba(248, 81, 73, 0.45);
+}
+
+.perm-badge-inherit {
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+}
+
+.user-perm-editor-row td {
+  background: var(--bg-app);
+  padding: 0.75rem;
+}
+
+.user-perm-editor {
+  background: var(--bg-card);
+  border: 1px solid var(--blue);
+  border-radius: var(--radius-md);
+  padding: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.user-perm-editor-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.user-perm-editor-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--border-muted);
+}
+
+.perm-tristate-select {
+  min-width: 11.5rem;
+  flex-shrink: 0;
+}
+
+.perm-scope-details {
+  background: var(--bg-nav);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 0.65rem 0.85rem;
+}
+
+.perm-scope-details.hidden {
+  display: none;
+}
+
+.perm-scope-summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.perm-scope-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-top: 0.65rem;
+}
+
+.perm-scope-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}

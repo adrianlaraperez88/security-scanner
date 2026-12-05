@@ -303,6 +303,12 @@ export async function runIntruderCampaign(config = {}, options = {}) {
     maxRequests: config.maxRequests
   });
 
+  const activeDeploymentGuard =
+    typeof options.deploymentGuardCheck === 'function'
+      ? options.deploymentGuardCheck
+      : typeof options.onTargetGovernance === 'function'
+        ? options.onTargetGovernance
+        : null;
   const fetcher = typeof options.fetchWithRetry === 'function'
     ? options.fetchWithRetry
     : createGovernedFetch({
@@ -313,6 +319,7 @@ export async function runIntruderCampaign(config = {}, options = {}) {
         trafficStore: options.trafficStore || null,
         enforceDnsValidation: true,
         ...(options.dnsResolver ? { dnsResolver: options.dnsResolver } : {}),
+        ...(activeDeploymentGuard ? { deploymentGuardCheck: activeDeploymentGuard } : {}),
         timeout: Number(options.timeout) || 10000,
         retries: 0
       });
@@ -535,6 +542,12 @@ export async function runAutorizeMatrix(config = {}, options = {}) {
     : null;
   const hasSecondaryContext = Boolean(secondaryExtra && Object.keys(secondaryExtra).length > 0);
 
+  const activeDeploymentGuard =
+    typeof options.deploymentGuardCheck === 'function'
+      ? options.deploymentGuardCheck
+      : typeof options.onTargetGovernance === 'function'
+        ? options.onTargetGovernance
+        : null;
   const fetcher = typeof options.fetchWithRetry === 'function'
     ? options.fetchWithRetry
     : createGovernedFetch({
@@ -545,6 +558,7 @@ export async function runAutorizeMatrix(config = {}, options = {}) {
         trafficStore: options.trafficStore || null,
         enforceDnsValidation: true,
         ...(options.dnsResolver ? { dnsResolver: options.dnsResolver } : {}),
+        ...(activeDeploymentGuard ? { deploymentGuardCheck: activeDeploymentGuard } : {}),
         timeout: Number(options.timeout) || 10000,
         retries: 0
       });

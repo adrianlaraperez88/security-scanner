@@ -1004,6 +1004,34 @@ const METADATA_ENTRIES = [
       'software composition analysis',
       'technology dependency versions'
     ]
+  },
+  {
+    id: 'websocket-security',
+    title: 'WebSocket Security & Cross-Site WebSocket Hijacking (CSWSH)',
+    category: 'API & Transport Security',
+    plainExplanation: 'Safely probes discovered and common WebSocket endpoints with a forged cross-site Origin header to detect Cross-Site WebSocket Hijacking (CSWSH), cleartext ws:// mixed-content usage on HTTPS pages, and sensitive tokens embedded in WebSocket query strings.',
+    whyItMatters: 'If a WebSocket handshake fails to validate the Origin header, malicious third-party websites can open authenticated WebSocket connections on behalf of logged-in victims (CSWSH). Cleartext ws:// connections and query-string tokens expose credentials to interception and log leakage.',
+    defaultFix: 'Strictly validate the HTTP Origin header against an explicit allowlist before accepting WebSocket upgrades (101 Switching Protocols), always use encrypted wss:// over TLS on HTTPS sites, and pass credentials via HttpOnly cookies or short-lived post-handshake auth frames rather than URL query parameters.',
+    aliases: [
+      'websocket-security',
+      'websocket security',
+      'cswsh',
+      'websocket security & cross-site websocket hijacking (cswsh)'
+    ]
+  },
+  {
+    id: 'race-condition',
+    title: 'Race Condition, Concurrency & Token Isolation (TOCTOU)',
+    category: 'Business Logic & Concurrency',
+    plainExplanation: 'Dispatches a strictly bounded parallel burst (max 5 synchronized requests) against safe idempotent or token-issuing endpoints to detect duplicate one-time CSRF/nonce tokens, colliding session cookies, missing idempotency controls on active probes, and server 500 concurrency crashes.',
+    whyItMatters: 'Time-of-Check to Time-of-Use (TOCTOU) race conditions allow attackers sending concurrent parallel requests to bypass one-time limits, receive collided session IDs, or trigger unhandled database deadlocks and 500 crashes.',
+    defaultFix: 'Use atomic database transactions with row-level locking or optimistic concurrency control, enforce Idempotency-Key deduplication on state-changing endpoints, generate per-request cryptographic nonces/CSRF tokens from a CSPRNG, and apply per-user concurrency locks.',
+    aliases: [
+      'race-condition',
+      'race condition',
+      'toctou',
+      'race condition, concurrency & token isolation (toctou)'
+    ]
   }
 ];
 
@@ -2053,6 +2081,27 @@ export const CWE_OWASP_MAP = {
     references: [
       'https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/',
       'https://cwe.mitre.org/data/definitions/1395.html'
+    ]
+  },
+  'websocket-security': {
+    cwe: 'CWE-1385',
+    owasp: 'A07:2021-Identification and Authentication Failures',
+    cvssScore: 8.1,
+    cveIds: [],
+    references: [
+      'https://cwe.mitre.org/data/definitions/1385.html',
+      'https://cwe.mitre.org/data/definitions/346.html',
+      'https://portswigger.net/web-security/websockets/cross-site-websocket-hijacking'
+    ]
+  },
+  'race-condition': {
+    cwe: 'CWE-362',
+    owasp: 'A04:2021-Insecure Design',
+    cvssScore: 7.5,
+    cveIds: [],
+    references: [
+      'https://cwe.mitre.org/data/definitions/362.html',
+      'https://portswigger.net/web-security/race-conditions'
     ]
   },
   'rce': {

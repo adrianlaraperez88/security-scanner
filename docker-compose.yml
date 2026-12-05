@@ -1,10 +1,56 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: secscan-postgres
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-secscan}
+      - POSTGRES_USER=${POSTGRES_USER:-secscan}
+      # Local dev default only — override POSTGRES_PASSWORD in .env for production!
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-secscan_local_dev_only}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-secscan} -d ${POSTGRES_DB:-secscan}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - secscan-net
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: secscan-redis
+    # Local dev default only — override REDIS_PASSWORD in .env for production!
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-secscan_redis_local_dev_only}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-secscan_redis_local_dev_only} ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - secscan-net
+    restart: unless-stopped
+
   secscan:
     build:
       context: .
       dockerfile: Dockerfile
     image: security-scanner:latest
     container_name: security-scanner
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
       - "${PORT:-4321}:4321"
     environment:
@@ -14,6 +60,13 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - SECSCAN_GEMINI_MODEL=${SECSCAN_GEMINI_MODEL:-gemini-3.8-flash}
+      - SECSCAN_GEMINI_DEEP_MODEL=${SECSCAN_GEMINI_DEEP_MODEL:-gemini-4-argon}
+      # PostgreSQL 17 & Redis 7 Persistence / Cache
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-postgres}
+      - DATABASE_URL=${DATABASE_URL:-postgres://${POSTGRES_USER:-secscan}:${POSTGRES_PASSWORD:-secscan_local_dev_only}@postgres:5432/${POSTGRES_DB:-secscan}}
+      - DATABASE_SSL=${DATABASE_SSL:-false}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-secscan_redis_local_dev_only}@redis:6379/0}
       # Enterprise P3: Multi-Tenant RBAC & AES-256-GCM Secret Vault
       - SECSCAN_AUTH_ENABLED=${SECSCAN_AUTH_ENABLED:-0}
       - SECSCAN_VAULT_KEY=${SECSCAN_VAULT_KEY:-}
@@ -22,6 +75,14 @@ services:
       - SECSCAN_DEFAULT_TENANT=${SECSCAN_DEFAULT_TENANT:-default}
       - SECSCAN_ADMIN_EMAIL=${SECSCAN_ADMIN_EMAIL:-}
       - SECSCAN_ADMIN_PASSWORD=${SECSCAN_ADMIN_PASSWORD:-}
+      # Deployment Security & Anti-Abuse
+      - SECSCAN_ALLOWED_HOSTS=${SECSCAN_ALLOWED_HOSTS:-}
+      - SECSCAN_ALLOWED_ORIGINS=${SECSCAN_ALLOWED_ORIGINS:-}
+      - SECSCAN_TRUST_PROXY=${SECSCAN_TRUST_PROXY:-0}
+      - SECSCAN_REQUIRE_DOMAIN_VERIFICATION=${SECSCAN_REQUIRE_DOMAIN_VERIFICATION:-0}
+      - SECSCAN_MAX_CONCURRENT_SCANS_PER_TENANT=${SECSCAN_MAX_CONCURRENT_SCANS_PER_TENANT:-3}
+      - SECSCAN_DAILY_SCAN_QUOTA=${SECSCAN_DAILY_SCAN_QUOTA:-50}
+      - SECSCAN_SCAN_BLACKOUT_UTC=${SECSCAN_SCAN_BLACKOUT_UTC:-}
     # node --watch automatically reloads the server in <1s whenever bind-mounted files change
     command: ["node", "--watch", "core/server.js"]
     volumes:
@@ -60,4 +121,14 @@ services:
           target: /app/docs
         - action: rebuild
           path: ./package.json
+    networks:
+      - secscan-net
     restart: unless-stopped
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+
+networks:
+  secscan-net:
+    driver: bridge

@@ -1,9 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
-import { validateTargetUrl, resolveAndValidateTarget } from './validator.js';
+import { validateTargetUrl, resolveAndValidateTarget, canonicalizeIpAddress } from './validator.js';
 import { TargetPinStore, evaluateAssetGate } from './guard.js';
+import { dialPinnedSourceIpRequest } from './fetch.js';
 import { inspectJwtToken } from './decoder-comparer.js';
 import {
   redactOastCallbackSignaturesInText,
@@ -1681,7 +1683,8 @@ export class TrafficStore {
     exchangeId,
     overrides = {},
     {
-      fetcher = globalThis.fetch,
+      fetcher = null,
+      pinnedDialer = null,
       validateUrl = resolveAndValidateTarget,
       dnsResolver = null,
       resolver = null,
@@ -1704,6 +1707,8 @@ export class TrafficStore {
     const allowPrivateFlag = Boolean(allowPrivate);
     const activeDnsResolver = dnsResolver ?? resolver ?? null;
     const activePinStore = targetPinStore || new TargetPinStore({ allowPrivate: allowPrivateFlag });
+    const hasCustomFetcher = typeof fetcher === 'function' && fetcher !== globalThis.fetch;
+    const activePinnedDialer = typeof pinnedDialer === 'function' ? pinnedDialer : dialPinnedSourceIpRequest;
 
     const evalGuard = async (input) => {
       if (!guard) return null;
@@ -1763,9 +1768,31 @@ export class TrafficStore {
           throw new Error(`${guardPrefix}: ${postDnsGuard.reason || postDnsGuard.error || 'Target denied'}`);
         }
       }
+
+      let effectiveIps = Array.isArray(resolvedIps) ? [...resolvedIps] : [];
+      if (effectiveIps.length === 0) {
+        try {
+          const parsedHost = new URL(targetUrl).hostname.toLowerCase().replace(/\.+$/, '').replace(/^\[|\]$/g, '');
+          if (parsedHost && net.isIP(parsedHost) !== 0) {
+            const canon = canonicalizeIpAddress(parsedHost);
+            effectiveIps = [canon || parsedHost];
+          } else if (resolvedHostname || parsedHost) {
+            const pin = activePinStore.getPin(resolvedHostname || parsedHost);
+            if (Array.isArray(pin?.pinnedIps) && pin.pinnedIps.length > 0) {
+              effectiveIps = [...pin.pinnedIps];
+            }
+          }
+        } catch {}
+      }
+
+      if (!hasCustomFetcher && effectiveIps.length === 0) {
+        throw new Error(`${validatorPrefix}: Unable to resolve pinned IP addresses for "${targetUrl}"`);
+      }
+
+      return { resolvedIps: effectiveIps, hostname: resolvedHostname };
     };
 
-    await checkTarget(initialUrl, { isRedirect: false });
+    let currentTargetMeta = await checkTarget(initialUrl, { isRedirect: false });
 
     // Merge headers (case-insensitively applying overrides) and strip hop-by-hop headers
     const mergedHeaders = { ...normalizeHeaders(original.reqHeaders) };
@@ -1813,13 +1840,25 @@ export class TrafficStore {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error(`Replay request timed out after ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs);
       try {
-        fetchResponse = await fetcher(currentUrl, {
-          method,
-          headers: cleanedHeaders,
-          body: hasBody ? rawBody : undefined,
-          redirect: 'manual',
-          signal: controller.signal
-        });
+        if (hasCustomFetcher) {
+          fetchResponse = await fetcher(currentUrl, {
+            method,
+            headers: cleanedHeaders,
+            body: hasBody ? rawBody : undefined,
+            redirect: 'manual',
+            signal: controller.signal
+          });
+        } else {
+          fetchResponse = await activePinnedDialer(currentUrl, {
+            method,
+            headers: cleanedHeaders,
+            body: hasBody ? rawBody : undefined,
+            signal: controller.signal,
+            timeout: effectiveTimeoutMs,
+            followRedirects: false,
+            resolvedIps: currentTargetMeta.resolvedIps
+          });
+        }
       } finally {
         clearTimeout(timer);
       }
@@ -1839,7 +1878,7 @@ export class TrafficStore {
         } catch {
           throw new Error(`Replay redirect blocked by URL validator: Invalid redirect URL "${location}"`);
         }
-        await checkTarget(nextUrl, { isRedirect: true });
+        currentTargetMeta = await checkTarget(nextUrl, { isRedirect: true });
         currentUrl = nextUrl;
         hops += 1;
         continue;

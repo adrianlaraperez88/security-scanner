@@ -4,9 +4,9 @@ import { getScanners } from '../../core/registry.js';
 import { PROFILES, listProfiles, validateProfiles } from '../../core/profiles.js';
 import { PRESETS, CHECK_CATALOG, CWE_OWASP_MAP, getCheckInfo, getCheckMeta } from '../../core/catalog.js';
 
-test('profiles: validateProfiles() passes with 0 errors and 0 unprofiled checks across all 86 scanners', async () => {
+test('profiles: validateProfiles() passes with 0 errors and 0 unprofiled checks across all 88 scanners', async () => {
   const scanners = await getScanners();
-  assert.equal(scanners.length, 86);
+  assert.equal(scanners.length, 88);
 
   const report = validateProfiles(scanners);
   assert.equal(report.valid, true, `Expected valid profiles, got errors: ${report.errors.join('; ')}`);
@@ -14,12 +14,12 @@ test('profiles: validateProfiles() passes with 0 errors and 0 unprofiled checks 
   assert.deepEqual(report.unprofiledChecks, []);
   assert.equal(report.stats.totalProfiles, 22);
   assert.equal(report.stats.explicitProfiles, 20);
-  assert.equal(report.stats.totalKnownChecks, 86);
+  assert.equal(report.stats.totalKnownChecks, 88);
 
   // Also verify no-args validateProfiles() reads checks/ synchronously
   const syncReport = validateProfiles();
   assert.equal(syncReport.valid, true);
-  assert.equal(syncReport.stats.totalKnownChecks, 86);
+  assert.equal(syncReport.stats.totalKnownChecks, 88);
 
   // Verify listProfiles() includes all 20 profiles including apache and ops
   const listed = listProfiles();
@@ -274,9 +274,9 @@ test('catalog: resolveCweOwaspFallback uses generic CWE-94 with cveIds: [] for u
   assert.deepEqual(getCheckInfo('cve-2024-4577').cveIds, ['CVE-2024-4577']);
 });
 
-test('registry: getScanners() returns 86 deterministically sorted scanners with normalized tags and meta', async () => {
+test('registry: getScanners() returns 88 deterministically sorted scanners with normalized tags and meta', async () => {
   const scanners = await getScanners();
-  assert.equal(scanners.length, 86);
+  assert.equal(scanners.length, 88);
 
   const names = scanners.map(s => s.name);
   const sorted = [...names].sort();

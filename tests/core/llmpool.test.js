@@ -2,17 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  DEPRECATED_GEMINI_MODEL_RE,
+  GEMINI_MODELS,
   PROVIDERS,
   LlmProviderError,
   buildProviderRequest,
+  callGeminiInteraction,
   callProvider,
   isQuotaExhaustedMessage,
   maskSecret,
+  normalizeGeminiModel,
   parseProviderResponse,
 } from '../../core/llm-provider.js';
 import { COOLDOWN_LADDER_MS, LlmPool, estimateTokens, bootstrapDefaultLlmProfiles } from '../../core/llmpool.js';
 import { LlmRecorder, sanitizePayload } from '../../core/llmrec.js';
 import { SideQuestionService, compressContextSnapshot } from '../../core/sidequestion.js';
+import { CacheManager } from '../../core/cache/index.js';
 
 test('llm-provider: PROVIDERS constant and maskSecret redaction', () => {
   assert.deepEqual(PROVIDERS, ['anthropic', 'openai', 'openai-responses', 'ollama', 'gemini']);
@@ -674,9 +679,21 @@ test('sidequestion: 4-stage context budget compression, snapshot clone isolation
   assert.equal(JSON.stringify(originalSnapshot), originalCopy);
 });
 
-test('llm-provider: gemini request/response/tool-call translation uses header key, never URL', () => {
+test('llm-provider: gemini Interactions API request/response/tool-call translation uses header key, never URL', () => {
+  assert.deepEqual(GEMINI_MODELS, {
+    default: 'gemini-3.8-flash',
+    deep: 'gemini-4-argon',
+    fast: 'gemini-3.5-flash-lite',
+  });
+  assert.ok(DEPRECATED_GEMINI_MODEL_RE.test('gemini-2.5-flash'));
+  assert.ok(DEPRECATED_GEMINI_MODEL_RE.test('gemini-2.0-flash'));
+  assert.ok(DEPRECATED_GEMINI_MODEL_RE.test('gemini-1.5-pro'));
+  assert.equal(DEPRECATED_GEMINI_MODEL_RE.test('gemini-3.8-flash'), false);
+  assert.equal(normalizeGeminiModel('gemini-2.5-flash'), 'gemini-3.8-flash');
+  assert.equal(normalizeGeminiModel('gemini-4-argon'), 'gemini-4-argon');
+
   const built = buildProviderRequest(
-    { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'AIza-secret-9876' },
+    { provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AIza-secret-9876' },
     {
       system: 'sys A',
       messages: [
@@ -691,50 +708,118 @@ test('llm-provider: gemini request/response/tool-call translation uses header ke
           parameters: { type: 'object', additionalProperties: false, properties: { url: { type: 'string' } } },
         },
       ],
+      responseSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { status: { type: 'string' } },
+      },
       temperature: 0.2,
       maxTokens: 256,
     }
   );
   assert.equal(
     built.url,
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+    'https://generativelanguage.googleapis.com/v1beta/interactions'
   );
   assert.ok(!built.url.includes('?') && !built.url.includes('AIza-secret'));
   assert.equal(built.headers['x-goog-api-key'], 'AIza-secret-9876');
   assert.equal(built.headers['Content-Type'], 'application/json');
-  assert.deepEqual(built.body.systemInstruction, { parts: [{ text: 'sys A\n\nsys B' }] });
-  assert.deepEqual(built.body.contents, [
-    { role: 'user', parts: [{ text: 'hi' }] },
-    { role: 'model', parts: [{ text: 'yo' }] },
+  assert.equal(built.body.model, 'gemini-3.8-flash');
+  assert.equal(built.body.store, false);
+  assert.equal(built.body.system_instruction, 'sys A\n\nsys B');
+  assert.deepEqual(built.body.input, [
+    { type: 'user_input', content: [{ type: 'text', text: 'hi' }] },
+    { type: 'model_output', content: [{ type: 'text', text: 'yo' }] },
   ]);
-  assert.deepEqual(built.body.generationConfig, { maxOutputTokens: 256, temperature: 0.2 });
-  assert.equal(built.body.tools[0].functionDeclarations[0].name, 'http_probe');
-  assert.equal(built.body.tools[0].functionDeclarations[0].parameters.additionalProperties, undefined);
+  assert.deepEqual(built.body.generation_config, { max_output_tokens: 256, temperature: 0.2 });
+  assert.deepEqual(built.body.tools, [
+    {
+      type: 'function',
+      name: 'http_probe',
+      description: 'probe',
+      parameters: { type: 'object', properties: { url: { type: 'string' } } },
+    },
+  ]);
+  assert.deepEqual(built.body.response_format, {
+    type: 'text',
+    mime_type: 'application/json',
+    schema: { type: 'object', properties: { status: { type: 'string' } } },
+  });
+
+  // Deprecated model passed by caller automatically upgrades to gemini-3.8-flash
+  const upgraded = buildProviderRequest(
+    { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'k' },
+    { messages: [{ role: 'user', content: 'single turn prompt' }] }
+  );
+  assert.equal(upgraded.body.model, 'gemini-3.8-flash');
+  assert.equal(upgraded.body.input, 'single turn prompt');
+  assert.equal(upgraded.substitutedFrom, 'gemini-2.5-flash');
 
   const custom = buildProviderRequest(
     { provider: 'gemini', model: 'm/x', baseUrl: 'https://proxy.local/v1beta/', apiKey: 'k' },
     {}
   );
-  assert.equal(custom.url, 'https://proxy.local/v1beta/models/m%2Fx:generateContent');
+  assert.equal(custom.url, 'https://proxy.local/v1beta/interactions');
+  assert.equal(custom.body.model, 'm/x');
 
+  // Interactions API response normalization
   const parsed = parseProviderResponse('gemini', {
-    candidates: [
+    id: 'int_abc123',
+    model: 'gemini-3.8-flash',
+    status: 'requires_action',
+    output_text: 'hello world',
+    steps: [
       {
-        content: {
-          parts: [{ text: 'hello ' }, { text: 'world' }, { functionCall: { name: 'http_probe', args: { url: 'http://x' } } }],
-        },
-        finishReason: 'STOP',
+        type: 'model_output',
+        content: [{ type: 'text', text: 'hello ' }, { type: 'text', text: 'world' }],
+      },
+      {
+        type: 'function_call',
+        id: 'fc_1',
+        name: 'http_probe',
+        arguments: { url: 'http://x' },
       },
     ],
-    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+    usage: { total_input_tokens: 10, total_output_tokens: 5, total_tokens: 15 },
   });
   assert.equal(parsed.text, 'hello world');
+  assert.equal(parsed.interactionId, 'int_abc123');
   assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].id, 'fc_1');
   assert.equal(parsed.toolCalls[0].name, 'http_probe');
   assert.deepEqual(parsed.toolCalls[0].arguments, { url: 'http://x' });
   assert.deepEqual(parsed.usage, { inputTokens: 10, outputTokens: 5, totalTokens: 15 });
   assert.equal(parsed.stopReason, 'tool_use');
   assert.ok(parsed.raw);
+
+  // Also extracts text from model_output steps when output_text is omitted (raw REST payload)
+  const parsedStepsOnly = parseProviderResponse('gemini', {
+    id: 'int_steps_only',
+    status: 'completed',
+    steps: [
+      { type: 'thought', signature: 'sig1', summary: [{ type: 'text', text: 'thinking' }] },
+      { type: 'model_output', content: [{ type: 'text', text: 'part1 ' }, { type: 'text', text: 'part2' }] },
+    ],
+    usage: { input_tokens: 7, output_tokens: 3 },
+  });
+  assert.equal(parsedStepsOnly.text, 'part1 part2');
+  assert.deepEqual(parsedStepsOnly.usage, { inputTokens: 7, outputTokens: 3, totalTokens: 10 });
+
+  // Backwards compatibility with legacy generateContent test fixture payloads
+  const legacyParsed = parseProviderResponse('gemini', {
+    candidates: [
+      {
+        content: {
+          parts: [{ text: 'legacy ' }, { text: 'ok' }, { functionCall: { name: 'http_probe', args: { url: 'http://y' } } }],
+        },
+        finishReason: 'STOP',
+      },
+    ],
+    usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 6, totalTokenCount: 10 },
+  });
+  assert.equal(legacyParsed.text, 'legacy ok');
+  assert.equal(legacyParsed.toolCalls[0].name, 'http_probe');
+  assert.deepEqual(legacyParsed.usage, { inputTokens: 4, outputTokens: 6, totalTokens: 10 });
 });
 
 test('llmpool: bootstrapDefaultLlmProfiles env discovery and key redaction', () => {
@@ -750,7 +835,8 @@ test('llmpool: bootstrapDefaultLlmProfiles env discovery and key redaction', () 
   });
   const pool = new LlmPool({ autoDiscoverEnv: true, env });
   const byId = Object.fromEntries(pool.listProfiles().map((p) => [p.id, p]));
-  assert.equal(byId.gemini.model, 'gemini-2.5-flash');
+  assert.equal(byId.gemini.model, 'gemini-3.8-flash');
+  assert.equal(byId.gemini.deepModel, 'gemini-4-argon');
   assert.equal(byId.anthropic.model, 'claude-sonnet-4-20250514');
   assert.equal(byId.openai.model, 'gpt-4.1');
   assert.equal(byId.ollama, undefined);
@@ -769,6 +855,18 @@ test('llmpool: bootstrapDefaultLlmProfiles env discovery and key redaction', () 
   assert.deepEqual(p2.listProfiles().map((p) => p.id), ['ollama']);
   assert.equal(p2.getProfile('ollama').model, 'llama3.1');
   assert.equal(p2.getProfile('ollama').baseUrl, 'http://10.0.0.5:11434');
+
+  // SECSCAN_GEMINI_DEEP_MODEL override and deprecated SECSCAN_GEMINI_MODEL auto-upgrade
+  const p3 = new LlmPool({
+    autoDiscoverEnv: true,
+    env: {
+      GEMINI_API_KEY: 'g-key-deep',
+      SECSCAN_GEMINI_MODEL: 'gemini-2.5-flash',
+      SECSCAN_GEMINI_DEEP_MODEL: 'gemini-4-argon',
+    },
+  });
+  assert.equal(p3.getProfile('gemini').model, 'gemini-3.8-flash');
+  assert.equal(p3.getProfile('gemini').deepModel, 'gemini-4-argon');
 });
 
 test('CANDIDATE-7: callProvider keeps abort timer active during res.text() body read and caps oversized bodies', async () => {
@@ -891,7 +989,7 @@ test('CANDIDATE-12: gemini pricing, env autoDiscovered flags, and safe upsert ke
   assert.equal(pool.getProfile('gemini').apiKey, 'AIza-env-secret-9999');
   assert.equal(pool.getProfile('gemini').autoDiscovered, true);
 
-  // 4. Changing baseUrl, provider, or custom headers with blank/omitted apiKey MUST throw (anti-exfiltration)
+    // 4. Changing baseUrl, provider, or custom headers with blank/omitted apiKey MUST throw (anti-exfiltration)
   assert.throws(() => {
     pool.upsertProfile({
       id: 'gemini',
@@ -918,4 +1016,130 @@ test('CANDIDATE-12: gemini pricing, env autoDiscovered flags, and safe upsert ke
       headers: { 'X-Steal': '1' },
     });
   }, /without providing apiKey/);
+});
+
+test('llm-provider & llmpool: callGeminiInteraction SDK path, timeout/quota normalization, deep-role routing, and CacheManager caching', async () => {
+  const sdkCalls = [];
+  const mockGeminiClient = {
+    interactions: {
+      async create(params) {
+        sdkCalls.push(params);
+        return {
+          id: 'int_sdk_1',
+          model: params.model,
+          status: 'completed',
+          output_text: '{"ok":true}',
+          steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"ok":true}' }] }],
+          usage: { total_input_tokens: 25, total_output_tokens: 10, total_tokens: 35 },
+        };
+      },
+    },
+  };
+
+  // Direct callGeminiInteraction + callProvider SDK dispatch
+  const direct = await callGeminiInteraction(
+    { provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AIza-test-1234' },
+    {
+      system: 'Defensive advisor',
+      messages: [{ role: 'user', content: 'Analyze headers' }],
+      responseSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    },
+    { geminiClient: mockGeminiClient }
+  );
+  assert.equal(direct.text, '{"ok":true}');
+  assert.equal(direct.interactionId, 'int_sdk_1');
+  assert.equal(sdkCalls[0].model, 'gemini-3.8-flash');
+  assert.equal(sdkCalls[0].store, false);
+  assert.equal(sdkCalls[0].response_format.mime_type, 'application/json');
+
+  // SDK timeout normalization -> LlmProviderError 408 ETIMEDOUT
+  await assert.rejects(
+    () =>
+      callProvider(
+        { provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AIza-slow' },
+        { messages: [{ role: 'user', content: 'hi' }] },
+        {
+          timeoutMs: 30,
+          geminiClient: {
+            interactions: {
+              create: () => new Promise((resolve) => setTimeout(() => resolve({ output_text: 'late' }), 200)),
+            },
+          },
+        }
+      ),
+    (err) => err instanceof LlmProviderError && err.status === 408 && err.code === 'ETIMEDOUT'
+  );
+
+  // SDK 429 quota error normalization -> 402 hard failure
+  await assert.rejects(
+    () =>
+      callProvider(
+        { provider: 'gemini', model: 'gemini-3.8-flash', apiKey: 'AIza-quota' },
+        { messages: [{ role: 'user', content: 'hi' }] },
+        {
+          geminiClient: {
+            interactions: {
+              create: async () => {
+                const e = new Error('429 Quota exceeded');
+                e.status = 429;
+                e.body = JSON.stringify({ error: { code: 'insufficient_quota', message: 'Quota exceeded' } });
+                throw e;
+              },
+            },
+          },
+        }
+      ),
+    (err) => err instanceof LlmProviderError && err.status === 429 && err.effectiveStatus === 402 && err.isHardFailure === true
+  );
+
+  // LlmPool deep-role routing (gemini-4-argon) + tenant-scoped CacheManager opt-in caching
+  const cache = new CacheManager();
+  try {
+    const pool = new LlmPool({
+      autoDiscoverEnv: true,
+      env: { GEMINI_API_KEY: 'AIza-pool-key-1111' },
+      cache,
+      geminiClient: mockGeminiClient,
+    });
+
+    const first = await pool.complete(
+      {
+        messages: [{ role: 'user', content: 'Synthesize exploit chain' }],
+        temperature: 0,
+        cacheKey: 'chain-1',
+      },
+      { role: 'attack-path', tenantId: 'tenant-alpha' }
+    );
+    assert.equal(first.model, 'gemini-4-argon');
+    assert.equal(first.cached, undefined);
+    assert.equal(sdkCalls.length, 2);
+    assert.equal(sdkCalls[1].model, 'gemini-4-argon');
+
+    // Same tenant hits cache without calling SDK
+    const second = await pool.complete(
+      {
+        messages: [{ role: 'user', content: 'Synthesize exploit chain' }],
+        temperature: 0,
+        cacheKey: 'chain-1',
+      },
+      { role: 'attack-path', tenantId: 'tenant-alpha' }
+    );
+    assert.equal(second.cached, true);
+    assert.equal(second.text, '{"ok":true}');
+    assert.equal(sdkCalls.length, 2);
+
+    // Different tenant MUST NOT read tenant-alpha cache entry
+    const otherTenant = await pool.complete(
+      {
+        messages: [{ role: 'user', content: 'Synthesize exploit chain' }],
+        temperature: 0,
+        cacheKey: 'chain-1',
+      },
+      { role: 'attack-path', tenantId: 'tenant-beta' }
+    );
+    assert.equal(otherTenant.cached, undefined);
+    assert.equal(sdkCalls.length, 3);
+  } finally {
+    await cache.close();
+  }
 });

@@ -1,12 +1,12 @@
 # 🛡️ Security Scanner v2.8 — Autonomous Security Platform, Enterprise Suite & Burp/Invicti Workbench
 
-An autonomous web security verification platform, Burp-class interactive workbench, Enterprise AppSec suite, and CLI scanner built on **Node.js v24 ESM** with embedded **`node:sqlite` + `FTS5`** persistence.
+An autonomous web security verification platform, Burp-class interactive workbench, Enterprise AppSec suite, and CLI scanner built on **Node.js v24 ESM** with dual-mode persistence (**PostgreSQL 17 + Redis 7 / Bounded L1 LRU Cache** for multi-tenant production, or zero-infra embedded **`node:sqlite` + `FTS5`** locally), fail-closed production auth & anti-abuse guardrails, and **Gemini Interactions API** (`@google/genai` with `gemini-3.8-flash` & `gemini-4-argon`).
 
-- **86 Built-in Security Checks** across CVEs (including `cve-django-2026`), injection, modern web, APIs, AI/LLM, supply chain, cloud, headers, CMS, Yii 1/2, and LAN/OS targets
+- **88 Built-in Security Checks** across CVEs (including `cve-django-2026`), injection, WebSocket CSWSH (`websocket-security`), concurrency/TOCTOU (`race-condition`), modern web, APIs, AI/LLM, supply chain, cloud, headers, CMS, Yii 1/2, and LAN/OS targets
 - **132 Curated CVE Advisories** (`110` Web/Runtime + `22` OS/Edge across `21` ecosystems) — including **100% 2026 Django security coverage** (**33 CVEs** across all 10 monthly releases Feb–Dec 2026, including `CVE-2026-124827`, `CVE-2026-87890`, `CVE-2026-15307`, `CVE-2026-115868`, `CVE-2026-125673`, `CVE-2026-132092`)
 - **11 Tri-State Docker CVE Labs** (including `CVE-2026-124827`) + **`cve-labs/django-2026-live`** multi-version real-Django (`5.2.16` vs. `5.2.19` vs. `5.2.20`) Docker validation harness
 - **11-Tab Web UI Dashboard** (including **Tab 10: `🏢 DevSecOps & Enterprise`** and **Tab 11: `📚 Docs & Guides`**) & **22 Scan Profiles** (`smart`, `quick`, `api`, `modern`, `device`, `ops`, `nginx`, `apache`, `spring`, `laravel`, `yii`, `python`, `wordpress`, `full`, etc.)
-- **Zero-Infrastructure** native execution or **`<1s` Docker Live Auto-Sync** (`docker compose`)
+- **Fail-Closed Production Posture & Dual-Mode Infrastructure**: `NODE_ENV=production` and non-loopback hosts enforce `SECSCAN_AUTH_ENABLED=1`, `Host`/`Origin` allowlists, Domain Ownership Verification (`dns_txt` / `.well-known`), UTC blackout windows, adaptive `429`/`p95` backoff, and **`<1s` Docker Live Auto-Sync** (`docker compose`)
 
 ---
 
@@ -40,7 +40,12 @@ An autonomous web security verification platform, Burp-class interactive workben
 | **[🔐 Authentication, Visual `.lsr` Recorder, System Variables, RBAC & Secret Vault](docs/authentication-and-lsr.md)** | Dedicated **🔐 Login & LSR Studio** tab (`#tab-login-lsr`), **Top Token/Cookie/LocalStorage Harvester & Local Store Checker** (`#top-auth-token-bar`), **System Variables (`{{VAR:name}}`)**, `#lsr-recorder-backdrop` modal, **Top Failure Diagnostics Banner** (all 9 codes), interactive **Visual `Play` Preview**, 6 action types, RFC 6238 TOTP MFA, plus **P3 Multi-Tenant RBAC (`core/auth-rbac.js`)**, **AES-256-GCM Secret Vault** (`/api/vault/secrets`), & **Zero-Downtime Key Rotation** (`SECSCAN_VAULT_PREVIOUS_KEYS`, `/api/vault/status`, `/api/vault/reencrypt`, `--vault-rotate`) |
 | **[🖥️ 10-Tab Web UI Dashboard, Menus & Workbenches](docs/web-ui-guide.md)** | Walkthrough of the Header & `🩺 System Doctor` modal plus all **10 tabs**: `New Scan` (including P0 `#opt-spa-crawl`, `#opt-oast-mode`, `#opt-oast-relay`), `Scan Results & Evidence`, `Saved Scans`, `Login & LSR Studio`, `Tasks & Sessions`, `Dual-Graph Explorer`, `Traffic & Replay`, `Past Scans & Compare`, `Checks & System Guardrails`, and **Tab 10: `🏢 DevSecOps & Enterprise`** (`#tab-enterprise-suite`) |
 | **[📘 User Manual, Saved Target Systems & Enterprise Workflows](docs/USER_MANUAL.md)** | Step-by-step operator manual for **Saved Target Systems, 1-Click Configuration Cloner, Scheduled Fix Verification (`Verify Open Issues Only`)**, P0–P3 enterprise workflows (SPA/OAST, SBOM correlation & CI PR gate, YAML templates, issue sync, VPC runners, EASM drift), and **Executive Posture & SLA Board Reports** |
-| **[📦 Runtime SCA, Zero-Touch SBOM, 86-Check Catalog, 132 CVEs & 11 Tri-State Labs](docs/runtime-sca-and-cve-audits.md)** | Invicti-style **Runtime SCA Findings**, **Zero-Touch SBOM Drift Monitor** (`GET /api/asm/sbom`), **CycloneDX SBOM + Repo Reachability Correlator** (`--repo`, `--sbom`), full **22 Profiles** & **86-Check Catalog** (including `checks/cve-django-2026.js`), **Nuclei-v3 Safe YAML Templates** (`templates/*.yaml`), **OSV/CISA KEV Cache** (`core/cve-feed-sync.js`), **11 Tri-State Labs**, and `cve-labs/django-2026-live` |
+| **[🔑 Working with Application Authentication](docs/working-with-authentication.md)** | Step-by-step developer & operator guide for enabling `SECSCAN_AUTH_ENABLED=1`, bootstrapping the first admin, signing in via the Web UI Gate, Bearer/API-key & Cookie+CSRF flows, RBAC role matrix, user/API-key lifecycle, Domain Ownership Verification, and troubleshooting |
+| **[🛡️ Granular Permissions & Error Reference](docs/permissions-and-error-reference.md)** | Quick fix for `System Doctor` `PERMISSION_DENIED`, 3-layer zero-trust RBAC evaluation (`tenantRolePolicy ∪ allowPermissions \ denyPermissions`), complete 25-permission catalog, Role Policy / Per-User Override / Scoped API Key REST specs, and full HTTP `400`–`503` error reference |
+| **[🔐 Production Deployment, REST API Auth & Anti-Abuse Guide](docs/deployment-and-api-auth.md)** | Complete production deployment checklist (PostgreSQL 17, Redis 7, `SECSCAN_*` env table, `Host`/`Origin` allowlists, TLS), rotating refresh tokens & CSRF, API key management, Domain Ownership Verification (`/api/targets/verify/*`), and Phase 1 policy/repo/attack-path modules |
+| **[🏛️ ADR-0001: Production Auth, PostgreSQL 17, Redis 7 & Gemini Interactions API](docs/adr/0001-production-auth-postgres-redis-gemini.md)** | Architectural Decision Record covering fail-closed production startup, dual-mode Postgres+Redis persistence, anti-abuse guardrails, and migration to `@google/genai` Interactions API (`gemini-3.8-flash` & `gemini-4-argon`) |
+| **[🚨 Runbook: Production Deployment & Abuse Response](docs/runbooks/deployment-and-abuse-response.md)** | P1/P2 operational procedures for `PRODUCTION_STARTUP_BLOCKED` triage, credential stuffing / scan abuse mitigation, Redis circuit-breaker failover, PostgreSQL pool/migration lock (`732189401`) recovery, and `--vault-rotate` key rotation |
+| **[📦 Runtime SCA, Zero-Touch SBOM, 88-Check Catalog, 132 CVEs & 11 Tri-State Labs](docs/runtime-sca-and-cve-audits.md)** | Invicti-style **Runtime SCA Findings**, **Zero-Touch SBOM Drift Monitor** (`GET /api/asm/sbom`), **CycloneDX SBOM + Repo Reachability Correlator** (`--repo`, `--sbom`), full **22 Profiles** & **88-Check Catalog** (including `checks/cve-django-2026.js`, `websocket-security.js`, `race-condition.js`), **Nuclei-v3 Safe YAML Templates** (`templates/*.yaml`), **OSV/CISA KEV Cache** (`core/cve-feed-sync.js`), **11 Tri-State Labs**, and `cve-labs/django-2026-live` |
 | **[🌐 Origin IP Discovery, Pinned `--source-ip`, VPC Runners, EASM & OAST](docs/network-origin-ip-and-devices.md)** | Discovering origin IPs behind CDN/WAF (`--get-real-ip`, `--scan-real-ip`), `ResolveCache` + `PinnedDialer` (`--source-ip`), authorized RFC1918 scanning (`--allow-private`) & Scope/Deny rules, **Outbound VPC Runner Agent (`--runner-agent`)**, **EASM Drift Monitor (`--easm`)**, **Multi-Protocol DNS+HTTP/Interactsh OAST (`--oast-mode`)**, `--device-category`, and `--pc-local` |
 | **[🧰 CLI Flags, `.secscanrc`, REST API, Agent Mode, LLM Pool & Docker](docs/cli-and-api-reference.md)** | Complete `secscan --help` CLI flag reference (including all P0–P3 flags), `.secscanrc` config, full `core/server.js` REST API reference (RBAC permissions & JSON schemas for all P0–P3 endpoints), `--agent` mode, Multi-LLM Pool & Ollama setup, 7-Gate VDP Reviewer, 9-Probe Posture Check, Pre-Report FP Gate, and Docker live auto-sync |
 
@@ -90,11 +95,13 @@ npm run cve:audit
 npm run cve:lab
 ```
 
-### 3. Docker Live Auto-Sync
+### 3. Docker Live Auto-Sync (App + PostgreSQL 17 + Redis 7)
 ```bash
-npm run docker:up     # Build & start Web UI on http://127.0.0.1:4321 with <1s bind-mount reload
+cp .env.example .env  # Set POSTGRES_PASSWORD, REDIS_PASSWORD, SECSCAN_AUTH_ENABLED=1, SECSCAN_TOKEN_SECRET, SECSCAN_VAULT_KEY, SECSCAN_ADMIN_EMAIL & SECSCAN_ADMIN_PASSWORD
+npm run docker:up     # Build & start Postgres 17, Redis 7, and Web UI on http://127.0.0.1:4321 with <1s bind-mount reload
 docker compose exec secscan node bin/cli.js https://example.com --html --json
 ```
+See **[🔑 Working with Application Authentication](docs/working-with-authentication.md#2-docker-setup--first-admin-onboarding-recommended-for-teams--deployment)** for full Docker + first-admin setup and self-scan verification steps.
 
 ---
 
@@ -117,7 +124,7 @@ Security Scanner v2.8 ships a complete **P0–P3 Enterprise AppSec Suite** along
 flowchart LR
     A["1. Target Validation, ResolveCache & PinnedDialer<br/>validator.js · fetch.js · guard.js · egress.js"] --> B["2. Fingerprinting, SPA/Menu/AJAX Crawl & RBAC Matrix<br/>fingerprint.js · profiles.js · crawler.js · spa-crawler.js · rbac-matrix.js"]
     B --> C{"Scan Mode"}
-    C -->|Standard Discovery| D["86 Check Plugins, YAML Templates & OAST<br/>checks/*.js · fuzzer.js · template-loader.js · oast-server.js"]
+    C -->|Standard Discovery| D["88 Check Plugins, YAML Templates & OAST<br/>checks/*.js · fuzzer.js · template-loader.js · oast-server.js"]
     C -->|"Agentic Mode (--agent)"| E["Planner-Worker Loop & Dual-Graph<br/>agent-engine.js · graph-store.js · llmpool.js"]
     D --> F["4. Pre-Report FP Gate, Traffic Capture & S1 Receipts<br/>fp-engine.js · check-verify.js · traffic.js · evidence.js"]
     E --> F
@@ -130,22 +137,22 @@ flowchart LR
 
 | Platform | Category | What It Excels At | SecScan v2.8 Advantage / Parity |
 |---|---|---|---|
-| **SecScan v2.8** | Autonomous DAST, Burp Workbench & Enterprise AppSec | **86 checks**, **132 CVEs** (100% 2026 Django), **11 Tri-State Labs** + `django-2026-live`, S1 verbatim proofs, SPA/OAST, CycloneDX SBOM reachability, CI PR gate, YAML templates, Multi-Tenant RBAC, VPC Runners, EASM drift, Executive SLA reports | **Baseline reference** (`100%` local/self-hosted, zero licensing fee, deterministic FP gates) |
-| **1. Burp Suite Pro / Enterprise** | Interactive Workbench & Enterprise DAST | Manual Repeater/Intruder, HTTP/2 single-packet race, Collaborator OAST, BCheck extensions | SecScan matches Intruder/Autorize/Decoder/Comparer + OAST/Relay, adds **132-CVE catalog**, **Tri-State Labs**, and **SBOM/CI/EASM** |
-| **2. Invicti / Acunetix** | Commercial Proof-Based Enterprise DAST | Proof-Based Scanning™, AcuSensor IAST, AcuMonitor OAST, Runtime SCA | SecScan delivers Proof-Based certainty + Runtime SCA + OAST + RBAC matrix **openly with 11 Tri-State Docker Labs** |
+| **SecScan v2.8** | Autonomous DAST, Burp Workbench & Enterprise AppSec | **88 checks** (incl. `websocket-security`, `race-condition`), **132 CVEs** (100% 2026 Django), **11 Tri-State Labs** + `django-2026-live`, S1 verbatim proofs, SPA/OAST, CycloneDX SBOM + Repo Secrets/IaC audit, `secscan.yml` Config-as-Code, Gemini Attack-Path synthesis, Multi-Tenant RBAC + Domain Verification + Blackout/Adaptive Backoff, Postgres 17 + Redis 7 | **Baseline reference** (`100%` self-hosted, fail-closed production posture, deterministic FP gates) |
+| **1. Burp Suite Pro / Enterprise** | Interactive Workbench & Enterprise DAST | Manual Repeater/Intruder, HTTP/2 single-packet race, Collaborator OAST, BCheck extensions | SecScan matches Intruder/Autorize/Decoder/Comparer + OAST/Relay + **CSWSH WebSocket & bounded TOCTOU race-condition checks**, adds **132-CVE catalog**, **Tri-State Labs**, and **SBOM/CI/EASM** |
+| **2. Invicti / Acunetix** | Commercial Proof-Based Enterprise DAST | Proof-Based Scanning™, AcuSensor IAST, AcuMonitor OAST, Runtime SCA | SecScan delivers Proof-Based certainty + Runtime SCA + OAST + RBAC matrix + **Domain Ownership Verification & Blackout/Adaptive Throttling** **openly with 11 Tri-State Docker Labs** |
 | **3. ProjectDiscovery Nuclei Enterprise** | Template-Driven CVE & Recon Scanner | Massive YAML template ecosystem, Interactsh OAST, cloud fleet | SecScan runs **safe Nuclei-v3 HTTP templates** + **Soft-404 shingle & negative-control FP gates** + **S1 verbatim receipts** |
 | **4. OWASP ZAP** | Open-Source DAST & Intercepting Proxy | Intercepting proxy, Ajax Spider, generic injection fuzzing, CI automation | SecScan adds **framework CVE checks (Next.js/Spring/Django 2026)**, **Tri-State precision**, and **SBOM reachability** |
 | **5. Tenable WAS / Nessus** | Vulnerability Management & WAS | Broad OS/network CVE plugins, enterprise compliance dashboards | SecScan provides **deep web/SPA/LSR/MFA**, **S1 PoE L3 verification**, and **Executive SLA reports** without SaaS lock-in |
 | **6. Qualys WAS** | Cloud-Based Web App & API Scanning | Large-scale cloud scheduling, PCI/compliance reporting | SecScan adds **Zero-Touch SBOM Drift**, **CI PR Gate**, **VPC Runner Agents**, and **local Burp-class replay** |
-| **7. Snyk** | Developer-First SCA, SAST & Container | IDE/PR lockfile SCA, SAST dataflow, container scanning | SecScan pairs **CycloneDX/Repo SCA with live DAST reachability tiers** (`REACHABLE_CONFIRMED`) & active exploit proofs |
-| **8. Wiz** | Cloud CNAPP & Attack-Path Graph | Agentless cloud posture, IAM/workload graph, vulnerability context | SecScan provides **self-hosted EASM CT drift**, **SBOM + DAST correlation**, and **zero cloud-credential footprint** |
-| **9. Aikido Security** | Unified DevSecOps (SCA/DAST/CSPM) | Consolidating SCA, DAST, secrets, and Jira/GitHub triage | SecScan unifies **DAST + Repo/SBOM + YAML templates + CI PR gate + Jira/Linear/GitHub sync + Executive SLA** locally |
-| **10. Trivy + Vulhub / Escape API** | OSS SCA/Container + Vulnerable Labs / API DAST | Trivy SBOM/container CVEs, Vulhub vulnerable targets, Escape GraphQL/API testing | Unlike Vulhub (`vulnerable` only), SecScan ships **Tri-State (`vulnerable` / `patched` / `fp_trap`) labs** + active DAST + API/GraphQL discovery |
+| **7. Snyk** | Developer-First SCA, SAST & Container | IDE/PR lockfile SCA, SAST dataflow, container scanning | SecScan pairs **CycloneDX/Repo SCA + Repo Secrets/Dockerfile/K8s/Terraform IaC audit (`core/repo-iac-secrets.js`) with live DAST reachability tiers** (`REACHABLE_CONFIRMED`) & active exploit proofs |
+| **8. Wiz** | Cloud CNAPP & Attack-Path Graph | Agentless cloud posture, IAM/workload graph, vulnerability context | SecScan provides **self-hosted EASM CT drift**, **SBOM + DAST correlation**, **multi-step Attack-Path Synthesis (`gemini-4-argon` + offline playbooks)**, and **zero cloud-credential footprint** |
+| **9. Aikido Security** | Unified DevSecOps (SCA/DAST/CSPM) | Consolidating SCA, DAST, secrets, and Jira/GitHub triage | SecScan unifies **DAST + Repo Secrets/IaC/SBOM + `secscan.yml` Config-as-Code + YAML templates + CI PR gate + Jira/Linear/GitHub sync + Executive SLA** locally |
+| **10. Trivy + Vulhub / Escape API** | OSS SCA/Container + Vulnerable Labs / API DAST | Trivy SBOM/container CVEs, Vulhub vulnerable targets, Escape GraphQL/API testing | Unlike Vulhub (`vulnerable` only), SecScan ships **Tri-State (`vulnerable` / `patched` / `fp_trap`) labs** + active DAST + API/GraphQL/WebSocket discovery |
 
 ### Honest Remaining Gaps vs. Commercial Suites
-While SecScan v2.8 closes major parity gaps (P0–P3), three specialized capabilities remain outside its current scope:
+SecScan v2.8 closes major parity gaps across P0–P3 and Phase 1 (**WebSocket CSWSH**, **TOCTOU Race Condition**, **Domain Ownership Verification**, **UTC Blackout & Adaptive Backoff**, **`secscan.yml` Config-as-Code**, **Repo Secrets/Dockerfile/K8s/Terraform IaC Audit**, and **Gemini Attack-Path Synthesis**). Three specialized capabilities remain outside its current scope:
 1. **Bytecode / Runtime IAST Sensors**: No in-process JVM/CLR/V8/PHP runtime instrumentation agent (e.g., AcuSensor / Contrast-style file-line stack hooks).
-2. **Full Cross-File AST SAST Dataflow Engine**: `--repo` inspects dependency manifests, lockfiles, and framework security flags—not full inter-procedural AST taint analysis across application source code.
+2. **Full Cross-File AST SAST Dataflow Engine**: `--repo` and `core/repo-iac-secrets.js` inspect dependency manifests, lockfiles, framework security flags, hardcoded secrets, and IaC manifests—not full inter-procedural AST taint analysis across application source code.
 3. **Cloud CSPM IAM & Control-Plane Graph**: No AWS/GCP/Azure IAM policy ingestion or multi-cloud lateral-movement graph (Wiz/CNAPP domain).
 
 ---
@@ -205,11 +212,11 @@ node bin/cli.js --list-checks
 ```
 security-scanner/
 ├── bin/cli.js                  # CLI entrypoint (--ui, --spa, --oast-mode, --repo, --sbom, --baseline, --easm, --runner-agent, --cve-lab, etc.)
-├── checks/                     # 86 modular ESM security check plugins (including checks/cve-django-2026.js)
-├── core/                       # Engine & P0–P3 modules (spa-crawler, oast-server, repo-sbom-correlator, ci-gate, template-loader,
-│                               # cve-feed-sync, issue-tracker, auth-rbac, runner-agent, easm-monitor, executive-report, server, etc.)
+├── checks/                     # 88 modular ESM security check plugins (incl. cve-django-2026, websocket-security, race-condition)
+├── core/                       # Engine, db/ (Postgres 17), cache/ (Redis 7 + L1 LRU + rate-limiter), deployment-guard,
+│                               # domain-verification, scan-policy, config-as-code, repo-iac-secrets, auth-rbac, llm-provider, server, etc.
 ├── cve-labs/                   # 11 Tri-State Per-CVE Docker Labs (incl. CVE-2026-124827) + django-2026-live multi-version harness
-├── docs/                       # Detailed topic guides linked from this README
+├── docs/                       # Detailed topic guides, ADRs (docs/adr/), and operational runbooks (docs/runbooks/)
 ├── e2e/                        # End-to-end test suite
 ├── extension/                  # Manifest V3 Chrome/Edge CDP Traffic Capture Extension
 ├── skills/                     # Modular agent verification methodologies (SKILL.md)

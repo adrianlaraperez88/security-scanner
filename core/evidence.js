@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import {
   gunzipSync,
@@ -8,8 +9,9 @@ import {
   inflateRawSync,
   brotliDecompressSync
 } from 'node:zlib';
-import { validateTargetUrl, resolveAndValidateTarget } from './validator.js';
+import { validateTargetUrl, resolveAndValidateTarget, canonicalizeIpAddress } from './validator.js';
 import { TargetPinStore, evaluateAssetGate } from './guard.js';
+import { dialPinnedSourceIpRequest } from './fetch.js';
 import { isValidSha256, stripHopByHopHeaders } from './traffic.js';
 import {
   redactOastCallbackSignaturesInText,
@@ -1081,12 +1083,16 @@ export class EvidenceStore {
       })
       .filter(Boolean);
 
+    const sanitizedInputQuotes = Array.isArray(evidenceQuotes)
+      ? evidenceQuotes.map(q => redactOastCallbackSignaturesInText(String(q ?? '')))
+      : [];
+
     const quotesToVerify =
-      Array.isArray(evidenceQuotes) && evidenceQuotes.length > 0
-        ? evidenceQuotes
+      sanitizedInputQuotes.length > 0
+        ? sanitizedInputQuotes
         : bindings.map(b => b.quote).filter(Boolean);
 
-    const assessment = assessFindingVerification(
+    const rawAssessment = assessFindingVerification(
       {
         id: findingId,
         poeLevel,
@@ -1094,6 +1100,17 @@ export class EvidenceStore {
       },
       boundSnapshots
     );
+
+    const assessment = {
+      ...rawAssessment,
+      matchedQuotes: Array.isArray(rawAssessment.matchedQuotes)
+        ? rawAssessment.matchedQuotes.map(q => redactOastCallbackSignaturesInText(String(q ?? '')))
+        : [],
+      missingQuotes: Array.isArray(rawAssessment.missingQuotes)
+        ? rawAssessment.missingQuotes.map(q => redactOastCallbackSignaturesInText(String(q ?? '')))
+        : [],
+      reason: redactOastCallbackSignaturesInText(String(rawAssessment.reason || ''))
+    };
 
     const now = new Date().toISOString();
     const existing = this.db
@@ -1143,6 +1160,7 @@ export class EvidenceStore {
     const reportEvidenceVersion = Number(stateRow?.report_evidence_version ?? 0);
     const reportStale = evidenceVersion > reportEvidenceVersion;
 
+    const safeVerificationNote = redactOastCallbackSignaturesInText(String(stateRow?.verification_note || ''));
     const state = {
       findingId,
       finding_id: findingId,
@@ -1152,8 +1170,8 @@ export class EvidenceStore {
       report_evidence_version: reportEvidenceVersion,
       verificationStatus: stateRow?.verification_status || 'unverified',
       verification_status: stateRow?.verification_status || 'unverified',
-      verificationNote: stateRow?.verification_note || '',
-      verification_note: stateRow?.verification_note || '',
+      verificationNote: safeVerificationNote,
+      verification_note: safeVerificationNote,
       poeLevel: Number(stateRow?.poe_level ?? 0),
       poe_level: Number(stateRow?.poe_level ?? 0),
       reportStale,
@@ -1183,8 +1201,8 @@ export class EvidenceStore {
         snapshotId: b.snapshot_id,
         snapshot_id: b.snapshot_id,
         role: b.role,
-        quote: b.quote,
-        note: b.note,
+        quote: redactOastCallbackSignaturesInText(String(b.quote || '')),
+        note: redactOastCallbackSignaturesInText(String(b.note || '')),
         evidenceVersion: Number(b.evidence_version),
         evidence_version: Number(b.evidence_version),
         createdAt: b.created_at,
@@ -1202,10 +1220,14 @@ export class EvidenceStore {
     const retests = retestRows.map(r => {
       let matchedQuotes = [];
       try {
-        matchedQuotes = JSON.parse(r.matched_quotes_json || '[]');
+        const parsedQuotes = JSON.parse(r.matched_quotes_json || '[]');
+        matchedQuotes = Array.isArray(parsedQuotes)
+          ? parsedQuotes.map(q => redactOastCallbackSignaturesInText(String(q ?? '')))
+          : [];
       } catch {
         matchedQuotes = [];
       }
+      const safeNotes = redactOastCallbackSignaturesInText(String(r.notes || ''));
       return {
         id: r.id,
         findingId: r.finding_id,
@@ -1216,8 +1238,8 @@ export class EvidenceStore {
         statusCode: r.status_code,
         status_code: r.status_code,
         matchedQuotes,
-        matched_quotes_json: r.matched_quotes_json,
-        notes: r.notes,
+        matched_quotes_json: JSON.stringify(matchedQuotes),
+        notes: safeNotes,
         createdAt: r.created_at,
         created_at: r.created_at
       };
@@ -1247,7 +1269,8 @@ export class EvidenceStore {
   async retestFinding(
     findingId,
     {
-      fetcher = globalThis.fetch,
+      fetcher = null,
+      pinnedDialer = null,
       validateUrl = resolveAndValidateTarget,
       dnsResolver = null,
       resolver = null,
@@ -1272,16 +1295,19 @@ export class EvidenceStore {
     }
 
     const proofSnap = targetBinding.snapshot;
-    const quotesToCheck =
+    const rawQuotesToCheck =
       Array.isArray(evidenceQuotes) && evidenceQuotes.length > 0
         ? evidenceQuotes
         : bindings
             .filter(b => PROOF_ROLES.has(b.role) && b.quote)
             .map(b => b.quote);
+    const quotesToCheck = rawQuotesToCheck.map(q => redactOastCallbackSignaturesInText(String(q ?? '')));
 
     const allowPrivateFlag = Boolean(allowPrivate);
     const activeDnsResolver = dnsResolver ?? resolver ?? null;
     const activePinStore = targetPinStore || new TargetPinStore({ allowPrivate: allowPrivateFlag });
+    const hasCustomFetcher = typeof fetcher === 'function' && fetcher !== globalThis.fetch;
+    const activePinnedDialer = typeof pinnedDialer === 'function' ? pinnedDialer : dialPinnedSourceIpRequest;
 
     const evalGuard = async (input) => {
       if (!guard) return null;
@@ -1342,6 +1368,28 @@ export class EvidenceStore {
           throw new Error(`${guardPrefix}: ${postDnsGuard.reason || postDnsGuard.error || 'Target denied'}`);
         }
       }
+
+      let effectiveIps = Array.isArray(resolvedIps) ? [...resolvedIps] : [];
+      if (effectiveIps.length === 0) {
+        try {
+          const parsedHost = new URL(targetUrl).hostname.toLowerCase().replace(/\.+$/, '').replace(/^\[|\]$/g, '');
+          if (parsedHost && net.isIP(parsedHost) !== 0) {
+            const canon = canonicalizeIpAddress(parsedHost);
+            effectiveIps = [canon || parsedHost];
+          } else if (resolvedHostname || parsedHost) {
+            const pin = activePinStore.getPin(resolvedHostname || parsedHost);
+            if (Array.isArray(pin?.pinnedIps) && pin.pinnedIps.length > 0) {
+              effectiveIps = [...pin.pinnedIps];
+            }
+          }
+        } catch {}
+      }
+
+      if (!hasCustomFetcher && effectiveIps.length === 0) {
+        throw new Error(`${validatorPrefix}: Unable to resolve pinned IP addresses for "${targetUrl}"`);
+      }
+
+      return { resolvedIps: effectiveIps, hostname: resolvedHostname };
     };
 
     let newSnapshot = null;
@@ -1359,6 +1407,7 @@ export class EvidenceStore {
           {},
           {
             fetcher,
+            pinnedDialer,
             validateUrl,
             dnsResolver: activeDnsResolver,
             targetPinStore: activePinStore,
@@ -1375,7 +1424,7 @@ export class EvidenceStore {
         });
       } else {
         // Direct validated fetch when exchange is not in trafficStore
-        await checkTarget(proofSnap.url, { isRedirect: false });
+        let currentTargetMeta = await checkTarget(proofSnap.url, { isRedirect: false });
 
         const cleanedHeaders = stripHopByHopHeaders(proofSnap.reqHeaders || {});
         const hasBody =
@@ -1396,13 +1445,25 @@ export class EvidenceStore {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(new Error(`Retest request timed out after ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs);
           try {
-            res = await fetcher(currentUrl, {
-              method: proofSnap.method,
-              headers: cleanedHeaders,
-              body: hasBody ? proofSnap.reqBody : undefined,
-              redirect: 'manual',
-              signal: controller.signal
-            });
+            if (hasCustomFetcher) {
+              res = await fetcher(currentUrl, {
+                method: proofSnap.method,
+                headers: cleanedHeaders,
+                body: hasBody ? proofSnap.reqBody : undefined,
+                redirect: 'manual',
+                signal: controller.signal
+              });
+            } else {
+              res = await activePinnedDialer(currentUrl, {
+                method: proofSnap.method,
+                headers: cleanedHeaders,
+                body: hasBody ? proofSnap.reqBody : undefined,
+                signal: controller.signal,
+                timeout: effectiveTimeoutMs,
+                followRedirects: false,
+                resolvedIps: currentTargetMeta.resolvedIps
+              });
+            }
           } finally {
             clearTimeout(timer);
           }
@@ -1422,7 +1483,7 @@ export class EvidenceStore {
             } catch {
               throw new Error(`Retest redirect blocked by URL validator: Invalid redirect URL "${location}"`);
             }
-            await checkTarget(nextUrl, { isRedirect: true });
+            currentTargetMeta = await checkTarget(nextUrl, { isRedirect: true });
             currentUrl = nextUrl;
             hops += 1;
             continue;
@@ -1460,6 +1521,7 @@ export class EvidenceStore {
       }
     } catch (err) {
       if (
+        err?.isGovernanceBlock ||
         err.message.includes('blocked by URL validator') ||
         err.message.includes('blocked by guard')
       ) {
@@ -1536,9 +1598,11 @@ export class EvidenceStore {
       verdict = 'inconclusive';
     }
 
+    const safeMatchedQuotes = matchedQuotes.map(q => redactOastCallbackSignaturesInText(String(q ?? '')));
+    const safeNotes = redactOastCallbackSignaturesInText(String(notes || ''));
     const retestId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-    const matchedQuotesJson = JSON.stringify(matchedQuotes);
+    const matchedQuotesJson = JSON.stringify(safeMatchedQuotes);
 
     this.db
       .prepare(
@@ -1553,7 +1617,7 @@ export class EvidenceStore {
         verdict,
         statusCode,
         matchedQuotesJson,
-        notes,
+        safeNotes,
         createdAt
       );
 
@@ -1564,7 +1628,7 @@ export class EvidenceStore {
            SET verification_status = 'verified', verification_note = ?, updated_at = ?
            WHERE finding_id = ?`
         )
-        .run(`retest #${retestId}: ${verdict} — ${notes}`, createdAt, findingId);
+        .run(`retest #${retestId}: ${verdict} — ${safeNotes}`, createdAt, findingId);
     }
 
     return {
@@ -1576,8 +1640,8 @@ export class EvidenceStore {
       verdict,
       statusCode,
       status_code: statusCode,
-      matchedQuotes,
-      notes,
+      matchedQuotes: safeMatchedQuotes,
+      notes: safeNotes,
       createdAt,
       created_at: createdAt
     };

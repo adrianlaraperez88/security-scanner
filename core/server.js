@@ -8,7 +8,7 @@ import pLimit from 'p-limit';
 import { getScanners } from './registry.js';
 import { PRESETS, getCheckInfo, getCheckMeta, scaffoldCheck } from './catalog.js';
 import { PROFILES, DEVICE_PROFILE_ALIASES, getProfileChecks, selectScannersForStack, ACTIVE_FUZZING_CHECKS } from './profiles.js';
-import { validateTargets, validateTargetUrl, resolveAndValidateTarget, normalizeTargetInput, resolveBareIpTargets } from './validator.js';
+import { validateTargets, validateTargetUrl, resolveAndValidateTarget, normalizeTargetInput, resolveBareIpTargets, canonicalizeIpAddress } from './validator.js';
 import { listHistory, loadHistoryById, diffScans, saveHistory } from './history.js';
 import { generateHtmlReport, groupFindings, sanitizeApiCommunication } from './html-report.js';
 import { saveAutoReports, generateReport, generateMarkdownReport, generateCsvReport, generateSarifReport, summarizeCveAudit, mergeApiCommunication } from './report.js';
@@ -40,7 +40,7 @@ import { normalizeScopeRules } from '../scan.js';
 import { calculateRisk } from './severity.js';
 import { fingerprint } from './fingerprint.js';
 import { runTargetCrawlPipeline } from './crawler.js';
-import { fetchWithRetry as baseFetch, createGovernedFetch } from './fetch.js';
+import { fetchWithRetry as baseFetch, createGovernedFetch, dialPinnedSourceIpRequest } from './fetch.js';
 import { GraphStore } from './graph-store.js';
 import { TrafficStore, analyzePassiveExchange } from './traffic.js';
 import { EvidenceStore } from './evidence.js';
@@ -94,11 +94,47 @@ import {
 import {
   AuthRbacStore,
   AuthRbacError,
+  ROLES,
+  EDITABLE_ROLES,
+  ROLE_PERMISSIONS,
+  PERMISSION_CATALOG,
+  VALID_PERMISSIONS,
+  resolveEffectivePermissions,
+  hasEffectivePermission,
   SecretVault,
   createAuthMiddleware,
   parseVaultPreviousKeys,
-  reencryptPersistedSystemVariablesFile
+  reencryptPersistedSystemVariablesFile,
+  parseCookieHeader,
+  ALLOWED_DELEGATED_ROLES
 } from './auth-rbac.js';
+import { createDatabaseLayer } from './db/index.js';
+import { createCacheLayer, buildRateLimitHeaders } from './cache/index.js';
+import { DomainVerificationService, DomainVerificationError } from './domain-verification.js';
+import {
+  DeploymentGuardError,
+  DEFAULT_MAX_CONCURRENT_SCANS,
+  DEFAULT_DAILY_SCAN_QUOTA,
+  resolveEnvMaxConcurrentScans,
+  validateProductionStartup,
+  parseAllowedHosts,
+  parseAllowedOrigins,
+  isHostAndOriginAllowed,
+  enforceScanDeploymentGuardrails,
+  isDeployedMode
+} from './deployment-guard.js';
+import {
+  parseBlackoutWindows,
+  isInsideBlackoutWindow,
+  ScanPolicyError
+} from './scan-policy.js';
+import {
+  parseSimpleYaml,
+  validateSecScanConfig,
+  extractChangedRoutesFromDiff,
+  ConfigAsCodeError
+} from './config-as-code.js';
+import { auditRepositorySecurity } from './repo-iac-secrets.js';
 import {
   FindingsTriageStore,
   TriageValidationError,
@@ -1213,7 +1249,7 @@ export async function validateOastRelayUrl(
       payload: dnsCheck.payload
     };
   }
-  return { ok: true, url: baseCheck.normalized };
+  return { ok: true, url: baseCheck.normalized, resolvedIps: dnsCheck.preDns?.resolvedIps || [] };
 }
 
 /**
@@ -1235,7 +1271,9 @@ async function validateSequenceActionUrls(
     secrets = null
   } = {}
 ) {
-  if (!seq || !Array.isArray(seq.actions)) return { ok: true };
+  const resolvedIpsByTarget = new Map();
+  const validatedUrls = [];
+  if (!seq || !Array.isArray(seq.actions)) return { ok: true, resolvedIpsByTarget, validatedUrls };
   const effectiveSecrets = secrets ?? seq.secrets ?? null;
   let effectiveBase = baseUrl || seq.targetUrl || null;
   if (effectiveBase) {
@@ -1293,6 +1331,9 @@ async function validateSequenceActionUrls(
         normalizeBare: false
       });
       if (!gated.ok) return gated;
+      if (!validatedUrls.includes(gated.url)) {
+        validatedUrls.push(gated.url);
+      }
 
       if (checkDns) {
         const dnsCheck = await prevalidateResolvedTarget(gated.url, {
@@ -1304,6 +1345,9 @@ async function validateSequenceActionUrls(
           sourceIpMap
         });
         if (!dnsCheck.ok) return dnsCheck;
+        if (Array.isArray(dnsCheck.preDns?.resolvedIps) && dnsCheck.preDns.resolvedIps.length > 0) {
+          resolvedIpsByTarget.set(gated.url, dnsCheck.preDns.resolvedIps);
+        }
       }
 
       if (!effectiveBase && act.type === 'navigate') {
@@ -1312,7 +1356,7 @@ async function validateSequenceActionUrls(
     }
   }
 
-  return { ok: true };
+  return { ok: true, resolvedIpsByTarget, validatedUrls };
 }
 
 const MIME_TYPES = {
@@ -1332,7 +1376,7 @@ const MIME_TYPES = {
 /**
  * Apply hardened security headers on every response.
  */
-function applySecurityHeaders(res) {
+function applySecurityHeaders(res, { isHttps = false } = {}) {
   res.setHeader(
     'Content-Security-Policy',
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -1340,6 +1384,12 @@ function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  if (isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
 }
 
 function normalizeLocalHostName(hostname) {
@@ -1350,65 +1400,8 @@ function normalizeLocalHostName(hostname) {
 /**
  * Validate Origin and Host headers against DNS rebinding & CSRF attacks.
  */
-function isOriginAndHostAllowed(req) {
-  const host = req.headers['host'];
-  if (!host || typeof host !== 'string') {
-    return false;
-  }
-
-  const trimmedHost = host.trim();
-  if (!/^(\[::1\]|localhost|127\.0\.0\.1)(:\d+)?$/i.test(trimmedHost)) {
-    return false;
-  }
-
-  let parsedHost;
-  try {
-    parsedHost = new URL(`http://${trimmedHost}`);
-  } catch {
-    return false;
-  }
-
-  const origin = req.headers['origin'];
-  if (origin !== undefined) {
-    if (typeof origin !== 'string' || !origin.trim()) {
-      return false;
-    }
-    try {
-      const parsedOrigin = new URL(origin);
-      if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
-        return false;
-      }
-      if (parsedOrigin.username || parsedOrigin.password) {
-        return false;
-      }
-      if (parsedOrigin.pathname !== '/' || parsedOrigin.search || parsedOrigin.hash) {
-        return false;
-      }
-      const originHost = normalizeLocalHostName(parsedOrigin.hostname);
-      if (
-        originHost !== 'localhost' &&
-        originHost !== '127.0.0.1' &&
-        originHost !== '[::1]'
-      ) {
-        return false;
-      }
-      const hostName = normalizeLocalHostName(parsedHost.hostname);
-      if (originHost !== hostName) {
-        return false;
-      }
-      const defaultPort = parsedOrigin.protocol === 'https:' ? '443' : '80';
-      const originPort = parsedOrigin.port || defaultPort;
-      const hostWithOriginProto = new URL(`${parsedOrigin.protocol}//${trimmedHost}`);
-      const hostPort = hostWithOriginProto.port || defaultPort;
-      if (originPort !== hostPort) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-
-  return true;
+function isOriginAndHostAllowed(req, hostOriginConfig = {}) {
+  return isHostAndOriginAllowed(req, hostOriginConfig);
 }
 
 /**
@@ -1440,7 +1433,7 @@ function parseBodyWithLimit(req, res, { maxBytes = 65536, optional = false } = {
     let size = 0;
     const chunks = [];
 
-    req.on('data', chunk => {
+    const onData = chunk => {
       if (settled || res.headersSent) return;
       size += chunk.length;
       if (size > maxBytes) {
@@ -1457,9 +1450,9 @@ function parseBodyWithLimit(req, res, { maxBytes = 65536, optional = false } = {
         return;
       }
       chunks.push(chunk);
-    });
+    };
 
-    req.on('end', () => {
+    const onEnd = () => {
       if (settled || res.headersSent) return;
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) {
@@ -1476,12 +1469,30 @@ function parseBodyWithLimit(req, res, { maxBytes = 65536, optional = false } = {
       } catch (err) {
         finish(400, { error: `Invalid JSON body: ${err.message}` });
       }
-    });
+    };
 
-    req.on('error', () => {
+    const onError = () => {
       if (settled || res.headersSent) return;
       finish(400, { error: 'Stream read error' });
-    });
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+
+    const early = req.__secscanEarlyBody;
+    if (early) {
+      delete req.__secscanEarlyBody;
+      early.detach?.();
+      for (const chunk of early.chunks) {
+        onData(chunk);
+      }
+      if (early.errored) {
+        onError(early.errored);
+      } else if (early.ended) {
+        onEnd();
+      }
+    }
   });
 }
 
@@ -1527,7 +1538,7 @@ function readRawBodyWithLimit(req, res, { maxBytes = 65536 } = {}) {
 
     let size = 0;
     const chunks = [];
-    req.on('data', chunk => {
+    const onData = chunk => {
       if (settled || res.headersSent) return;
       size += chunk.length;
       if (size > maxBytes) {
@@ -1541,17 +1552,35 @@ function readRawBodyWithLimit(req, res, { maxBytes = 65536 } = {}) {
         return;
       }
       chunks.push(chunk);
-    });
+    };
 
-    req.on('end', () => {
+    const onEnd = () => {
       if (settled || res.headersSent) return;
       finish(null, Buffer.concat(chunks).toString('utf8'));
-    });
+    };
 
-    req.on('error', () => {
+    const onError = () => {
       if (settled || res.headersSent) return;
       finish(400, { error: 'Stream read error' });
-    });
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+
+    const early = req.__secscanEarlyBody;
+    if (early) {
+      delete req.__secscanEarlyBody;
+      early.detach?.();
+      for (const chunk of early.chunks) {
+        onData(chunk);
+      }
+      if (early.errored) {
+        onError(early.errored);
+      } else if (early.ended) {
+        onEnd();
+      }
+    }
   });
 }
 
@@ -1779,24 +1808,60 @@ function validateInlineTriageRecords(rawRecords, expectedTenantId) {
 
 function resolveApiRbacPolicy(req, pathname) {
   const method = String(req?.method || 'GET').toUpperCase();
-  if (pathname === '/api/auth/me') return { permission: null };
   if (
-    pathname === '/api/guard/settings' ||
-    pathname.startsWith('/api/guard/settings/') ||
-    pathname === '/api/llm' ||
-    pathname.startsWith('/api/llm/') ||
+    pathname === '/api/auth/me' ||
+    pathname === '/api/auth/logout' ||
+    (method === 'GET' && pathname === '/api/auth/permissions')
+  ) {
+    return { permission: null };
+  }
+  if (
+    pathname === '/api/auth/users' ||
+    pathname.startsWith('/api/auth/users/') ||
+    pathname === '/api/auth/roles' ||
+    pathname.startsWith('/api/auth/roles/')
+  ) {
+    return { permission: 'users:manage' };
+  }
+  if (pathname === '/api/auth/audit') {
+    return { permission: 'audit:read' };
+  }
+  if (pathname === '/api/auth/api-keys' || pathname.startsWith('/api/auth/api-keys/')) {
+    return { permission: 'apikeys:manage' };
+  }
+  if (pathname === '/api/targets/verify' || pathname.startsWith('/api/targets/verify/')) {
+    return { permission: 'targets:verify' };
+  }
+  if (pathname === '/api/guard/settings' || pathname.startsWith('/api/guard/settings/')) {
+    return { permission: 'guard:manage' };
+  }
+  if (pathname === '/api/llm' || pathname.startsWith('/api/llm/')) {
+    return { permission: 'llm:manage' };
+  }
+  if (
     pathname === '/api/checks/scaffold' ||
     pathname.startsWith('/api/checks/scaffold/') ||
     pathname === '/api/cves/labs/scaffold' ||
-    pathname.startsWith('/api/cves/labs/scaffold/') ||
+    pathname.startsWith('/api/cves/labs/scaffold/')
+  ) {
+    return { permission: 'scaffold:write' };
+  }
+  if (
     pathname === '/api/cves/db-sync/schedule' ||
     pathname.startsWith('/api/cves/db-sync/schedule/') ||
-    pathname === '/api/system/pc-audit' ||
-    pathname.startsWith('/api/system/pc-audit/') ||
-    pathname === '/api/system/doctor' ||
-    pathname.startsWith('/api/system/doctor/')
+    pathname === '/api/cves/db-sync/run' ||
+    pathname.startsWith('/api/cves/db-sync/run/')
   ) {
-    return { permission: 'admin:manage' };
+    return { permission: 'cves:sync' };
+  }
+  if (pathname === '/api/system/pc-audit' || pathname.startsWith('/api/system/pc-audit/')) {
+    return { permission: 'system:pc-audit' };
+  }
+  if (pathname === '/api/system/doctor' || pathname.startsWith('/api/system/doctor/')) {
+    return { permission: 'system:doctor' };
+  }
+  if (pathname === '/api/repo/audit') {
+    return { permission: 'repo:audit' };
   }
   if (pathname === '/api/vault/secrets') {
     return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
@@ -1822,6 +1887,9 @@ function resolveApiRbacPolicy(req, pathname) {
   if (pathname === '/api/auth/sequences' || pathname.startsWith('/api/auth/sequences/')) {
     return { permission: method === 'GET' ? 'vault:read' : 'vault:write' };
   }
+  if (pathname === '/api/auth/otp-preview') {
+    return { permission: 'vault:read' };
+  }
   if (pathname === '/api/auth/record-session' || pathname === '/api/auth/macro-test') {
     return { permission: 'vault:write' };
   }
@@ -1829,7 +1897,13 @@ function resolveApiRbacPolicy(req, pathname) {
   if (pathname === '/api/runners' || pathname === '/api/runners/jobs' || pathname.startsWith('/api/runners/jobs/')) {
     return { permission: method === 'POST' ? 'scans:write' : 'scans:read' };
   }
-  if (pathname === '/api/sbom/correlate' || pathname === '/api/ci/diff') {
+  if (
+    pathname === '/api/sbom/correlate' ||
+    pathname === '/api/ci/diff' ||
+    pathname === '/api/ai/attack-paths' ||
+    pathname === '/api/policy/validate-config' ||
+    pathname === '/api/policy/status'
+  ) {
     return { permission: 'scans:read' };
   }
   if (pathname === '/api/issues/sync') return { permission: 'issues:sync' };
@@ -2081,21 +2155,89 @@ function sanitizeEvidenceSnapshotForApi(snap) {
   };
 }
 
+function sanitizeEvidenceBindingForApi(binding) {
+  if (!binding || typeof binding !== 'object') return binding;
+  return {
+    ...binding,
+    ...(typeof binding.quote === 'string' ? { quote: redactOastCallbackSignaturesInText(binding.quote) } : {}),
+    ...(typeof binding.note === 'string' ? { note: redactOastCallbackSignaturesInText(binding.note) } : {}),
+    ...(binding.snapshot ? { snapshot: sanitizeEvidenceSnapshotForApi(binding.snapshot) } : {})
+  };
+}
+
+function sanitizeVerificationAssessmentForApi(assessment) {
+  if (!assessment || typeof assessment !== 'object') return assessment;
+  return {
+    ...assessment,
+    ...(typeof assessment.reason === 'string' ? { reason: redactOastCallbackSignaturesInText(assessment.reason) } : {}),
+    ...(typeof assessment.notes === 'string' ? { notes: redactOastCallbackSignaturesInText(assessment.notes) } : {}),
+    ...(typeof assessment.error === 'string' ? { error: redactOastCallbackSignaturesInText(assessment.error) } : {}),
+    ...(Array.isArray(assessment.matchedQuotes)
+      ? {
+          matchedQuotes: assessment.matchedQuotes.map(q =>
+            typeof q === 'string' ? redactOastCallbackSignaturesInText(q) : q
+          )
+        }
+      : {}),
+    ...(Array.isArray(assessment.missingQuotes)
+      ? {
+          missingQuotes: assessment.missingQuotes.map(q =>
+            typeof q === 'string' ? redactOastCallbackSignaturesInText(q) : q
+          )
+        }
+      : {})
+  };
+}
+
+function sanitizeRetestRecordForApi(retest) {
+  if (!retest || typeof retest !== 'object') return retest;
+  const sanitizedMatchedQuotes = Array.isArray(retest.matchedQuotes)
+    ? retest.matchedQuotes.map(q => (typeof q === 'string' ? redactOastCallbackSignaturesInText(q) : q))
+    : undefined;
+  return {
+    ...retest,
+    ...(typeof retest.url === 'string' ? { url: redactOastCallbackSignaturesInText(retest.url) } : {}),
+    ...(retest.reqHeaders ? { reqHeaders: redactOastCallbackSignaturesInHeaders(retest.reqHeaders) } : {}),
+    ...(retest.resHeaders ? { resHeaders: redactOastCallbackSignaturesInHeaders(retest.resHeaders) } : {}),
+    ...(typeof retest.notes === 'string' ? { notes: redactOastCallbackSignaturesInText(retest.notes) } : {}),
+    ...(typeof retest.error === 'string' ? { error: redactOastCallbackSignaturesInText(retest.error) } : {}),
+    ...(sanitizedMatchedQuotes !== undefined
+      ? {
+          matchedQuotes: sanitizedMatchedQuotes,
+          ...(typeof retest.matched_quotes_json === 'string'
+            ? { matched_quotes_json: JSON.stringify(sanitizedMatchedQuotes) }
+            : {})
+        }
+      : {}),
+    ...(retest.snapshot ? { snapshot: sanitizeEvidenceSnapshotForApi(retest.snapshot) } : {})
+  };
+}
+
 function sanitizeFindingEvidenceForApi(evidence) {
   if (!evidence || typeof evidence !== 'object') return evidence;
+  const safeState = evidence.state && typeof evidence.state === 'object'
+    ? {
+        ...evidence.state,
+        ...(typeof evidence.state.verificationNote === 'string'
+          ? { verificationNote: redactOastCallbackSignaturesInText(evidence.state.verificationNote) }
+          : {}),
+        ...(typeof evidence.state.verification_note === 'string'
+          ? { verification_note: redactOastCallbackSignaturesInText(evidence.state.verification_note) }
+          : {})
+      }
+    : evidence.state;
   return {
     ...evidence,
+    ...(safeState !== undefined ? { state: safeState } : {}),
     bindings: Array.isArray(evidence.bindings)
-      ? evidence.bindings.map(b => ({
-          ...b,
-          ...(typeof b.quote === 'string' ? { quote: redactOastCallbackSignaturesInText(b.quote) } : {}),
-          ...(typeof b.note === 'string' ? { note: redactOastCallbackSignaturesInText(b.note) } : {}),
-          ...(b.snapshot ? { snapshot: sanitizeEvidenceSnapshotForApi(b.snapshot) } : {})
-        }))
+      ? evidence.bindings.map(sanitizeEvidenceBindingForApi)
       : [],
     snapshots: Array.isArray(evidence.snapshots)
       ? evidence.snapshots.map(sanitizeEvidenceSnapshotForApi)
-      : []
+      : [],
+    ...(Array.isArray(evidence.retests)
+      ? { retests: evidence.retests.map(sanitizeRetestRecordForApi) }
+      : {})
   };
 }
 
@@ -2142,6 +2284,14 @@ async function executeScanJob(job, ctx = {}) {
     const scopedTrafficStore = typeof ctx.createTenantTrafficStore === 'function'
       ? ctx.createTenantTrafficStore(jobTenantId)
       : ctx.trafficStore;
+    const deploymentGuardCheck = typeof ctx.createDeploymentHopGuard === 'function'
+      ? ctx.createDeploymentHopGuard({
+          tenantId: jobTenantId,
+          principal: job.principal || null,
+          allowPrivate,
+          action: 'scan'
+        })
+      : null;
     const governedFetch = createGovernedFetch({
       ...(activeGovernor ? { governor: activeGovernor } : {}),
       ...(Array.isArray(activeScopeRules) && activeScopeRules.length ? { scopeRules: activeScopeRules } : {}),
@@ -2149,6 +2299,7 @@ async function executeScanJob(job, ctx = {}) {
       ...(ctx.dnsResolver ? { dnsResolver: ctx.dnsResolver } : {}),
       ...(job.sourceIp ? { sourceIp: job.sourceIp } : {}),
       ...(job.sourceIpMap ? { sourceIpMap: job.sourceIpMap } : {}),
+      ...(deploymentGuardCheck ? { deploymentGuardCheck } : {}),
       ...(ctx.fetcher ? { fetcher: ctx.fetcher } : {}),
       enforceDnsValidation: true,
       allowPrivate,
@@ -3081,6 +3232,7 @@ async function executeScanJob(job, ctx = {}) {
             maxRounds: Number(job.maxAgentRounds || 5),
             debounceMs: 0,
             allowPrivate,
+            ...(deploymentGuardCheck ? { deploymentGuardCheck } : {}),
             ...(typeof ctx.getScopeRules === 'function'
               ? { getScopeRules: ctx.getScopeRules }
               : Array.isArray(activeScopeRules)
@@ -3144,6 +3296,17 @@ async function executeScanJob(job, ctx = {}) {
         if (!ctx.inMemory && ctx.historyDir) {
           savePersistedTargetSystems(ctx.historyDir, ctx.targetSystems);
         }
+        if (ctx.dbRepos?.targetSystems?.upsertTargetSystem) {
+          await ctx.ensureDbTenant?.(ctx.dbRepos, jobTenantId);
+          await ctx.dbRepos.targetSystems.upsertTargetSystem({
+            tenantId: jobTenantId,
+            systemId: sys.id,
+            name: sys.name,
+            environment: sys.environment || 'production',
+            targetUrl: sys.targetUrl,
+            config: exportTargetSystem(sys, { includeSecrets: true })
+          }).catch(() => {});
+        }
       }
     }
 
@@ -3186,6 +3349,22 @@ async function executeScanJob(job, ctx = {}) {
       completedAt: completedAtIso
     };
 
+    if (ctx.dbRepos?.scans?.saveScan) {
+      await ctx.ensureDbTenant?.(ctx.dbRepos, jobTenantId);
+      await ctx.dbRepos.scans.saveScan({
+        scanId: job.id,
+        tenantId: jobTenantId,
+        createdBy: job.createdBy || null,
+        status: 'completed',
+        targets: job.targets,
+        risk,
+        stacks,
+        results: allResults,
+        createdAt: job.createdAt,
+        completedAt: completedAtIso
+      }).catch(() => {});
+    }
+
     broadcastJobEvent(job, {
       type: 'complete',
       status: 'completed',
@@ -3205,6 +3384,13 @@ async function executeScanJob(job, ctx = {}) {
     job.status = 'failed';
     job.phase = 'failed';
     job.error = safeErrMessage;
+
+    if (ctx.dbRepos?.scans?.updateScanStatus) {
+      await ctx.dbRepos.scans.updateScanStatus(jobTenantId, job.id, {
+        status: 'failed',
+        completedAt: new Date().toISOString()
+      }).catch(() => {});
+    }
 
     broadcastJobEvent(job, {
       type: 'error',
@@ -3611,6 +3797,8 @@ function serveDocsMedia(req, res, pathname) {
 export function createAppServer(options = {}) {
   const jobs = new Map();
   const MAX_JOBS = 100;
+  const pendingTenantScans = new Map();
+  let pendingTotalScans = 0;
   const recordedSessions = new Map();
   const savedSequences = new Map();
   const systemVariables = new Map();
@@ -3738,10 +3926,67 @@ export function createAppServer(options = {}) {
     process.env.SECSCAN_AUTH_ENABLED === '1' ||
     (options.authEnabled !== false && options.authStore)
   );
+
+  const effectiveBindHost = String(options.host ?? process.env.HOST ?? '127.0.0.1').trim();
+  if (options.enforceProductionGuard === true) {
+    validateProductionStartup({
+      host: effectiveBindHost,
+      nodeEnv: options.nodeEnv ?? process.env.NODE_ENV,
+      authEnabled,
+      authStore: options.authStore,
+      tokenSecret: options.tokenSecret ?? process.env.SECSCAN_TOKEN_SECRET,
+      vaultKey: options.vaultKey ?? process.env.SECSCAN_VAULT_KEY,
+      databaseUrl: options.databaseUrl ?? process.env.DATABASE_URL,
+      pgHost: process.env.PGHOST,
+      pgDatabase: process.env.PGDATABASE,
+      allowLocalStorageInProd: options.allowLocalStorageInProd ?? process.env.SECSCAN_ALLOW_LOCAL_STORAGE_IN_PROD,
+      allowUnsafeLocalNoAuth: options.allowUnsafeLocalNoAuth ?? process.env.SECSCAN_ALLOW_UNSAFE_LOCAL_NO_AUTH,
+      db: options.db,
+      dbRepos: options.dbRepos
+    });
+  }
+
+  const hostOriginConfig = {
+    allowedHosts: parseAllowedHosts(options.allowedHosts ?? process.env.SECSCAN_ALLOWED_HOSTS),
+    allowedOrigins: parseAllowedOrigins(options.allowedOrigins ?? process.env.SECSCAN_ALLOWED_ORIGINS)
+  };
+  const { deployedMode } = isDeployedMode({
+    host: effectiveBindHost,
+    nodeEnv: options.nodeEnv ?? process.env.NODE_ENV,
+    deployedMode: options.deployedMode
+  });
+  const requireDomainVerification =
+    options.requireDomainVerification !== undefined
+      ? Boolean(options.requireDomainVerification)
+      : (process.env.SECSCAN_REQUIRE_DOMAIN_VERIFICATION === '1'
+          ? true
+          : (process.env.SECSCAN_REQUIRE_DOMAIN_VERIFICATION === '0'
+              ? false
+              : Boolean(deployedMode && authEnabled)));
+
+  let dbLayer = options.db || null;
+  let dbRepos = options.dbRepos || dbLayer?.repos || null;
+  let ownsDbLayer = Boolean(options.ownsDb);
+  let dbInitPromise = null;
+
+  const cache = options.cache || createCacheLayer({
+    dbRepos,
+    ...(options.redisUrl !== undefined ? { redisUrl: options.redisUrl } : {}),
+    ...(options.redisClient !== undefined ? { redisClient: options.redisClient } : {})
+  });
+  const ownsCache = !options.cache || Boolean(options.ownsCache);
+
+  const domainVerificationService = options.domainVerificationService || new DomainVerificationService({
+    dbRepos,
+    cache,
+    dnsResolver: options.dnsResolver ?? null,
+    fetcher: options.fetcher ?? null
+  });
+
   let authStore = options.authStore || null;
   if (authEnabled && !authStore) {
-    const tokenSecret = process.env.SECSCAN_TOKEN_SECRET || undefined;
-    authStore = new AuthRbacStore({ tokenSecret });
+    const tokenSecret = options.tokenSecret || process.env.SECSCAN_TOKEN_SECRET || undefined;
+    authStore = new AuthRbacStore({ tokenSecret, cache, dbRepos });
     const defaultTenant = String(process.env.SECSCAN_DEFAULT_TENANT || 'default').trim() || 'default';
     try {
       authStore.createOrg({ tenantId: defaultTenant, name: defaultTenant });
@@ -3758,7 +4003,814 @@ export function createAppServer(options = {}) {
         });
       } catch {}
     }
+  } else if (authStore && typeof authStore.attachPersistence === 'function') {
+    authStore.attachPersistence({
+      cache,
+      ...(dbRepos ? { dbRepos } : {})
+    });
   }
+
+  const shouldLazyInitDb =
+    !dbLayer &&
+    !dbRepos &&
+    !useInMemory &&
+    (Boolean(options.databaseUrl) ||
+      Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim()) ||
+      String(options.storageBackend ?? process.env.STORAGE_BACKEND ?? '').trim().toLowerCase() === 'postgres');
+
+  if (shouldLazyInitDb) {
+    ownsDbLayer = true;
+    dbInitPromise = createDatabaseLayer({
+      ...(options.databaseUrl !== undefined ? { databaseUrl: options.databaseUrl } : {}),
+      ...(options.storageBackend !== undefined ? { storageBackend: options.storageBackend } : {})
+    })
+      .then(async (layer) => {
+        dbLayer = layer;
+        dbRepos = layer?.repos || null;
+        if (dbRepos) {
+          domainVerificationService.attachPersistence({ cache, dbRepos });
+          if (authStore && typeof authStore.attachPersistence === 'function') {
+            authStore.attachPersistence({ cache, dbRepos });
+            await authStore.hydrateFromDb(dbRepos).catch(() => {});
+          }
+        }
+        return layer;
+      })
+      .catch(() => null);
+  }
+
+  async function ensureDbReady() {
+    if (dbInitPromise) {
+      await dbInitPromise;
+    }
+    return dbRepos;
+  }
+
+  const ensuredDbTenants = new Set();
+  async function ensureDbTenant(repos, tenantId) {
+    if (!repos?.tenants?.upsertTenant) return;
+    const cleanTenant = normalizeTenantId(tenantId);
+    if (ensuredDbTenants.has(cleanTenant)) return;
+    try {
+      const existing = repos.tenants.getTenant ? await repos.tenants.getTenant(cleanTenant) : null;
+      if (!existing) {
+        const org = authStore?.listOrgs?.().find(o => o.tenantId === cleanTenant);
+        await repos.tenants.upsertTenant({
+          tenantId: cleanTenant,
+          name: org?.name || cleanTenant,
+          metadata: org?.metadata || {}
+        });
+      }
+      ensuredDbTenants.add(cleanTenant);
+    } catch {
+      // Best-effort tenant upsert for FK integrity
+    }
+  }
+
+  async function syncVaultFromDb(repos, tenantId) {
+    if (!secretVault || !repos?.vault?.listSecrets) return;
+    try {
+      const rows = await repos.vault.listSecrets(normalizeTenantId(tenantId), { includeEnvelope: true, limit: 500 });
+      for (const row of rows) {
+        if (!row?.name || !row?.envelope) continue;
+        if (!secretVault.getEncryptedRecord(row.tenantId, row.name)) {
+          try {
+            secretVault.importEncryptedRecord({
+              tenantId: row.tenantId,
+              name: row.name,
+              envelope: row.envelope,
+              updatedAt: row.updatedAt,
+              maskedPreview: row.maskedPreview
+            });
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  async function syncTargetSystemsFromDb(repos, tenantId) {
+    if (!repos?.targetSystems?.listTargetSystems) return;
+    const cleanTenant = normalizeTenantId(tenantId);
+    try {
+      const rows = await repos.targetSystems.listTargetSystems(cleanTenant, { limit: 500 });
+      for (const row of rows) {
+        if (!row?.systemId || !row?.config || typeof row.config !== 'object') continue;
+        if (!targetSystems.has(row.systemId)) {
+          try {
+            const hydrated = normalizeTargetSystem({
+              ...row.config,
+              id: row.systemId,
+              name: row.name || row.config.name,
+              environment: row.environment || row.config.environment,
+              targetUrl: row.targetUrl || row.config.targetUrl
+            });
+            hydrated.tenantId = cleanTenant;
+            storeTargetSystem(targetSystems, hydrated);
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  async function persistTargetSystemToDb(repos, tenantId, sys) {
+    if (!repos?.targetSystems?.upsertTargetSystem || !sys) return;
+    const cleanTenant = normalizeTenantId(tenantId);
+    await ensureDbTenant(repos, cleanTenant);
+    await repos.targetSystems.upsertTargetSystem({
+      tenantId: cleanTenant,
+      systemId: sys.id,
+      name: sys.name,
+      environment: sys.environment || 'production',
+      targetUrl: sys.targetUrl,
+      config: exportTargetSystem(sys, { includeSecrets: true })
+    }).catch(() => {});
+  }
+
+  function getClientIp(req) {
+    const raw = req?.socket?.remoteAddress || '127.0.0.1';
+    return canonicalizeIpAddress(raw) || String(raw);
+  }
+
+  const trustProxy = Boolean(options.trustProxy ?? process.env.SECSCAN_TRUST_PROXY === '1');
+  function isHttpsRequest(req) {
+    if (req?.socket?.encrypted) return true;
+    if (deployedMode || trustProxy) {
+      const xfProto = String(req?.headers?.['x-forwarded-proto'] || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      if (xfProto === 'https') return true;
+    }
+    return false;
+  }
+
+  function buildAuthCookies({ accessToken, refreshToken, csrfToken, isHttps }) {
+    const sec = isHttps ? '; Secure' : '';
+    return [
+      `secscan_session=${accessToken}; HttpOnly; SameSite=Strict; Path=/${sec}`,
+      `secscan_refresh=${refreshToken}; HttpOnly; SameSite=Strict; Path=/api/auth${sec}`,
+      `secscan_csrf=${csrfToken}; SameSite=Strict; Path=/${sec}`
+    ];
+  }
+
+  function buildClearAuthCookies(isHttps) {
+    const sec = isHttps ? '; Secure' : '';
+    return [
+      `secscan_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${sec}`,
+      `secscan_refresh=; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${sec}`,
+      `secscan_csrf=; SameSite=Strict; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${sec}`
+    ];
+  }
+
+  async function checkEndpointRateLimit(req, res, presetName, scopeKey = null, tenantId = null, pathname = '') {
+    if (options.disableRateLimit === true || !cache?.rateLimiter) {
+      return true;
+    }
+    const clientIp = getClientIp(req);
+    const bucketKey = scopeKey || `${presetName}:${tenantId || 'anon'}:${clientIp}`;
+    const rl = await cache.rateLimiter.consume(bucketKey, presetName);
+    const rlHeaders = buildRateLimitHeaders(rl);
+    if (typeof res?.setHeader === 'function' && !res.headersSent) {
+      for (const [hk, hv] of Object.entries(rlHeaders)) {
+        res.setHeader(hk, hv);
+      }
+    }
+    if (!rl.allowed) {
+      if (dbRepos?.rateLimitEvents?.recordEvent) {
+        dbRepos.rateLimitEvents.recordEvent({
+          tenantId: tenantId || null,
+          actorKey: bucketKey,
+          endpoint: pathname || presetName,
+          statusCode: 429,
+          reason: `rate_limit_${presetName}`
+        }).catch(() => {});
+      }
+      sendJson(
+        res,
+        429,
+        { error: 'Rate limit exceeded. Please retry later.', retryAfterSec: rl.retryAfterSec },
+        rlHeaders
+      );
+      return false;
+    }
+    return true;
+  }
+
+  function getPendingTenantScans(tenantId) {
+    return pendingTenantScans.get(normalizeTenantId(tenantId)) || 0;
+  }
+
+  function reserveTenantScanSlot(tenantId) {
+    const tid = normalizeTenantId(tenantId);
+    pendingTenantScans.set(tid, (pendingTenantScans.get(tid) || 0) + 1);
+    pendingTotalScans += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = pendingTenantScans.get(tid) || 0;
+      if (cur <= 1) {
+        pendingTenantScans.delete(tid);
+      } else {
+        pendingTenantScans.set(tid, cur - 1);
+      }
+      pendingTotalScans = Math.max(0, pendingTotalScans - 1);
+    };
+  }
+
+  function countTenantScanStats(tenantId) {
+    const tid = normalizeTenantId(tenantId);
+    const now = new Date();
+    const dayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0);
+    const pendingForTenant = getPendingTenantScans(tid);
+    let activeScansCount = pendingForTenant;
+    let dailyScansCount = pendingForTenant;
+    for (const j of jobs.values()) {
+      if (normalizeTenantId(j?.tenantId) !== tid) continue;
+      if (j.status === 'running') activeScansCount += 1;
+      const createdMs = Date.parse(j.createdAt || '');
+      if (Number.isFinite(createdMs) && createdMs >= dayStartMs) {
+        dailyScansCount += 1;
+      }
+    }
+    return { activeScansCount, dailyScansCount };
+  }
+
+  function resolvePolicyQuotaInt(candidate, fallback, min = 0) {
+    if (candidate === undefined || candidate === null || candidate === '') {
+      return fallback;
+    }
+    const num = Number(candidate);
+    if (!Number.isFinite(num) || num < min) {
+      return fallback;
+    }
+    return Math.floor(num);
+  }
+
+  function getMaxGlobalConcurrentScans() {
+    const configuredPerTenant = resolvePolicyQuotaInt(
+      options.maxConcurrentScans ?? options.maxConcurrentScansPerTenant ?? resolveEnvMaxConcurrentScans(process.env),
+      DEFAULT_MAX_CONCURRENT_SCANS,
+      1
+    );
+    return resolvePolicyQuotaInt(
+      options.maxGlobalConcurrentScans ?? process.env.SECSCAN_MAX_GLOBAL_CONCURRENT_SCANS,
+      Math.max(DEFAULT_MAX_CONCURRENT_SCANS, configuredPerTenant),
+      1
+    );
+  }
+
+  function evaluateScanBlackoutPolicy({ principal = null, overrideBlackout = false } = {}) {
+    const rawSpec = options.blackoutUtc !== undefined
+      ? options.blackoutUtc
+      : (process.env.SECSCAN_SCAN_BLACKOUT_UTC ?? '');
+    const windows = parseBlackoutWindows(rawSpec);
+    if (windows.length === 0) {
+      return {
+        configured: false,
+        rawSpec: null,
+        windows: [],
+        blocked: false,
+        overridden: false,
+        activeWindow: null,
+        nextAllowedAt: null
+      };
+    }
+    const nowDate = typeof options.now === 'function' ? new Date(options.now()) : new Date();
+    const status = isInsideBlackoutWindow(windows, nowDate);
+    const isAdmin = hasEffectivePermission(principal, 'admin:manage');
+    const canOverride = Boolean(overrideBlackout === true && isAdmin);
+    return {
+      configured: true,
+      rawSpec: Array.isArray(rawSpec) ? rawSpec.join(', ') : String(rawSpec).trim(),
+      windows,
+      blocked: Boolean(status.blocked && !canOverride),
+      overridden: Boolean(status.blocked && canOverride),
+      activeWindow: status.activeWindow,
+      nextAllowedAt: status.nextAllowedAt
+    };
+  }
+
+  function enforceScanBlackoutPolicy({
+    principal = null,
+    overrideBlackout = false,
+    tenantId = 'default',
+    resource = 'scan'
+  } = {}) {
+    let blackoutCheck;
+    try {
+      blackoutCheck = evaluateScanBlackoutPolicy({ principal, overrideBlackout });
+    } catch (err) {
+      return {
+        ok: false,
+        status: err instanceof ScanPolicyError ? 423 : 500,
+        payload: {
+          error: `Invalid blackout policy configuration: ${err.message}`,
+          code: err?.code || 'SCAN_BLACKOUT_CONFIG_ERROR'
+        }
+      };
+    }
+    if (blackoutCheck.blocked) {
+      if (authStore) {
+        authStore.recordAudit({
+          tenantId,
+          actorId: principal?.userId || principal?.keyId || null,
+          actorRole: principal?.role || null,
+          action: 'scan.blackout_blocked',
+          resource,
+          outcome: 'denied',
+          statusCode: 423,
+          details: {
+            activeWindow: blackoutCheck.activeWindow,
+            nextAllowedAt: blackoutCheck.nextAllowedAt
+          }
+        });
+      }
+      return {
+        ok: false,
+        status: 423,
+        payload: {
+          error: 'Scan blocked during configured UTC blackout window',
+          code: 'SCAN_BLACKOUT_WINDOW',
+          activeWindow: blackoutCheck.activeWindow,
+          nextAllowedAt: blackoutCheck.nextAllowedAt
+        }
+      };
+    }
+    if (blackoutCheck.overridden && authStore) {
+      authStore.recordAudit({
+        tenantId,
+        actorId: principal?.userId || principal?.keyId || null,
+        actorRole: principal?.role || null,
+        action: 'scan.blackout_overridden',
+        resource,
+        outcome: 'allowed',
+        statusCode: 202,
+        details: {
+          activeWindow: blackoutCheck.activeWindow,
+          nextAllowedAt: blackoutCheck.nextAllowedAt
+        }
+      });
+    }
+    return { ok: true, blackout: blackoutCheck };
+  }
+
+  function buildScanGuardContext({
+    tenantId,
+    principal = null,
+    targets = [],
+    resolvedIpsByTarget = null,
+    allowPrivate = false,
+    skipQuota = false
+  } = {}) {
+    const tid = normalizeTenantId(tenantId);
+    const { activeScansCount, dailyScansCount } = countTenantScanStats(tid);
+    const explicitMaxConcurrent = options.maxConcurrentScans ?? options.maxConcurrentScansPerTenant;
+    return {
+      tenantId: tid,
+      principal,
+      targets,
+      resolvedIpsByTarget,
+      allowPrivate,
+      deployedMode,
+      authEnabled,
+      requireDomainVerification,
+      domainVerificationService,
+      dbRepos,
+      env: process.env,
+      activeScansCount,
+      dailyScansCount,
+      skipQuota,
+      ...(explicitMaxConcurrent !== undefined ? { maxConcurrentScans: explicitMaxConcurrent } : {}),
+      ...(options.dailyScanQuota !== undefined ? { dailyScanQuota: options.dailyScanQuota } : {})
+    };
+  }
+
+  async function enforceOutboundRouteGuardrails(
+    _req,
+    res,
+    {
+      authz = null,
+      targets = [],
+      resolvedIpsByTarget = {},
+      allowPrivate = false,
+      overrideBlackout = false,
+      action = 'outbound.probe',
+      checkBlackout = true
+    } = {}
+  ) {
+    const callerTenantId = authEnabled ? normalizeTenantId(authz?.tenantId) : 'default';
+    if (checkBlackout) {
+      const blackoutGate = enforceScanBlackoutPolicy({
+        principal: authz?.principal || null,
+        overrideBlackout: overrideBlackout === true,
+        tenantId: callerTenantId,
+        resource: action
+      });
+      if (!blackoutGate.ok) {
+        sendJson(res, blackoutGate.status, blackoutGate.payload);
+        return false;
+      }
+    }
+
+    const targetList = Array.isArray(targets)
+      ? targets.filter(t => typeof t === 'string' && t.trim())
+      : (typeof targets === 'string' && targets.trim() ? [targets.trim()] : []);
+    const guardTargets = (authEnabled || deployedMode || requireDomainVerification)
+      ? targetList
+      : [];
+
+    if (guardTargets.length > 0 || (allowPrivate && deployedMode)) {
+      try {
+        await enforceScanDeploymentGuardrails(
+          buildScanGuardContext({
+            tenantId: callerTenantId,
+            principal: authz?.principal || null,
+            targets: guardTargets,
+            resolvedIpsByTarget,
+            allowPrivate: Boolean(allowPrivate),
+            skipQuota: true
+          })
+        );
+      } catch (guardErr) {
+        const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403;
+        if (authStore) {
+          authStore.recordAudit({
+            tenantId: callerTenantId,
+            actorId: authz?.principal?.userId || authz?.principal?.keyId || null,
+            actorRole: authz?.principal?.role || null,
+            action: `${action}.guardrail_blocked`,
+            resource: action,
+            outcome: 'denied',
+            statusCode: status,
+            details: { code: guardErr?.code || 'DEPLOYMENT_GUARD_ERROR' }
+          });
+        }
+        sendJson(res, status, {
+          error: guardErr.message,
+          ...(guardErr?.code ? { code: guardErr.code } : {})
+        });
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function createDeploymentHopGuard({
+    authz = null,
+    tenantId = null,
+    principal = null,
+    allowPrivate = false,
+    action = 'outbound.hop'
+  } = {}) {
+    if (!authEnabled && !deployedMode && !requireDomainVerification) {
+      return null;
+    }
+    const tid = authEnabled ? normalizeTenantId(tenantId ?? authz?.tenantId) : 'default';
+    const activePrincipal = principal ?? authz?.principal ?? null;
+    return async ({ url, resolvedIps, isRedirect } = {}) => {
+      try {
+        await enforceScanDeploymentGuardrails(
+          buildScanGuardContext({
+            tenantId: tid,
+            principal: activePrincipal,
+            targets: url ? [url] : [],
+            resolvedIpsByTarget:
+              url && Array.isArray(resolvedIps) && resolvedIps.length > 0
+                ? { [url]: resolvedIps }
+                : {},
+            allowPrivate: Boolean(allowPrivate),
+            skipQuota: true
+          })
+        );
+      } catch (guardErr) {
+        if (authStore && isRedirect) {
+          authStore.recordAudit({
+            tenantId: tid,
+            actorId: activePrincipal?.userId || activePrincipal?.keyId || null,
+            actorRole: activePrincipal?.role || null,
+            action: `${action}.redirect_guardrail_blocked`,
+            resource: action,
+            outcome: 'denied',
+            statusCode: guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403,
+            details: { code: guardErr?.code || 'DEPLOYMENT_GUARD_ERROR' }
+          });
+        }
+        throw guardErr;
+      }
+    };
+  }
+
+  async function validateCallerCveFeedUrl(
+    req,
+    res,
+    {
+      rawUrl = '',
+      provider = '',
+      overrideBlackout = false,
+      checkBlackout = true,
+      action = 'cves:feed'
+    } = {}
+  ) {
+    const cleanUrl = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    const cleanProv = typeof provider === 'string' ? provider.trim() : '';
+    const callerFeedUrl = cleanUrl || (/^https?:\/\//i.test(cleanProv) ? cleanProv : '');
+    if (!callerFeedUrl) {
+      return { ok: true, hasCustomUrl: false, feedUrl: null, authz: null, deploymentGuardCheck: null };
+    }
+
+    const requiredPerm = (authEnabled || deployedMode) ? 'cves:sync' : 'scans:write';
+    const authz = requirePrincipalAuthz(req, res, requiredPerm);
+    if (!authz) {
+      return { ok: false, handled: true };
+    }
+
+    if (!(await enforceOutboundRouteGuardrails(req, res, {
+      authz,
+      targets: [callerFeedUrl],
+      allowPrivate: defaultAllowPrivate,
+      overrideBlackout: overrideBlackout === true,
+      checkBlackout,
+      action
+    }))) {
+      return { ok: false, handled: true };
+    }
+
+    const gated = validateAndGateUrl(callerFeedUrl, {
+      allowPrivate: defaultAllowPrivate,
+      scopeRules,
+      normalizeBare: true
+    });
+    if (!gated.ok) {
+      sendJson(res, gated.status, gated.payload);
+      return { ok: false, handled: true };
+    }
+
+    const dnsCheck = await prevalidateResolvedTarget(gated.url, {
+      allowPrivate: defaultAllowPrivate,
+      scopeRules,
+      dnsResolver: agentDnsResolver
+    });
+    if (!dnsCheck.ok) {
+      sendJson(res, dnsCheck.status, dnsCheck.payload);
+      return { ok: false, handled: true };
+    }
+
+    const resolvedIpsByTarget = new Map();
+    if (Array.isArray(dnsCheck.preDns?.resolvedIps) && dnsCheck.preDns.resolvedIps.length > 0) {
+      resolvedIpsByTarget.set(gated.url, dnsCheck.preDns.resolvedIps);
+    }
+
+    if (!(await enforceOutboundRouteGuardrails(req, res, {
+      authz,
+      targets: [gated.url],
+      resolvedIpsByTarget,
+      allowPrivate: defaultAllowPrivate,
+      checkBlackout: false,
+      action
+    }))) {
+      return { ok: false, handled: true };
+    }
+
+    return {
+      ok: true,
+      hasCustomUrl: true,
+      feedUrl: gated.url,
+      authz,
+      deploymentGuardCheck: createDeploymentHopGuard({
+        authz,
+        allowPrivate: defaultAllowPrivate,
+        action
+      })
+    };
+  }
+
+  async function guardCveFeedExecution(
+    req,
+    res,
+    {
+      requiresCveSync = false,
+      willFetchExternalFeed = false,
+      rawUrl = '',
+      provider = '',
+      overrideBlackout = false,
+      action = 'cves:coverage'
+    } = {}
+  ) {
+    let authz = null;
+    if (requiresCveSync && (authEnabled || deployedMode)) {
+      authz = requirePrincipalAuthz(req, res, 'cves:sync');
+      if (!authz) {
+        return { ok: false, handled: true };
+      }
+    }
+
+    const feedGuard = await validateCallerCveFeedUrl(req, res, {
+      rawUrl,
+      provider,
+      overrideBlackout: overrideBlackout === true,
+      checkBlackout: true,
+      action
+    });
+    if (!feedGuard.ok) {
+      return feedGuard;
+    }
+
+    if (willFetchExternalFeed && (authEnabled || deployedMode) && !feedGuard.hasCustomUrl) {
+      const callerTenantId = authEnabled ? normalizeTenantId(authz?.tenantId) : 'default';
+      const blackoutGate = enforceScanBlackoutPolicy({
+        principal: authz?.principal || null,
+        overrideBlackout: overrideBlackout === true,
+        tenantId: callerTenantId,
+        resource: action
+      });
+      if (!blackoutGate.ok) {
+        sendJson(res, blackoutGate.status, blackoutGate.payload);
+        return { ok: false, handled: true };
+      }
+    }
+
+    return feedGuard;
+  }
+
+  function createDeploymentValidateUrlWrapper({
+    callerTenantId,
+    principal = null,
+    allowPrivate = false,
+    dnsResolver = null,
+    targetPinStore = null
+  }) {
+    const baseValidateUrl =
+      options.retestOptions?.validateUrl ||
+      ((u, vOpts = {}) =>
+        resolveAndValidateTarget(u, {
+          resolver: vOpts.resolver ?? dnsResolver,
+          targetPinStore: vOpts.targetPinStore ?? targetPinStore,
+          allowPrivate: vOpts.allowPrivate ?? allowPrivate
+        }));
+    return async (u, vOpts = {}) => {
+      const effectiveHopAllowPrivate = vOpts.allowPrivate ?? allowPrivate;
+      const validation = await baseValidateUrl(u, vOpts);
+      if (!validation || validation.valid === false) {
+        return validation;
+      }
+      const hopResolvedMap = new Map();
+      if (Array.isArray(validation.resolvedIps) && validation.resolvedIps.length > 0) {
+        hopResolvedMap.set(u, validation.resolvedIps);
+      }
+      try {
+        await enforceScanDeploymentGuardrails(
+          buildScanGuardContext({
+            tenantId: callerTenantId,
+            principal,
+            targets: [u],
+            resolvedIpsByTarget: hopResolvedMap,
+            allowPrivate: effectiveHopAllowPrivate,
+            skipQuota: true
+          })
+        );
+      } catch (guardErr) {
+        return {
+          valid: false,
+          error: guardErr.message,
+          reason: guardErr.message,
+          code: guardErr?.code || 'DEPLOYMENT_GUARD_ERROR'
+        };
+      }
+      return validation;
+    };
+  }
+
+  async function reserveDbScanSlot({
+    scanId,
+    tenantId,
+    principal = null,
+    targets = [],
+    resource = 'scan'
+  }) {
+    if (typeof dbRepos?.scans?.reserveTenantScanSlot !== 'function') {
+      return { ok: true, reserved: false };
+    }
+    const tid = normalizeTenantId(tenantId);
+    await ensureDbTenant(dbRepos, tid);
+    let tenantRecord = null;
+    if (dbRepos?.tenants?.getTenant) {
+      try {
+        tenantRecord = await dbRepos.tenants.getTenant(tid);
+      } catch {
+        if (authStore) {
+          authStore.recordAudit({
+            tenantId: tid,
+            actorId: principal?.userId || principal?.keyId || null,
+            actorRole: principal?.role || null,
+            action: 'scan.quota_store_unavailable',
+            resource,
+            outcome: 'error',
+            statusCode: 503
+          });
+        }
+        return {
+          ok: false,
+          reserved: false,
+          status: 503,
+          payload: {
+            error: 'Scan quota store unavailable',
+            code: 'QUOTA_STORE_UNAVAILABLE'
+          }
+        };
+      }
+    }
+
+    const effectiveMaxConcurrent = resolvePolicyQuotaInt(
+      options.maxConcurrentScans ??
+        options.maxConcurrentScansPerTenant ??
+        tenantRecord?.maxConcurrentScans ??
+        resolveEnvMaxConcurrentScans(process.env),
+      DEFAULT_MAX_CONCURRENT_SCANS,
+      1
+    );
+    const effectiveDailyQuota = resolvePolicyQuotaInt(
+      options.dailyScanQuota ??
+        tenantRecord?.dailyScanQuota ??
+        process.env.SECSCAN_DAILY_SCAN_QUOTA,
+      DEFAULT_DAILY_SCAN_QUOTA,
+      0
+    );
+    const nowMs = typeof options.now === 'function' ? options.now() : Date.now();
+    const d = new Date(nowMs);
+    const sinceIso = new Date(
+      Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0)
+    ).toISOString();
+
+    let dbReservation;
+    try {
+      dbReservation = await dbRepos.scans.reserveTenantScanSlot({
+        scanId,
+        tenantId: tid,
+        createdBy: principal?.userId || principal?.keyId || null,
+        targets: Array.isArray(targets) ? targets : [],
+        maxConcurrentScans: effectiveMaxConcurrent,
+        dailyScanQuota: effectiveDailyQuota,
+        sinceIso
+      });
+    } catch {
+      if (authStore) {
+        authStore.recordAudit({
+          tenantId: tid,
+          actorId: principal?.userId || principal?.keyId || null,
+          actorRole: principal?.role || null,
+          action: 'scan.quota_store_unavailable',
+          resource,
+          outcome: 'error',
+          statusCode: 503
+        });
+      }
+      return {
+        ok: false,
+        reserved: false,
+        status: 503,
+        payload: {
+          error: 'Scan quota store unavailable',
+          code: 'QUOTA_STORE_UNAVAILABLE'
+        }
+      };
+    }
+
+    if (!dbReservation || dbReservation.allowed === false) {
+      const code = dbReservation?.code || 'CONCURRENT_SCAN_LIMIT';
+      const error = code === 'DAILY_SCAN_QUOTA_EXCEEDED'
+        ? `Daily scan quota reached (${effectiveDailyQuota} scans/day for tenant "${tid}").`
+        : `Maximum concurrent scans reached (${effectiveMaxConcurrent}). Please wait for an existing scan to finish.`;
+      if (authStore) {
+        authStore.recordAudit({
+          tenantId: tid,
+          actorId: principal?.userId || principal?.keyId || null,
+          actorRole: principal?.role || null,
+          action: code === 'DAILY_SCAN_QUOTA_EXCEEDED'
+            ? 'scan.daily_quota_exceeded'
+            : 'scan.concurrent_limit_exceeded',
+          resource,
+          outcome: 'denied',
+          statusCode: 429,
+          details: {
+            code,
+            activeCount: dbReservation?.activeCount,
+            dailyCount: dbReservation?.dailyCount
+          }
+        });
+      }
+      return {
+        ok: false,
+        reserved: false,
+        status: 429,
+        payload: { error, code }
+      };
+    }
+
+    return { ok: true, reserved: true, reservation: dbReservation };
+  }
+
   const vaultStoragePath = useInMemory ? null : path.join(historyDir, 'vault.enc.json');
   const previousVaultKeys = parseVaultPreviousKeys(
     options.previousVaultKeys ?? process.env.SECSCAN_VAULT_PREVIOUS_KEYS
@@ -3783,7 +4835,9 @@ export function createAppServer(options = {}) {
         publicPaths: [
           '/healthz',
           '/api/health',
+          '/api/auth/status',
           '/api/auth/login',
+          '/api/auth/refresh',
           '/api/runners/poll',
           '/api/runners/heartbeat',
           '/api/runners/complete'
@@ -3791,6 +4845,18 @@ export function createAppServer(options = {}) {
         resolvePolicy: resolveApiRbacPolicy
       })
     : null;
+
+  function resolveCallerPermissionsList(principal) {
+    if (!principal || typeof principal !== 'object') return [];
+    if (Array.isArray(principal.permissions)) {
+      return principal.permissions;
+    }
+    return authStore ? authStore.getPrincipalEffectivePermissions(principal) : [];
+  }
+
+  function isFullAdminKeyManager(principal) {
+    return hasEffectivePermission(principal, 'admin:manage') && hasEffectivePermission(principal, 'users:manage');
+  }
 
   function requirePrincipalAuthz(req, res, permission, targetTenantId = undefined) {
     if (!authEnabled) {
@@ -3807,6 +4873,17 @@ export function createAppServer(options = {}) {
       return { principal, tenantId: result.tenantId };
     } catch (err) {
       const status = err instanceof AuthRbacError ? err.statusCode : 403;
+      if (err instanceof AuthRbacError && err.code === 'PERMISSION_DENIED') {
+        const reqPerm = err.requiredPermission ?? permission;
+        sendJson(res, status, {
+          error: err.message,
+          code: 'PERMISSION_DENIED',
+          requiredPermission: reqPerm,
+          role: err.role ?? principal?.role ?? null,
+          hint: `Ask a tenant administrator to grant '${reqPerm}' to your role or user account.`
+        });
+        return null;
+      }
       sendJson(res, status, { error: err.message });
       return null;
     }
@@ -4018,9 +5095,76 @@ export function createAppServer(options = {}) {
     return null;
   }
 
+  function makeTenantScopedFindingId(tenantId, findingId) {
+    return `tenant:${normalizeTenantId(tenantId)}:${String(findingId || '')}`;
+  }
+
+  function resolveFindingAccessForTenant(findingId, tenantId) {
+    const cleanId = String(findingId || '');
+    if (!cleanId) {
+      return { allowed: false, storageFindingId: null };
+    }
+    if (!authEnabled) {
+      return { allowed: true, storageFindingId: cleanId };
+    }
+    const tid = normalizeTenantId(tenantId);
+    const prefixedMatch = cleanId.match(/^tenant:([^:]+):/);
+    if (prefixedMatch && normalizeTenantId(prefixedMatch[1]) !== tid) {
+      return { allowed: false, storageFindingId: null };
+    }
+    const owner = resolveFindingTenant(cleanId);
+    if (owner !== null) {
+      return owner === tid
+        ? { allowed: true, storageFindingId: cleanId }
+        : { allowed: false, storageFindingId: null };
+    }
+    const scopedId = makeTenantScopedFindingId(tid, cleanId);
+    const scopedOwner = resolveFindingTenant(scopedId);
+    if (scopedOwner === tid) {
+      return { allowed: true, storageFindingId: scopedId };
+    }
+    return { allowed: false, storageFindingId: null };
+  }
+
   function isFindingOwnedByTenant(findingId, tenantId) {
-    const owner = resolveFindingTenant(findingId);
-    return owner === null || owner === normalizeTenantId(tenantId);
+    return resolveFindingAccessForTenant(findingId, tenantId).allowed;
+  }
+
+  function buildRetestFetchOptions({ allowPrivate, dnsResolver, targetPinStore, timeout, deploymentGuardCheck = null } = {}) {
+    const customFetcher = options.retestOptions?.fetcher ?? null;
+    const customPinnedDialer = options.retestOptions?.pinnedDialer ?? dialPinnedSourceIpRequest;
+    const customValidateUrl = options.retestOptions?.validateUrl ?? null;
+
+    let governedFetch = null;
+    let fetcher = customFetcher;
+    if (!customFetcher && !customValidateUrl) {
+      governedFetch = createGovernedFetch({
+        ...(scopeRules.length ? { scopeRules } : {}),
+        ...(dnsResolver ? { dnsResolver } : {}),
+        ...(typeof deploymentGuardCheck === 'function' ? { deploymentGuardCheck } : {}),
+        enforceDnsValidation: true,
+        allowPrivate,
+        targetPinStore,
+        usePinnedDialer: true,
+        retries: 0,
+        timeout: timeout ?? 15000
+      });
+      fetcher = (targetUrl, init = {}) =>
+        governedFetch(targetUrl, {
+          ...init,
+          followRedirects: false
+        });
+    }
+
+    return {
+      fetcher,
+      pinnedDialer: customPinnedDialer,
+      cleanup: () => {
+        try {
+          governedFetch?.destroyAgents?.();
+        } catch {}
+      }
+    };
   }
 
   function getCallerOwnedAssetIds(callerTenantId) {
@@ -4155,8 +5299,14 @@ export function createAppServer(options = {}) {
   });
 
   const llmRecorder = options.llmRecorder || new LlmRecorder();
-  const llmPool = options.llmPool || new LlmPool({ recorder: llmRecorder, autoDiscoverEnv: true });
-  const aiAdvisor = options.aiAdvisor || new AiAdvisorService({ llmPool });
+  const llmPool = options.llmPool || new LlmPool({ recorder: llmRecorder, autoDiscoverEnv: true, cache });
+  if (!llmPool.cache) {
+    llmPool.cache = cache;
+  }
+  const aiAdvisor = options.aiAdvisor || new AiAdvisorService({ llmPool, cache });
+  if (!aiAdvisor.cache && typeof aiAdvisor.setCache === 'function') {
+    aiAdvisor.setCache(cache);
+  }
   const sideQuestionService = options.sideQuestionService || new SideQuestionService({ llmPool });
   let noiseGovernor = options.noiseGovernor || new NoiseGovernor({ profile: options.noiseProfile || 'balanced' });
   const skillRegistry = options.skillRegistry || new SkillRegistry();
@@ -4207,6 +5357,8 @@ export function createAppServer(options = {}) {
   function buildExecutionContext() {
     return {
       authEnabled,
+      dbRepos,
+      ensureDbTenant,
       graphStore,
       trafficStore,
       evidenceStore,
@@ -4233,6 +5385,7 @@ export function createAppServer(options = {}) {
       ...(typeof options.tlsProbe === 'function' ? { tlsProbe: options.tlsProbe } : {}),
       ...(typeof options.tlsConnect === 'function' ? { tlsConnect: options.tlsConnect } : {}),
       ...(options.multiPort !== undefined ? { multiPort: options.multiPort } : {}),
+      createDeploymentHopGuard,
       getNoiseGovernor: () => noiseGovernor,
       getScopeRules: () => scopeRules
     };
@@ -4243,6 +5396,16 @@ export function createAppServer(options = {}) {
     const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
     const rawTargets = Array.isArray(sys.targets) && sys.targets.length > 0 ? sys.targets : [sys.targetUrl];
     const validatedTargets = [];
+    const allTargetUrls = [];
+    const resolvedIpsByTarget = new Map();
+    const recordValidatedUrl = (u, resolvedIps = null) => {
+      if (u && !allTargetUrls.includes(u)) {
+        allTargetUrls.push(u);
+      }
+      if (u && Array.isArray(resolvedIps) && resolvedIps.length > 0) {
+        resolvedIpsByTarget.set(u, resolvedIps);
+      }
+    };
     for (const rawT of rawTargets) {
       const gated = validateAndGateUrl(rawT, {
         allowPrivate,
@@ -4250,6 +5413,7 @@ export function createAppServer(options = {}) {
         normalizeBare: true
       });
       if (!gated.ok) return gated;
+      let resolvedIps = null;
       if (checkDns) {
         const dnsCheck = await prevalidateResolvedTarget(gated.url, {
           allowPrivate,
@@ -4258,7 +5422,9 @@ export function createAppServer(options = {}) {
           sourceIp: sys.sourceIp || null
         });
         if (!dnsCheck.ok) return dnsCheck;
+        resolvedIps = dnsCheck.preDns?.resolvedIps || null;
       }
+      recordValidatedUrl(gated.url, resolvedIps);
       if (!validatedTargets.includes(gated.url)) {
         validatedTargets.push(gated.url);
       }
@@ -4274,6 +5440,18 @@ export function createAppServer(options = {}) {
       });
       if (!loginGated.ok) return loginGated;
       sys.loginUrl = loginGated.url;
+      let loginIps = null;
+      if (checkDns) {
+        const loginDns = await prevalidateResolvedTarget(loginGated.url, {
+          allowPrivate,
+          scopeRules,
+          dnsResolver,
+          sourceIp: sys.sourceIp || null
+        });
+        if (!loginDns.ok) return loginDns;
+        loginIps = loginDns.preDns?.resolvedIps || null;
+      }
+      recordValidatedUrl(loginGated.url, loginIps);
     }
 
     const hdrValidation = validateCustomHeadersResult(sys.customHeaders);
@@ -4299,6 +5477,50 @@ export function createAppServer(options = {}) {
       if (!sys.sequenceName) {
         sys.sequenceName = seqObj?.name || sys.sequenceId;
       }
+      const normSeq = normalizeLoginSequence(seqObj, sys.targetUrl);
+      const effectiveSysVars = Array.from(getTenantSystemVariablesMap(systemVariables, sysTenantId).values());
+      let resolvedSeqBaseUrl = null;
+      if (normSeq.targetUrl) {
+        const resolvedSeqTarget = resolveUrlPlaceholders(normSeq.targetUrl, {
+          systemVariables: effectiveSysVars,
+          secrets: normSeq.secrets
+        });
+        if (resolvedSeqTarget.resolvedUrl && (!resolvedSeqTarget.hadPlaceholder || /^https?:\/\//i.test(resolvedSeqTarget.resolvedUrl))) {
+          const seqTargetCheck = validateAndGateUrl(resolvedSeqTarget.resolvedUrl, {
+            allowPrivate,
+            scopeRules,
+            normalizeBare: true
+          });
+          if (!seqTargetCheck.ok) return seqTargetCheck;
+          let seqTargetIps = null;
+          if (checkDns) {
+            const seqTargetDns = await prevalidateResolvedTarget(seqTargetCheck.url, {
+              allowPrivate,
+              scopeRules,
+              dnsResolver,
+              sourceIp: sys.sourceIp || null
+            });
+            if (!seqTargetDns.ok) return seqTargetDns;
+            seqTargetIps = seqTargetDns.preDns?.resolvedIps || null;
+          }
+          resolvedSeqBaseUrl = seqTargetCheck.url;
+          recordValidatedUrl(seqTargetCheck.url, seqTargetIps);
+        }
+      }
+      const seqActionsCheck = await validateSequenceActionUrls(normSeq, {
+        allowPrivate,
+        scopeRules,
+        dnsResolver,
+        baseUrl: resolvedSeqBaseUrl || sys.targetUrl || sys.loginUrl || null,
+        sourceIp: sys.sourceIp || null,
+        checkDns,
+        systemVariables: effectiveSysVars,
+        secrets: normSeq.secrets
+      });
+      if (!seqActionsCheck.ok) return seqActionsCheck;
+      for (const actionUrl of seqActionsCheck.validatedUrls || []) {
+        recordValidatedUrl(actionUrl, seqActionsCheck.resolvedIpsByTarget?.get(actionUrl) || null);
+      }
     }
     if (sys.recordedSessionId && recordedSessions.has(sys.recordedSessionId)) {
       const recSess = recordedSessions.get(sys.recordedSessionId);
@@ -4311,107 +5533,235 @@ export function createAppServer(options = {}) {
       }
     }
 
-    return { ok: true, system: sys };
+    return { ok: true, system: sys, targets: allTargetUrls, resolvedIpsByTarget };
   }
 
-  async function launchTargetSystemScan(sys, { runMode = 'full_profile', checks = [], tenantId = null } = {}) {
+  async function launchTargetSystemScan(sys, { runMode = 'full_profile', checks = [], tenantId = null, principal = null, overrideBlackout = false } = {}) {
+    const sysTenantId = normalizeTenantId(tenantId || sys.tenantId);
+    const blackoutGate = enforceScanBlackoutPolicy({
+      principal,
+      overrideBlackout,
+      tenantId: sysTenantId,
+      resource: `target-system:${sys?.id || 'scan'}`
+    });
+    if (!blackoutGate.ok) {
+      return blackoutGate;
+    }
+
+    const maxGlobalConcurrent = getMaxGlobalConcurrentScans();
     const activeRunningJobs = Array.from(jobs.values()).filter(j => j.status === 'running');
-    if (activeRunningJobs.length >= 3) {
+    if (activeRunningJobs.length + pendingTotalScans >= maxGlobalConcurrent) {
       return {
         ok: false,
         status: 429,
         payload: {
-          error: 'Maximum concurrent scans reached (3). Please wait for an existing scan to finish.'
+          error: `Maximum concurrent scans reached (${maxGlobalConcurrent}). Please wait for an existing scan to finish.`,
+          code: 'CONCURRENT_SCAN_LIMIT'
         }
       };
     }
 
-    const urlValidation = await validateTargetSystemUrls(sys, { checkDns: true });
-    if (!urlValidation.ok) return urlValidation;
-
-    const sysTenantId = normalizeTenantId(tenantId || sys.tenantId);
-    let authSessionConfig = null;
-    const savedSeqRaw = sys.sequenceId && savedSequences.has(sys.sequenceId)
-      ? savedSequences.get(sys.sequenceId)
-      : null;
-    const savedSeq = savedSeqRaw && (!authEnabled || normalizeTenantId(savedSeqRaw.tenantId) === sysTenantId)
-      ? normalizeLoginSequence(savedSeqRaw)
-      : null;
-    const hasAuthConfig = Boolean(
-      sys.sequenceId ||
-      savedSeq ||
-      sys.recordedSessionId ||
-      sys.loginUrl ||
-      sys.username
-    );
-    if (hasAuthConfig) {
-      const effectiveVars = Array.from(getTenantSystemVariablesMap(systemVariables, sysTenantId).values());
-      authSessionConfig = {
-        targetUrl: sys.targetUrl,
-        ...(sys.recordedSessionId ? { recordedSessionId: sys.recordedSessionId } : {}),
-        ...(sys.sequenceId ? { sequenceId: sys.sequenceId } : {}),
-        ...(savedSeq ? { loginSequence: savedSeq } : {}),
-        ...(sys.loginUrl ? { loginUrl: sys.loginUrl } : {}),
-        ...(sys.username ? { username: sys.username } : {}),
-        ...(effectiveVars.length > 0 ? { systemVariables: effectiveVars } : {})
-      };
+    const preGuardTargetsSet = new Set(Array.isArray(sys.targets) ? sys.targets : []);
+    if (sys.loginUrl) preGuardTargetsSet.add(sys.loginUrl);
+    if (sys.sequenceId && savedSequences.has(sys.sequenceId)) {
+      const preSeq = savedSequences.get(sys.sequenceId);
+      if (!authEnabled || normalizeTenantId(preSeq?.tenantId) === sysTenantId) {
+        if (preSeq?.targetUrl) preGuardTargetsSet.add(preSeq.targetUrl);
+        if (Array.isArray(preSeq?.actions)) {
+          for (const act of preSeq.actions) {
+            const u = act?.type === 'click_button' ? act.submitUrl : act?.url;
+            if (typeof u === 'string' && /^https?:\/\//i.test(u.trim())) {
+              preGuardTargetsSet.add(u.trim());
+            }
+          }
+        }
+      }
     }
 
-    const effectiveProfile = typeof sys.profile === 'string' && sys.profile.trim() ? sys.profile.trim() : 'smart';
-    const isDeviceProfile = effectiveProfile.toLowerCase() === 'device' || DEVICE_PROFILE_ALIASES.has(effectiveProfile.toLowerCase());
-    const parsedCat = parseValidatedDeviceCategory(sys.deviceCategory || 'all');
-    const effectiveDeviceCat = parsedCat.valid ? parsedCat.category : 'all';
-    const effectiveDeviceMode = Boolean(sys.deviceMode) || isDeviceProfile || effectiveDeviceCat !== 'all';
-
-    const scanId = crypto.randomUUID();
-    const job = {
-      id: scanId,
-      tenantId: tenantId || sys.tenantId || 'default',
-      status: 'running',
-      progress: 0,
-      phase: 'initializing',
-      targetSystemId: sys.id,
-      scanMode: runMode === 'open_issues_only' ? 'open_issues_only' : 'full_profile',
-      targets: [...sys.targets],
-      profile: effectiveProfile,
-      deviceMode: effectiveDeviceMode,
-      deviceCategory: effectiveDeviceCat,
-      spa: Boolean(sys.spa),
-      oastMode: OAST_SCAN_MODES_SET.has(String(sys.oastMode || '').toLowerCase()) ? String(sys.oastMode).toLowerCase() : 'auto',
-      oastRelay: null,
-      forceAll: Boolean(sys.forceAll),
+    const preGuardCtx = buildScanGuardContext({
+      tenantId: sysTenantId,
+      principal,
+      targets: (authEnabled || deployedMode || requireDomainVerification) ? Array.from(preGuardTargetsSet) : [],
       allowPrivate: Boolean(sys.allowPrivate),
-      noiseProfile: sys.noiseProfile && Object.hasOwn(NOISE_PROFILES, sys.noiseProfile) ? sys.noiseProfile : null,
-      agent: Boolean(sys.agentMode),
-      goal: sys.goal || null,
-      maxDepth: Number.isFinite(Number(sys.maxDepth)) ? Math.max(0, Math.min(Math.floor(Number(sys.maxDepth)), 5)) : 3,
-      concurrency: Math.max(1, Math.min(Number(sys.concurrency) || 5, 10)),
-      timeout: Math.max(1000, Math.min(Number(sys.timeout) || 10000, 60000)),
-      auth: sys.authHeader || null,
-      headers: sys.customHeaders || {},
-      techOverride: Array.isArray(sys.techOverride) ? [...sys.techOverride] : null,
-      noHistory: false,
-      sourceIp: sys.sourceIp || null,
-      sourceIpMap: null,
-      checks: Array.isArray(checks) && checks.length > 0 ? [...checks] : null,
-      authSessionConfig,
-      authSession: null,
-      oastInteractions: [],
-      oastInteractionsTruncated: false,
-      oastSummary: null,
-      createdAt: new Date().toISOString(),
-      events: [],
-      clients: new Set(),
-      result: null,
-      error: null
-    };
+      skipQuota: typeof dbRepos?.scans?.reserveTenantScanSlot === 'function'
+    });
+    const scanId = crypto.randomUUID();
+    const releaseScanSlot = reserveTenantScanSlot(sysTenantId);
+    let dbReservationActive = false;
+    let scanCommitted = false;
+    try {
+      try {
+        await enforceScanDeploymentGuardrails(preGuardCtx);
+      } catch (guardErr) {
+        const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403;
+        return {
+          ok: false,
+          status,
+          payload: {
+            error: guardErr.message,
+            ...(guardErr?.code ? { code: guardErr.code } : {})
+          }
+        };
+      }
 
-    pruneJobs();
-    jobs.set(scanId, job);
-    setTaskTenant(`scan_${scanId}`, sysTenantId);
-    executeScanJob(job, buildExecutionContext());
+      const dbRes = await reserveDbScanSlot({
+        scanId,
+        tenantId: sysTenantId,
+        principal,
+        targets: Array.isArray(sys.targets) ? sys.targets : [],
+        resource: `target-system:${sys?.id || 'scan'}`
+      });
+      if (!dbRes.ok) {
+        return { ok: false, status: dbRes.status, payload: dbRes.payload };
+      }
+      dbReservationActive = dbRes.reserved;
 
-    return { ok: true, job };
+      const urlValidation = await validateTargetSystemUrls(sys, { checkDns: true });
+      if (!urlValidation.ok) return urlValidation;
+      try {
+        await enforceScanDeploymentGuardrails(
+          buildScanGuardContext({
+            tenantId: sysTenantId,
+            principal,
+            targets: urlValidation.targets || sys.targets,
+            resolvedIpsByTarget: urlValidation.resolvedIpsByTarget,
+            allowPrivate: Boolean(sys.allowPrivate),
+            skipQuota: true
+          })
+        );
+      } catch (guardErr) {
+        const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403;
+        return {
+          ok: false,
+          status,
+          payload: {
+            error: guardErr.message,
+            ...(guardErr?.code ? { code: guardErr.code } : {})
+          }
+        };
+      }
+      let authSessionConfig = null;
+      const savedSeqRaw = sys.sequenceId && savedSequences.has(sys.sequenceId)
+        ? savedSequences.get(sys.sequenceId)
+        : null;
+      const savedSeq = savedSeqRaw && (!authEnabled || normalizeTenantId(savedSeqRaw.tenantId) === sysTenantId)
+        ? normalizeLoginSequence(savedSeqRaw)
+        : null;
+      const hasAuthConfig = Boolean(
+        sys.sequenceId ||
+        savedSeq ||
+        sys.recordedSessionId ||
+        sys.loginUrl ||
+        sys.username
+      );
+      if (hasAuthConfig) {
+        const effectiveVars = Array.from(getTenantSystemVariablesMap(systemVariables, sysTenantId).values());
+        authSessionConfig = {
+          targetUrl: sys.targetUrl,
+          ...(sys.recordedSessionId ? { recordedSessionId: sys.recordedSessionId } : {}),
+          ...(sys.sequenceId ? { sequenceId: sys.sequenceId } : {}),
+          ...(savedSeq ? { loginSequence: savedSeq } : {}),
+          ...(sys.loginUrl ? { loginUrl: sys.loginUrl } : {}),
+          ...(sys.username ? { username: sys.username } : {}),
+          ...(effectiveVars.length > 0 ? { systemVariables: effectiveVars } : {})
+        };
+      }
+
+      const effectiveProfile = typeof sys.profile === 'string' && sys.profile.trim() ? sys.profile.trim() : 'smart';
+      const isDeviceProfile = effectiveProfile.toLowerCase() === 'device' || DEVICE_PROFILE_ALIASES.has(effectiveProfile.toLowerCase());
+      const parsedCat = parseValidatedDeviceCategory(sys.deviceCategory || 'all');
+      const effectiveDeviceCat = parsedCat.valid ? parsedCat.category : 'all';
+      const effectiveDeviceMode = Boolean(sys.deviceMode) || isDeviceProfile || effectiveDeviceCat !== 'all';
+
+      const job = {
+        id: scanId,
+        tenantId: tenantId || sys.tenantId || 'default',
+        createdBy: principal?.userId || principal?.keyId || null,
+        principal: principal
+          ? {
+              userId: principal.userId || null,
+              keyId: principal.keyId || null,
+              role: principal.role || null
+            }
+          : null,
+        status: 'running',
+        progress: 0,
+        phase: 'initializing',
+        targetSystemId: sys.id,
+        scanMode: runMode === 'open_issues_only' ? 'open_issues_only' : 'full_profile',
+        targets: [...sys.targets],
+        profile: effectiveProfile,
+        deviceMode: effectiveDeviceMode,
+        deviceCategory: effectiveDeviceCat,
+        spa: Boolean(sys.spa),
+        oastMode: OAST_SCAN_MODES_SET.has(String(sys.oastMode || '').toLowerCase()) ? String(sys.oastMode).toLowerCase() : 'auto',
+        oastRelay: null,
+        forceAll: Boolean(sys.forceAll),
+        allowPrivate: Boolean(sys.allowPrivate),
+        noiseProfile: sys.noiseProfile && Object.hasOwn(NOISE_PROFILES, sys.noiseProfile) ? sys.noiseProfile : null,
+        agent: Boolean(sys.agentMode),
+        goal: sys.goal || null,
+        maxDepth: Number.isFinite(Number(sys.maxDepth)) ? Math.max(0, Math.min(Math.floor(Number(sys.maxDepth)), 5)) : 3,
+        concurrency: Math.max(1, Math.min(Number(sys.concurrency) || 5, 10)),
+        timeout: Math.max(1000, Math.min(Number(sys.timeout) || 10000, 60000)),
+        auth: sys.authHeader || null,
+        headers: sys.customHeaders || {},
+        techOverride: Array.isArray(sys.techOverride) ? [...sys.techOverride] : null,
+        noHistory: false,
+        sourceIp: sys.sourceIp || null,
+        sourceIpMap: null,
+        checks: Array.isArray(checks) && checks.length > 0 ? [...checks] : null,
+        authSessionConfig,
+        authSession: null,
+        oastInteractions: [],
+        oastInteractionsTruncated: false,
+        oastSummary: null,
+        createdAt: new Date().toISOString(),
+        events: [],
+        clients: new Set(),
+        result: null,
+        error: null
+      };
+
+      pruneJobs();
+      jobs.set(scanId, job);
+      if (dbRepos?.scans?.saveScan) {
+        await ensureDbTenant(dbRepos, sysTenantId);
+        try {
+          await dbRepos.scans.saveScan({
+            scanId: job.id,
+            tenantId: sysTenantId,
+            createdBy: job.createdBy,
+            status: 'running',
+            targets: job.targets,
+            createdAt: job.createdAt
+          });
+        } catch {
+          jobs.delete(scanId);
+          if (deployedMode || dbReservationActive) {
+            return {
+              ok: false,
+              status: 503,
+              payload: {
+                error: 'Scan quota store unavailable',
+                code: 'QUOTA_STORE_UNAVAILABLE'
+              }
+            };
+          }
+        }
+      }
+      setTaskTenant(`scan_${scanId}`, sysTenantId);
+      scanCommitted = true;
+      releaseScanSlot();
+      executeScanJob(job, buildExecutionContext());
+
+      return { ok: true, job };
+    } finally {
+      if (dbReservationActive && !scanCommitted && typeof dbRepos?.scans?.releaseScanReservation === 'function') {
+        await dbRepos.scans.releaseScanReservation(sysTenantId, scanId).catch(() => {});
+      }
+      releaseScanSlot();
+    }
   }
 
   async function runDueScheduledTargetSystems() {
@@ -4431,6 +5781,9 @@ export function createAppServer(options = {}) {
       sys.updatedAt = nowDate.toISOString();
       if (!useInMemory) {
         savePersistedTargetSystems(historyDir, targetSystems);
+      }
+      if (dbRepos?.targetSystems?.upsertTargetSystem) {
+        await persistTargetSystemToDb(dbRepos, sys.tenantId || 'default', sys);
       }
 
       const runMode = sys.schedule.mode === 'full_profile' ? 'full_profile' : 'open_issues_only';
@@ -4516,10 +5869,35 @@ export function createAppServer(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
-    applySecurityHeaders(res);
+    let earlyBodyState = null;
+    if (typeof req?.pause !== 'function' && typeof req?.on === 'function' && req?.readable === undefined) {
+      const state = { chunks: [], ended: false, errored: null, active: true };
+      const onEarlyData = (chunk) => {
+        if (state.active) state.chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      };
+      const onEarlyEnd = () => {
+        if (state.active) state.ended = true;
+      };
+      const onEarlyError = (err) => {
+        if (state.active) state.errored = err || new Error('Stream read error');
+      };
+      state.detach = () => {
+        state.active = false;
+        req.removeListener?.('data', onEarlyData);
+        req.removeListener?.('end', onEarlyEnd);
+        req.removeListener?.('error', onEarlyError);
+      };
+      req.on('data', onEarlyData);
+      req.on('end', onEarlyEnd);
+      req.on('error', onEarlyError);
+      earlyBodyState = state;
+      req.__secscanEarlyBody = state;
+    }
+    try {
+      applySecurityHeaders(res, { isHttps: isHttpsRequest(req) });
 
     // ── Host & Origin validation on ALL requests ────────────────────────────
-    if (!isOriginAndHostAllowed(req)) {
+    if (!isHostAndOriginAllowed(req, hostOriginConfig)) {
       sendJson(res, 403, { error: 'Forbidden: Invalid Origin or Host header' });
       return;
     }
@@ -4541,6 +5919,17 @@ export function createAppServer(options = {}) {
     const pathname = parsedUrl.pathname;
     const method = req.method ? req.method.toUpperCase() : 'GET';
 
+    // Disable insecure demo SSO endpoint in production or whenever auth is enabled
+    if (pathname === '/api/auth/demo-login' && (process.env.NODE_ENV === 'production' || authEnabled)) {
+      sendJson(res, 404, { error: 'Not Found' });
+      return;
+    }
+
+    // Ensure lazy PostgreSQL initialization has completed for API endpoints
+    if (dbInitPromise && pathname.startsWith('/api/')) {
+      await ensureDbReady();
+    }
+
     // ── Opt-In Enterprise Auth / RBAC Middleware ────────────────────────────
     if (authEnabled && (pathname === '/healthz' || pathname.startsWith('/api/'))) {
       const authOutcome = await authMiddleware(req, res);
@@ -4551,9 +5940,75 @@ export function createAppServer(options = {}) {
       req.auth = { mode: 'local-single-user', authenticated: true };
     }
 
+    // ── General API & AI Endpoint Distributed Rate Limiting ─────────────────
+    const isScanStatusPoll =
+      method === 'GET' && /^\/api\/scan\/[a-zA-Z0-9_-]+(?:\/stream)?$/.test(pathname);
+    if (
+      pathname.startsWith('/api/') &&
+      pathname !== '/api/health' &&
+      pathname !== '/api/auth/status' &&
+      !isScanStatusPoll &&
+      !(method === 'POST' && (pathname === '/api/auth/login' || pathname === '/api/auth/refresh'))
+    ) {
+      const rlTenant = req.auth?.principal?.tenantId || null;
+      if (!(await checkEndpointRateLimit(req, res, 'api', null, rlTenant, pathname))) {
+        return;
+      }
+      if (method === 'POST' && (pathname.startsWith('/api/ai/') || pathname.startsWith('/api/advisor/'))) {
+        if (!(await checkEndpointRateLimit(req, res, 'ai', null, rlTenant, pathname))) {
+          return;
+        }
+      }
+    }
+
     // ── Health / Auth / Vault / Runners / P1-P3 Enterprise APIs ─────────────
     if (method === 'GET' && (pathname === '/healthz' || pathname === '/api/health')) {
-      sendJson(res, 200, { status: 'ok', authEnabled });
+      await ensureDbReady();
+      let storageOk = true;
+      const storageBackend = dbLayer?.backend || (dbRepos ? 'postgres' : (useInMemory ? 'memory' : 'file'));
+      if (dbLayer?.healthCheck) {
+        try {
+          const hc = await dbLayer.healthCheck();
+          storageOk = Boolean(hc?.ok);
+        } catch {
+          storageOk = false;
+        }
+      }
+      let l1Entries = 0;
+      let l2Healthy = false;
+      if (cache && typeof cache.healthCheck === 'function') {
+        try {
+          const cacheHc = await cache.healthCheck({ activePing: false });
+          l1Entries = Number(cacheHc?.l1?.entries ?? 0);
+          l2Healthy = Boolean(cacheHc?.l2?.healthy);
+        } catch {}
+      }
+      sendJson(res, storageOk ? 200 : 503, {
+        status: storageOk ? 'ok' : 'degraded',
+        authEnabled,
+        storage: { backend: storageBackend, ok: storageOk },
+        cache: { l1Entries, l2Healthy }
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/status') {
+      await ensureDbReady();
+      const storageBackend = dbLayer?.backend || (dbRepos ? 'postgres' : (useInMemory ? 'memory' : 'file'));
+      let cacheBackend = 'memory';
+      if (cache && typeof cache.healthCheck === 'function') {
+        try {
+          const cacheHc = await cache.healthCheck({ activePing: false });
+          if (cacheHc?.l2?.healthy) cacheBackend = 'redis+memory';
+        } catch {}
+      }
+      sendJson(res, 200, {
+        authEnabled,
+        deployedMode,
+        requireDomainVerification,
+        storageBackend,
+        cacheBackend
+      });
       return;
     }
 
@@ -4562,6 +6017,7 @@ export function createAppServer(options = {}) {
         sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
         return;
       }
+      await ensureDbReady();
       const body = await parseJsonBody(req, res);
       if (!body) return;
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -4571,24 +6027,72 @@ export function createAppServer(options = {}) {
       const rawEmail = typeof body.email === 'string' && body.email.trim() ? body.email.trim().toLowerCase() : null;
       const rawUserId = typeof body.userId === 'string' && body.userId.trim() ? body.userId.trim() : null;
       const rawPassword = typeof body.password === 'string' ? body.password : '';
+      const requestedTenantRaw = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : null;
+
+      const loginRlKey = `login:${getClientIp(req)}:${(requestedTenantRaw || 'auto').toLowerCase()}:${(rawUserId || rawEmail || 'anon').toLowerCase()}`;
+      if (!(await checkEndpointRateLimit(req, res, 'login', loginRlKey, requestedTenantRaw, pathname))) {
+        return;
+      }
+
       if (!rawPassword || (!rawEmail && !rawUserId)) {
         sendJson(res, 400, { error: 'email (or userId) and password are required' });
         return;
       }
 
-      let resolvedTenantId = typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : null;
+      const lockoutKey = `acct:${(requestedTenantRaw || 'auto').toLowerCase()}:${(rawUserId || rawEmail).toLowerCase()}`;
+      if (options.disableRateLimit !== true && cache?.rateLimiter?.checkAuthLockout) {
+        try {
+          const lockState = await cache.rateLimiter.checkAuthLockout(lockoutKey);
+          if (lockState?.locked) {
+            const retrySec = Math.max(1, Number(lockState.retryAfterSec) || 60);
+            sendJson(
+              res,
+              429,
+              {
+                error: 'Too many failed login attempts. Account temporarily locked.',
+                retryAfterSec: retrySec
+              },
+              { 'Retry-After': String(retrySec) }
+            );
+            return;
+          }
+        } catch {}
+      }
+
+      const authenticateUserWithStore = (params) => (
+        typeof authStore.authenticateUserAsync === 'function'
+          ? authStore.authenticateUserAsync(params)
+          : authStore.authenticateUser(params)
+      );
+
+      let resolvedTenantId = requestedTenantRaw;
       let principal = null;
       if (!resolvedTenantId) {
         const matches = [];
-        for (const org of authStore.listOrgs()) {
-          const users = authStore.listUsers(org.tenantId);
-          for (const u of users) {
-            const matchesIdentity = rawUserId
-              ? u.userId === rawUserId
-              : (rawEmail ? u.email === rawEmail : false);
-            if (matchesIdentity) {
-              matches.push(org.tenantId);
-              break;
+        if (typeof authStore.findTenantsForIdentityAsync === 'function') {
+          const foundMatches = await authStore.findTenantsForIdentityAsync({
+            ...(rawUserId ? { userId: rawUserId } : {}),
+            ...(rawEmail ? { email: rawEmail } : {})
+          });
+          const seenTenants = new Set();
+          for (const item of Array.isArray(foundMatches) ? foundMatches : []) {
+            const tid = typeof item === 'string' ? item : item?.tenantId;
+            if (typeof tid === 'string' && tid.trim() && !seenTenants.has(tid)) {
+              seenTenants.add(tid);
+              matches.push(tid);
+            }
+          }
+        } else {
+          for (const org of authStore.listOrgs()) {
+            const users = authStore.listUsers(org.tenantId);
+            for (const u of users) {
+              const matchesIdentity = rawUserId
+                ? u.userId === rawUserId
+                : (rawEmail ? u.email === rawEmail : false);
+              if (matchesIdentity) {
+                matches.push(org.tenantId);
+                break;
+              }
             }
           }
         }
@@ -4596,7 +6100,7 @@ export function createAppServer(options = {}) {
           const authenticatedPrincipals = [];
           for (const candidateTenantId of matches) {
             try {
-              const candidatePrincipal = authStore.authenticateUser({
+              const candidatePrincipal = await authenticateUserWithStore({
                 tenantId: candidateTenantId,
                 ...(rawUserId ? { userId: rawUserId } : {}),
                 ...(rawEmail ? { email: rawEmail } : {}),
@@ -4608,6 +6112,9 @@ export function createAppServer(options = {}) {
             }
           }
           if (authenticatedPrincipals.length === 0) {
+            if (options.disableRateLimit !== true && cache?.rateLimiter?.recordAuthFailure) {
+              await cache.rateLimiter.recordAuthFailure(lockoutKey).catch(() => {});
+            }
             sendJson(res, 401, { error: 'Invalid credentials' });
             return;
           }
@@ -4623,26 +6130,167 @@ export function createAppServer(options = {}) {
 
       try {
         if (!principal) {
-          principal = authStore.authenticateUser({
+          principal = await authenticateUserWithStore({
             tenantId: resolvedTenantId,
             ...(rawUserId ? { userId: rawUserId } : {}),
             ...(rawEmail ? { email: rawEmail } : {}),
             password: rawPassword
           });
         }
+
+        if (cache?.rateLimiter?.clearAuthFailures) {
+          await cache.rateLimiter.clearAuthFailures(lockoutKey).catch(() => {});
+        }
+        if (dbRepos?.users?.resetLoginFailures) {
+          await dbRepos.users.resetLoginFailures(principal.tenantId, principal.userId).catch(() => {});
+        }
+
         const token = authStore.signSessionToken({
           tenantId: principal.tenantId,
           userId: principal.userId,
           role: principal.role
         });
-        sendJson(res, 200, {
-          token,
-          accessToken: token,
-          userId: principal.userId,
+        const refresh = await authStore.issueRefreshToken({
           tenantId: principal.tenantId,
-          email: principal.email,
-          role: principal.role
+          userId: principal.userId,
+          role: principal.role,
+          ipAddress: getClientIp(req),
+          userAgent: req.headers['user-agent'] || null
         });
+        const csrfToken = crypto.randomBytes(24).toString('hex');
+        const expiresIn = Math.floor((authStore.defaultTokenTtlMs || 3600_000) / 1000);
+        const setCookies = buildAuthCookies({
+          accessToken: token,
+          refreshToken: refresh.refreshToken,
+          csrfToken,
+          isHttps: isHttpsRequest(req)
+        });
+        sendJson(
+          res,
+          200,
+          {
+            token,
+            accessToken: token,
+            refreshToken: refresh.refreshToken,
+            csrfToken,
+            expiresIn,
+            userId: principal.userId,
+            tenantId: principal.tenantId,
+            email: principal.email,
+            role: principal.role
+          },
+          { 'Set-Cookie': setCookies }
+        );
+      } catch (err) {
+        if (options.disableRateLimit !== true && cache?.rateLimiter?.recordAuthFailure) {
+          await cache.rateLimiter.recordAuthFailure(lockoutKey).catch(() => {});
+        }
+        const status = err instanceof AuthRbacError ? err.statusCode : 401;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/logout') {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      const body = await parseOptionalJsonBody(req, res);
+      if (!body) return;
+
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : null;
+      const sessionToken = bearerToken || cookies.secscan_session || null;
+      const refreshToken = (typeof body.refreshToken === 'string' && body.refreshToken.trim())
+        ? body.refreshToken.trim()
+        : (cookies.secscan_refresh || null);
+
+      const p = req.auth?.principal || null;
+      if (sessionToken && sessionToken.includes('.')) {
+        await authStore.revokeSessionToken(sessionToken, {
+          tenantId: p?.tenantId || null,
+          userId: p?.userId || null,
+          reason: 'logout'
+        }).catch(() => {});
+      }
+      if (refreshToken) {
+        await authStore.revokeRefreshToken(refreshToken, {
+          tenantId: p?.tenantId || null
+        }).catch(() => {});
+      }
+
+      const clearCookies = buildClearAuthCookies(isHttpsRequest(req));
+      sendJson(res, 200, { loggedOut: true }, { 'Set-Cookie': clearCookies });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/refresh') {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      if (!(await checkEndpointRateLimit(req, res, 'login', `refresh:${getClientIp(req)}`, null, pathname))) {
+        return;
+      }
+      const body = await parseOptionalJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+
+      const cookies = parseCookieHeader(req.headers.cookie);
+      let rawRefreshToken = typeof body.refreshToken === 'string' && body.refreshToken.trim()
+        ? body.refreshToken.trim()
+        : null;
+
+      if (!rawRefreshToken && cookies.secscan_refresh) {
+        const csrfCookie = cookies.secscan_csrf || '';
+        const rawCsrfHeader = req.headers['x-csrf-token'];
+        const csrfHeader = Array.isArray(rawCsrfHeader) ? rawCsrfHeader[0] : String(rawCsrfHeader || '');
+        const aBuf = Buffer.from(csrfCookie, 'utf8');
+        const bBuf = Buffer.from(csrfHeader, 'utf8');
+        if (!csrfCookie || !csrfHeader || aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
+          sendJson(res, 403, { error: 'Missing or invalid CSRF token' });
+          return;
+        }
+        rawRefreshToken = cookies.secscan_refresh;
+      }
+
+      if (!rawRefreshToken) {
+        sendJson(res, 400, { error: 'refreshToken is required' });
+        return;
+      }
+
+      try {
+        const rotated = await authStore.rotateRefreshToken(rawRefreshToken, {
+          ipAddress: getClientIp(req),
+          userAgent: req.headers['user-agent'] || null
+        });
+        const csrfToken = crypto.randomBytes(24).toString('hex');
+        const setCookies = buildAuthCookies({
+          accessToken: rotated.accessToken,
+          refreshToken: rotated.refreshToken,
+          csrfToken,
+          isHttps: isHttpsRequest(req)
+        });
+        sendJson(
+          res,
+          200,
+          {
+            token: rotated.token,
+            accessToken: rotated.accessToken,
+            refreshToken: rotated.refreshToken,
+            csrfToken,
+            expiresIn: rotated.expiresIn,
+            userId: rotated.userId,
+            tenantId: rotated.tenantId,
+            role: rotated.role
+          },
+          { 'Set-Cookie': setCookies }
+        );
       } catch (err) {
         const status = err instanceof AuthRbacError ? err.statusCode : 401;
         sendJson(res, status, { error: err.message });
@@ -4652,9 +6300,17 @@ export function createAppServer(options = {}) {
 
     if (method === 'GET' && pathname === '/api/auth/me') {
       const p = req.auth?.principal || null;
+      const effectivePermissions = p
+        ? (Array.isArray(p.permissions)
+            ? p.permissions
+            : (authStore ? authStore.getPrincipalEffectivePermissions(p) : []))
+        : [...VALID_PERMISSIONS].sort();
       sendJson(res, 200, {
         authenticated: Boolean(req.auth?.authenticated),
         mode: req.auth?.mode || 'local-single-user',
+        permissions: effectivePermissions,
+        allowPermissions: p && Array.isArray(p.allowPermissions) ? p.allowPermissions : [],
+        denyPermissions: p && Array.isArray(p.denyPermissions) ? p.denyPermissions : [],
         ...(p ? {
           userId: p.userId || null,
           keyId: p.keyId || null,
@@ -4664,6 +6320,555 @@ export function createAppServer(options = {}) {
           principal: p
         } : {})
       });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/permissions') {
+      if (authEnabled && authStore) {
+        const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? req.auth?.principal?.tenantId;
+        const authz = requirePrincipalAuthz(req, res, null, requestedTenant);
+        if (!authz) return;
+        const rolePoliciesList = await authStore.listTenantRolePoliciesAsync(authz.tenantId);
+        const tenantRolePolicies = Object.fromEntries(
+          rolePoliciesList.map(rp => [rp.role, rp.permissions])
+        );
+        const p = req.auth?.principal || null;
+        const permissions = p && Array.isArray(p.permissions)
+          ? p.permissions
+          : (p ? authStore.getPrincipalEffectivePermissions(p) : []);
+        sendJson(res, 200, {
+          tenantId: authz.tenantId,
+          catalog: PERMISSION_CATALOG,
+          roles: ROLES,
+          editableRoles: EDITABLE_ROLES,
+          defaultRolePermissions: ROLE_PERMISSIONS,
+          tenantRolePolicies,
+          rolePolicies: rolePoliciesList,
+          permissions
+        });
+        return;
+      }
+
+      const tenantRolePolicies = {
+        admin: [...VALID_PERMISSIONS].sort(),
+        analyst: [...ROLE_PERMISSIONS.analyst].sort(),
+        viewer: [...ROLE_PERMISSIONS.viewer].sort(),
+        runner: [...ROLE_PERMISSIONS.runner].sort()
+      };
+      sendJson(res, 200, {
+        tenantId: 'default',
+        catalog: PERMISSION_CATALOG,
+        roles: ROLES,
+        editableRoles: EDITABLE_ROLES,
+        defaultRolePermissions: ROLE_PERMISSIONS,
+        tenantRolePolicies,
+        permissions: [...VALID_PERMISSIONS].sort()
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/roles') {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? req.auth.principal.tenantId;
+      const authz = requirePrincipalAuthz(req, res, 'users:manage', requestedTenant);
+      if (!authz) return;
+      const rolesList = await authStore.listTenantRolePoliciesAsync(authz.tenantId);
+      const policies = Object.fromEntries(rolesList.map(rp => [rp.role, rp.permissions]));
+      sendJson(res, 200, {
+        tenantId: authz.tenantId,
+        editableRoles: EDITABLE_ROLES,
+        roles: rolesList,
+        policies
+      });
+      return;
+    }
+
+    const rolePolicyMatch = pathname.match(/^\/api\/auth\/roles\/([^/]+)$/);
+    if (rolePolicyMatch && (method === 'PUT' || method === 'DELETE')) {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      let targetRole;
+      try {
+        targetRole = decodeURIComponent(rolePolicyMatch[1]).trim();
+      } catch {
+        sendJson(res, 400, { error: 'Invalid role name' });
+        return;
+      }
+
+      if (method === 'PUT') {
+        const body = await parseJsonBody(req, res);
+        if (!body) return;
+        if (typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { error: 'Request body must be a JSON object' });
+          return;
+        }
+        const requestedTenant = body.tenantId ?? parsedUrl.searchParams.get('tenantId') ?? req.auth.principal.tenantId;
+        const authz = requirePrincipalAuthz(req, res, 'users:manage', requestedTenant);
+        if (!authz) return;
+        if (body.permissions === undefined) {
+          sendJson(res, 400, { error: 'permissions array is required', code: 'INVALID_PERMISSION' });
+          return;
+        }
+        try {
+          const rolePolicy = await authStore.setRolePermissionsPersisted({
+            tenantId: authz.tenantId,
+            role: targetRole,
+            permissions: body.permissions,
+            updatedBy: authz.principal?.userId || authz.principal?.keyId || null,
+            actorRole: authz.principal?.role || null,
+            callerRole: authz.principal?.role || null,
+            callerPermissions: resolveCallerPermissionsList(authz.principal)
+          });
+          sendJson(res, 200, { tenantId: authz.tenantId, rolePolicy });
+        } catch (err) {
+          const status = err instanceof AuthRbacError ? err.statusCode : 400;
+          sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+        }
+        return;
+      }
+
+      const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? req.auth.principal.tenantId;
+      const authz = requirePrincipalAuthz(req, res, 'users:manage', requestedTenant);
+      if (!authz) return;
+      try {
+        const rolePolicy = await authStore.resetRolePermissionsPersisted({
+          tenantId: authz.tenantId,
+          role: targetRole,
+          updatedBy: authz.principal?.userId || authz.principal?.keyId || null,
+          actorRole: authz.principal?.role || null,
+          callerRole: authz.principal?.role || null,
+          callerPermissions: resolveCallerPermissionsList(authz.principal)
+        });
+        sendJson(res, 200, { tenantId: authz.tenantId, rolePolicy });
+      } catch (err) {
+        const status = err instanceof AuthRbacError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    if (pathname === '/api/auth/users' && (method === 'GET' || method === 'POST')) {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      if (method === 'GET') {
+        const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? req.auth.principal.tenantId;
+        const authz = requirePrincipalAuthz(req, res, 'users:manage', requestedTenant);
+        if (!authz) return;
+        const rolePoliciesList = await authStore.listTenantRolePoliciesAsync(authz.tenantId);
+        const rolePolicyMap = new Map(
+          rolePoliciesList.map(rp => [rp.role, rp.customized ? rp.permissions : null])
+        );
+        const userMap = new Map();
+        for (const u of authStore.listUsers(authz.tenantId)) {
+          userMap.set(u.userId, u);
+        }
+        if (dbRepos?.users?.listUsers) {
+          const dbUsers = await dbRepos.users.listUsers(authz.tenantId, { limit: 500 }).catch(() => []);
+          for (const u of dbUsers) {
+            const existing = userMap.get(u.userId);
+            const allowPermissions = Array.isArray(u.allowPermissions)
+              ? u.allowPermissions
+              : (existing?.allowPermissions || []);
+            const denyPermissions = Array.isArray(u.denyPermissions)
+              ? u.denyPermissions
+              : (existing?.denyPermissions || []);
+            userMap.set(u.userId, {
+              ...u,
+              allowPermissions,
+              denyPermissions
+            });
+          }
+        }
+        const enrichedUsers = Array.from(userMap.values()).map((u) => {
+          const allowPermissions = Array.isArray(u.allowPermissions) ? u.allowPermissions : [];
+          const denyPermissions = Array.isArray(u.denyPermissions) ? u.denyPermissions : [];
+          const effectivePermissions = resolveEffectivePermissions({
+            role: u.role,
+            rolePolicyPermissions: rolePolicyMap.get(u.role) ?? null,
+            allowPermissions,
+            denyPermissions
+          });
+          return {
+            ...u,
+            allowPermissions,
+            denyPermissions,
+            effectivePermissions
+          };
+        });
+        sendJson(res, 200, { tenantId: authz.tenantId, users: enrichedUsers });
+        return;
+      }
+
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = body.tenantId ?? req.auth.principal.tenantId;
+      const authz = requirePrincipalAuthz(req, res, 'users:manage', requestedTenant);
+      if (!authz) return;
+      try {
+        const user = await authStore.createUserPersisted({
+          ...(body.userId ? { userId: body.userId } : {}),
+          tenantId: authz.tenantId,
+          email: body.email ?? null,
+          password: body.password,
+          role: body.role || 'viewer',
+          ...(body.allowPermissions !== undefined ? { allowPermissions: body.allowPermissions } : {}),
+          ...(body.denyPermissions !== undefined ? { denyPermissions: body.denyPermissions } : {}),
+          callerRole: authz.principal?.role || null,
+          callerPermissions: resolveCallerPermissionsList(authz.principal)
+        });
+        sendJson(res, 201, { user });
+      } catch (err) {
+        const status = err instanceof AuthRbacError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    const userUpdateMatch = pathname.match(/^\/api\/auth\/users\/([^/]+)$/);
+    if (method === 'PATCH' && userUpdateMatch) {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      let targetUserId;
+      try {
+        targetUserId = decodeURIComponent(userUpdateMatch[1]).trim();
+      } catch {
+        sendJson(res, 400, { error: 'Invalid user ID' });
+        return;
+      }
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = body.tenantId ?? parsedUrl.searchParams.get('tenantId') ?? req.auth.principal.tenantId;
+      const authz = requirePrincipalAuthz(req, res, 'users:manage', requestedTenant);
+      if (!authz) return;
+      if (
+        body.role === undefined &&
+        body.disabled === undefined &&
+        body.allowPermissions === undefined &&
+        body.denyPermissions === undefined
+      ) {
+        sendJson(res, 400, { error: 'At least one of role, disabled, allowPermissions, or denyPermissions is required' });
+        return;
+      }
+      if (body.disabled !== undefined && typeof body.disabled !== 'boolean') {
+        sendJson(res, 400, { error: 'disabled must be a boolean', code: 'INVALID_DISABLED_FLAG' });
+        return;
+      }
+      try {
+        const updated = await authStore.updateUserPersisted(
+          authz.tenantId,
+          targetUserId,
+          {
+            ...(body.role !== undefined ? { role: body.role } : {}),
+            ...(body.disabled !== undefined ? { disabled: body.disabled } : {}),
+            ...(body.allowPermissions !== undefined ? { allowPermissions: body.allowPermissions } : {}),
+            ...(body.denyPermissions !== undefined ? { denyPermissions: body.denyPermissions } : {})
+          },
+          {
+            callerRole: authz.principal?.role || null,
+            callerPermissions: resolveCallerPermissionsList(authz.principal),
+            callerUserId: authz.principal?.userId || null
+          }
+        );
+        authStore.recordAudit({
+          tenantId: authz.tenantId,
+          actorId: authz.principal?.userId || authz.principal?.keyId || null,
+          actorRole: authz.principal?.role || null,
+          action: 'user.updated',
+          resource: `user:${targetUserId}`,
+          outcome: 'allowed',
+          statusCode: 200,
+          details: {
+            role: updated.role,
+            disabled: updated.disabled,
+            allowPermissions: updated.allowPermissions,
+            denyPermissions: updated.denyPermissions
+          }
+        });
+        sendJson(res, 200, { user: updated });
+      } catch (err) {
+        const status = err instanceof AuthRbacError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    if (pathname === '/api/auth/api-keys' && (method === 'GET' || method === 'POST')) {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      if (method === 'GET') {
+        const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? req.auth.principal.tenantId;
+        const authz = requirePrincipalAuthz(req, res, 'apikeys:manage', requestedTenant);
+        if (!authz) return;
+        const keyMap = new Map();
+        for (const k of authStore.listApiKeys(authz.tenantId)) {
+          keyMap.set(k.keyId, k);
+        }
+        if (dbRepos?.apiKeys?.listApiKeys) {
+          const dbKeys = await dbRepos.apiKeys.listApiKeys(authz.tenantId, { limit: 500 });
+          for (const k of dbKeys) {
+            if (!keyMap.has(k.keyId)) keyMap.set(k.keyId, k);
+          }
+        }
+        let apiKeys = Array.from(keyMap.values());
+        if (!isFullAdminKeyManager(authz.principal)) {
+          apiKeys = apiKeys.filter(k => k.userId && k.userId === authz.principal?.userId);
+        }
+        sendJson(res, 200, { tenantId: authz.tenantId, apiKeys });
+        return;
+      }
+
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = body.tenantId ?? req.auth.principal.tenantId;
+      const authz = requirePrincipalAuthz(req, res, 'apikeys:manage', requestedTenant);
+      if (!authz) return;
+
+      const callerRole = authz.principal?.role || 'viewer';
+      const isCallerAdmin = isFullAdminKeyManager(authz.principal);
+      let targetUserId = body.userId ?? null;
+      if (!isCallerAdmin) {
+        if (targetUserId !== null && (!authz.principal?.userId || targetUserId !== authz.principal.userId)) {
+          sendJson(res, 403, { error: 'Only admins may create API keys for another user' });
+          return;
+        }
+        targetUserId = authz.principal?.userId || null;
+      }
+      const requestedRole = body.role !== undefined ? String(body.role).trim() : callerRole;
+      const allowedDelegated = ALLOWED_DELEGATED_ROLES[callerRole] || [];
+      if (!allowedDelegated.includes(requestedRole)) {
+        sendJson(res, 403, { error: 'API key role cannot exceed caller role' });
+        return;
+      }
+
+      const callerPermissions = resolveCallerPermissionsList(authz.principal);
+      const callerIsScoped = Array.isArray(authz.principal?.scopedPermissions);
+
+      try {
+        const apiKey = await authStore.createApiKeyPersisted({
+          tenantId: authz.tenantId,
+          userId: targetUserId,
+          role: requestedRole,
+          name: body.name || 'api-key',
+          ...(body.permissions !== undefined ? { permissions: body.permissions } : {}),
+          callerPermissions,
+          callerIsScoped,
+          callerRole,
+          ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt } : {}),
+          ...(body.expiresInMs !== undefined ? { expiresInMs: body.expiresInMs } : {})
+        });
+        sendJson(res, 201, { apiKey });
+      } catch (err) {
+        const status = err instanceof AuthRbacError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    const apiKeyDeleteMatch = pathname.match(/^\/api\/auth\/api-keys\/([^/]+)$/);
+    if (method === 'DELETE' && apiKeyDeleteMatch) {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      let keyId;
+      try {
+        keyId = decodeURIComponent(apiKeyDeleteMatch[1]).trim();
+      } catch {
+        sendJson(res, 400, { error: 'Invalid API key ID' });
+        return;
+      }
+      const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? req.auth.principal.tenantId;
+      const authz = requirePrincipalAuthz(req, res, 'apikeys:manage', requestedTenant);
+      if (!authz) return;
+      if (!isFullAdminKeyManager(authz.principal)) {
+        let existingKey = authStore.listApiKeys(authz.tenantId).find(k => k.keyId === keyId) || null;
+        if (!existingKey && dbRepos?.apiKeys?.getApiKeyById) {
+          existingKey = await dbRepos.apiKeys.getApiKeyById(authz.tenantId, keyId).catch(() => null);
+        }
+        if (existingKey && (!authz.principal?.userId || existingKey.userId !== authz.principal.userId)) {
+          sendJson(res, 403, { error: 'Only admins may revoke another user\'s API key' });
+          return;
+        }
+      }
+      try {
+        const revoked = await authStore.revokeApiKeyPersisted(authz.tenantId, keyId);
+        sendJson(res, 200, { revoked });
+      } catch (err) {
+        const status = err instanceof AuthRbacError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message });
+      }
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/audit') {
+      if (!authEnabled || !authStore) {
+        sendJson(res, 503, { error: 'Enterprise authentication is not enabled' });
+        return;
+      }
+      const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? req.auth.principal.tenantId;
+      const authz = requirePrincipalAuthz(req, res, 'audit:read', requestedTenant);
+      if (!authz) return;
+      const rawLimit = Number(parsedUrl.searchParams.get('limit') || 100);
+      const rawOffset = Number(parsedUrl.searchParams.get('offset') || 0);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.floor(rawLimit))) : 100;
+      const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+      const entries = dbRepos?.audit?.listAudit
+        ? await dbRepos.audit.listAudit({ tenantId: authz.tenantId, limit, offset })
+        : authStore.getAuditLog({ tenantId: authz.tenantId }).slice(offset, offset + limit);
+      const integrity = dbRepos?.audit?.verifyAuditChain
+        ? await dbRepos.audit.verifyAuditChain()
+        : authStore.verifyAuditLogIntegrity();
+      sendJson(res, 200, { tenantId: authz.tenantId, entries, integrity });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/targets/verify') {
+      const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+      const authz = requirePrincipalAuthz(req, res, 'targets:verify', requestedTenant);
+      if (!authz) return;
+      try {
+        const targets = await domainVerificationService.listTargets(authz.tenantId);
+        sendJson(res, 200, { tenantId: authz.tenantId, targets });
+      } catch (err) {
+        const status = err instanceof DomainVerificationError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/targets/verify/challenge') {
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = body.tenantId ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+      const authz = requirePrincipalAuthz(req, res, 'targets:verify', requestedTenant);
+      if (!authz) return;
+      if (!(await checkEndpointRateLimit(req, res, 'verifyDomain', null, authz.tenantId, pathname))) {
+        return;
+      }
+      try {
+        const challenge = await domainVerificationService.createChallenge({
+          tenantId: authz.tenantId,
+          domain: body.domain,
+          method: body.method || 'dns_txt',
+          createdBy: authz.principal?.userId || authz.principal?.keyId || 'local-operator'
+        });
+        if (authStore) {
+          authStore.recordAudit({
+            tenantId: authz.tenantId,
+            actorId: authz.principal?.userId || authz.principal?.keyId || null,
+            actorRole: authz.principal?.role || null,
+            action: 'target.verification_challenge_created',
+            resource: `domain:${challenge.domain}`,
+            outcome: 'allowed',
+            statusCode: 201,
+            details: { method: challenge.method }
+          });
+        }
+        sendJson(res, 201, { challenge });
+      } catch (err) {
+        const status = err instanceof DomainVerificationError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/targets/verify/check') {
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+      const requestedTenant = body.tenantId ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+      const authz = requirePrincipalAuthz(req, res, 'targets:verify', requestedTenant);
+      if (!authz) return;
+      if (!(await checkEndpointRateLimit(req, res, 'verifyDomain', null, authz.tenantId, pathname))) {
+        return;
+      }
+      try {
+        const result = await domainVerificationService.verifyChallenge({
+          tenantId: authz.tenantId,
+          domain: body.domain,
+          method: body.method
+        });
+        if (authStore) {
+          authStore.recordAudit({
+            tenantId: authz.tenantId,
+            actorId: authz.principal?.userId || authz.principal?.keyId || null,
+            actorRole: authz.principal?.role || null,
+            action: 'target.verified',
+            resource: `domain:${result.domain}`,
+            outcome: 'allowed',
+            statusCode: 200,
+            details: { method: result.method }
+          });
+        }
+        sendJson(res, 200, { target: result, verified: true });
+      } catch (err) {
+        const status = err instanceof DomainVerificationError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    const verifyDomainDeleteMatch = pathname.match(/^\/api\/targets\/verify\/([^/]+)$/);
+    if (method === 'DELETE' && verifyDomainDeleteMatch) {
+      let targetDomain;
+      try {
+        targetDomain = decodeURIComponent(verifyDomainDeleteMatch[1]).trim();
+      } catch {
+        sendJson(res, 400, { error: 'Invalid domain parameter' });
+        return;
+      }
+      const requestedTenant = parsedUrl.searchParams.get('tenantId') ?? (authEnabled ? req.auth.principal.tenantId : 'default');
+      const authz = requirePrincipalAuthz(req, res, 'targets:verify', requestedTenant);
+      if (!authz) return;
+      try {
+        const deleted = await domainVerificationService.deleteTarget(authz.tenantId, targetDomain);
+        if (authStore) {
+          authStore.recordAudit({
+            tenantId: authz.tenantId,
+            actorId: authz.principal?.userId || authz.principal?.keyId || null,
+            actorRole: authz.principal?.role || null,
+            action: 'target.verification_deleted',
+            resource: `domain:${targetDomain}`,
+            outcome: 'allowed',
+            statusCode: 200,
+            details: { deleted }
+          });
+        }
+        sendJson(res, 200, { deleted, tenantId: authz.tenantId, domain: targetDomain });
+      } catch (err) {
+        const status = err instanceof DomainVerificationError ? err.statusCode : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      }
       return;
     }
 
@@ -4678,6 +6883,9 @@ export function createAppServer(options = {}) {
         const authz = requirePrincipalAuthz(req, res, 'vault:read', requestedTenant);
         if (!authz) return;
         try {
+          if (dbRepos?.vault?.listSecrets) {
+            await syncVaultFromDb(dbRepos, authz.tenantId);
+          }
           const secrets = secretVault.listMetadata(authz.tenantId);
           const rotationStatus = secretVault.getRotationStatus(authz.tenantId);
           sendJson(res, 200, { tenantId: authz.tenantId, secrets, rotationStatus });
@@ -4700,6 +6908,18 @@ export function createAppServer(options = {}) {
         if (!authz) return;
         try {
           const meta = secretVault.set(authz.tenantId, body.name, body.value);
+          if (dbRepos?.vault?.upsertSecret) {
+            const encRecord = secretVault.getEncryptedRecord(authz.tenantId, meta.name);
+            if (encRecord) {
+              await ensureDbTenant(dbRepos, authz.tenantId);
+              await dbRepos.vault.upsertSecret({
+                tenantId: encRecord.tenantId,
+                name: encRecord.name,
+                envelope: encRecord.envelope,
+                maskedPreview: encRecord.maskedPreview
+              });
+            }
+          }
           if (authStore) {
             authStore.recordAudit({
               tenantId: authz.tenantId,
@@ -4737,7 +6957,11 @@ export function createAppServer(options = {}) {
           return;
         }
         try {
-          const deleted = secretVault.delete(authz.tenantId, secretName);
+          let deleted = secretVault.delete(authz.tenantId, secretName);
+          if (dbRepos?.vault?.deleteSecret) {
+            const dbDeleted = await dbRepos.vault.deleteSecret(authz.tenantId, secretName);
+            deleted = deleted || dbDeleted;
+          }
           if (authStore) {
             authStore.recordAudit({
               tenantId: authz.tenantId,
@@ -4767,6 +6991,9 @@ export function createAppServer(options = {}) {
       const authz = requirePrincipalAuthz(req, res, 'vault:read', requestedTenant);
       if (!authz) return;
       try {
+        if (dbRepos?.vault?.listSecrets) {
+          await syncVaultFromDb(dbRepos, authz.tenantId);
+        }
         const vaultStatus = secretVault.getRotationStatus(authz.tenantId);
         const sysVarStatus = inspectSystemVariablesRotationStatus(
           historyDir,
@@ -4835,8 +7062,26 @@ export function createAppServer(options = {}) {
       }
       try {
         const scopeTenant = authEnabled ? authz.tenantId : null;
+        if (dbRepos?.vault?.listSecrets) {
+          await syncVaultFromDb(dbRepos, scopeTenant || authz.tenantId);
+        }
 
         const vaultRes = secretVault.reencryptAll({ tenantId: scopeTenant });
+        if (dbRepos?.vault?.upsertSecret) {
+          const metas = secretVault.listMetadata(scopeTenant ?? authz.tenantId);
+          for (const m of metas) {
+            const enc = secretVault.getEncryptedRecord(m.tenantId, m.name);
+            if (enc) {
+              await ensureDbTenant(dbRepos, enc.tenantId);
+              await dbRepos.vault.upsertSecret({
+                tenantId: enc.tenantId,
+                name: enc.name,
+                envelope: enc.envelope,
+                maskedPreview: enc.maskedPreview
+              }).catch(() => {});
+            }
+          }
+        }
         let sysVarRes = {
           totalVariables: 0,
           rotatedCount: 0,
@@ -5122,10 +7367,24 @@ export function createAppServer(options = {}) {
           ? true
           : !['false', '0', 'no'].includes(String(rawIncludeExpired).trim().toLowerCase());
         try {
-          const items = triageStore.list(authz.tenantId, {
+          let items = triageStore.list(authz.tenantId, {
             status: statusFilter,
             includeExpired
           });
+          if (dbRepos?.triage?.listTriage) {
+            const dbItems = await dbRepos.triage.listTriage(authz.tenantId, {
+              ...(statusFilter ? { status: statusFilter } : {}),
+              limit: 500
+            }).catch(() => []);
+            const byFp = new Map(items.map(it => [it.fingerprint, it]));
+            const nowMs = Date.now();
+            for (const row of dbItems) {
+              if (!row?.fingerprint || byFp.has(row.fingerprint)) continue;
+              if (!includeExpired && row.expiresAt && Date.parse(row.expiresAt) <= nowMs) continue;
+              byFp.set(row.fingerprint, row);
+            }
+            items = Array.from(byFp.values());
+          }
           sendJson(res, 200, { tenantId: authz.tenantId, items });
         } catch (err) {
           const status = err instanceof TriageValidationError ? err.statusCode : 400;
@@ -5166,6 +7425,20 @@ export function createAppServer(options = {}) {
             title: body.title,
             updatedBy: authz.principal?.email || authz.principal?.userId || authz.principal?.keyId || 'local-operator'
           });
+          if (dbRepos?.triage?.upsertTriage) {
+            await ensureDbTenant(dbRepos, authz.tenantId);
+            await dbRepos.triage.upsertTriage({
+              tenantId: authz.tenantId,
+              fingerprint: item.fingerprint,
+              status: item.status,
+              reason: item.reason || '',
+              expiresAt: item.expiresAt || null,
+              checkId: item.checkId || null,
+              target: item.target || null,
+              title: item.title || null,
+              updatedBy: item.updatedBy || null
+            });
+          }
           if (authStore) {
             authStore.recordAudit({
               tenantId: authz.tenantId,
@@ -5210,7 +7483,11 @@ export function createAppServer(options = {}) {
           return;
         }
         try {
-          const deleted = triageStore.delete(authz.tenantId, fp);
+          let deleted = triageStore.delete(authz.tenantId, fp);
+          if (dbRepos?.triage?.deleteTriage) {
+            const dbDeleted = await dbRepos.triage.deleteTriage(authz.tenantId, fp);
+            deleted = deleted || dbDeleted;
+          }
           if (authStore) {
             authStore.recordAudit({
               tenantId: authz.tenantId,
@@ -5517,11 +7794,25 @@ export function createAppServer(options = {}) {
         const providerParam = (parsedUrl.searchParams.get('provider') || parsedUrl.searchParams.get('db') || '').trim();
         const dbUrlParam = (parsedUrl.searchParams.get('dbUrl') || parsedUrl.searchParams.get('feedUrl') || '').trim();
         const packagesParam = (parsedUrl.searchParams.get('packages') || parsedUrl.searchParams.get('pkg') || '').trim();
+        const overrideBlackoutParam = (parsedUrl.searchParams.get('overrideBlackout') || '').toLowerCase().trim();
+        const overrideBlackout = overrideBlackoutParam === '1' || overrideBlackoutParam === 'true' || overrideBlackoutParam === 'yes';
+
         const includeFeed =
           feedParam === '1' ||
           feedParam === 'true' ||
           feedParam === 'yes' ||
           Boolean(providerParam || dbUrlParam);
+        const willFetchExternalFeed = includeFeed || Boolean(providerParam) || Boolean(dbUrlParam);
+
+        const feedGuard = await guardCveFeedExecution(req, res, {
+          requiresCveSync: willFetchExternalFeed,
+          willFetchExternalFeed,
+          rawUrl: dbUrlParam,
+          provider: providerParam,
+          overrideBlackout,
+          action: 'cves:coverage'
+        });
+        if (!feedGuard.ok) return;
         const audit = await auditCveCoverage({
           techTags,
           ...(packagesParam ? { packages: packagesParam } : {}),
@@ -5530,7 +7821,12 @@ export function createAppServer(options = {}) {
           allowPrivate: defaultAllowPrivate,
           ...(scopeRules.length ? { scopeRules } : {}),
           ...(agentDnsResolver ? { dnsResolver: agentDnsResolver } : {}),
-          ...((dbUrlParam || options.cveFeedUrl) ? { feedUrl: dbUrlParam || options.cveFeedUrl } : {}),
+          ...(feedGuard.hasCustomUrl
+            ? {
+                feedUrl: feedGuard.feedUrl,
+                ...(feedGuard.deploymentGuardCheck ? { deploymentGuardCheck: feedGuard.deploymentGuardCheck } : {})
+              }
+            : (options.cveFeedUrl ? { feedUrl: options.cveFeedUrl } : {})),
           ...(options.fetcher ? { fetchImpl: options.fetcher } : {})
         });
         sendJson(res, 200, audit);
@@ -5561,9 +7857,39 @@ export function createAppServer(options = {}) {
         sendJson(res, 400, { error: 'techTags must be an array' });
         return;
       }
+      if (
+        (body.dbUrl !== undefined && body.dbUrl !== null && typeof body.dbUrl !== 'string') ||
+        (body.feedUrl !== undefined && body.feedUrl !== null && typeof body.feedUrl !== 'string')
+      ) {
+        sendJson(res, 400, { error: 'dbUrl/feedUrl must be a URL string' });
+        return;
+      }
       try {
-        const provider = body.provider || body.dbProvider || null;
-        const dbUrl = body.dbUrl || body.feedUrl || options.cveFeedUrl || null;
+        const rawProvider = body.provider ?? body.dbProvider ?? null;
+        const provider = typeof rawProvider === 'string'
+          ? rawProvider.trim()
+          : (rawProvider !== null && rawProvider !== undefined ? String(rawProvider).trim() : '');
+        const callerDbUrl = (typeof body.dbUrl === 'string' && body.dbUrl.trim())
+          ? body.dbUrl.trim()
+          : (typeof body.feedUrl === 'string' && body.feedUrl.trim() ? body.feedUrl.trim() : '');
+        const hasConfiguredFeedUrl = Boolean(callerDbUrl || options.cveFeedUrl);
+        const includeFeed = body.includeFeed !== undefined
+          ? Boolean(body.includeFeed)
+          : Boolean(isConfirmRoute && (provider || hasConfiguredFeedUrl));
+        const willFetchExternalFeed = includeFeed || Boolean(provider) || Boolean(callerDbUrl);
+        const requiresCveSync = isConfirmRoute || willFetchExternalFeed;
+
+        const feedGuard = await guardCveFeedExecution(req, res, {
+          requiresCveSync,
+          willFetchExternalFeed,
+          rawUrl: callerDbUrl,
+          provider,
+          overrideBlackout: body.overrideBlackout === true,
+          action: isConfirmRoute ? 'cves:confirm-db' : 'cves:audit'
+        });
+        if (!feedGuard.ok) return;
+
+        const dbUrl = feedGuard.hasCustomUrl ? feedGuard.feedUrl : (options.cveFeedUrl || null);
         const auditFn = isConfirmRoute ? confirmCveDatabaseCoverage : auditCveCoverage;
         const audit = await auditFn({
           advisories: body.advisories ?? null,
@@ -5571,11 +7897,12 @@ export function createAppServer(options = {}) {
           techTags: body.techTags ?? [],
           packages: body.packages ?? [],
           ...(provider ? { provider } : {}),
-          includeFeed: body.includeFeed !== undefined ? Boolean(body.includeFeed) : Boolean(isConfirmRoute && (provider || dbUrl)),
+          includeFeed,
           allowPrivate: defaultAllowPrivate,
           ...(scopeRules.length ? { scopeRules } : {}),
           ...(agentDnsResolver ? { dnsResolver: agentDnsResolver } : {}),
           ...(dbUrl ? { feedUrl: dbUrl } : {}),
+          ...(feedGuard.deploymentGuardCheck ? { deploymentGuardCheck: feedGuard.deploymentGuardCheck } : {}),
           ...(options.fetcher ? { fetchImpl: options.fetcher } : {})
         });
         sendJson(res, 200, audit);
@@ -5598,7 +7925,7 @@ export function createAppServer(options = {}) {
     }
 
     if ((method === 'PUT' || method === 'POST') && pathname === '/api/cves/db-sync/schedule') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'cves:sync');
       if (!authz) return;
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
@@ -5611,26 +7938,30 @@ export function createAppServer(options = {}) {
         : body;
       const rawDbUrl = typeof rawSched.dbUrl === 'string' && rawSched.dbUrl.trim()
         ? rawSched.dbUrl.trim()
-        : null;
-      let validatedDbUrl = rawSched.dbUrl !== undefined ? null : cveDbSyncState.schedule?.dbUrl;
-      if (rawDbUrl) {
-        const gated = validateAndGateUrl(rawDbUrl, {
-          allowPrivate: defaultAllowPrivate,
-          scopeRules,
-          normalizeBare: true
+        : (typeof rawSched.feedUrl === 'string' && rawSched.feedUrl.trim() ? rawSched.feedUrl.trim() : null);
+      const rawSchedProv = typeof rawSched.provider === 'string' ? rawSched.provider.trim() : '';
+      let validatedDbUrl = (rawSched.dbUrl !== undefined || rawSched.feedUrl !== undefined)
+        ? null
+        : cveDbSyncState.schedule?.dbUrl;
+      if (rawDbUrl || /^https?:\/\//i.test(rawSchedProv)) {
+        const feedGuard = await validateCallerCveFeedUrl(req, res, {
+          rawUrl: rawDbUrl || '',
+          provider: rawSchedProv,
+          overrideBlackout: body.overrideBlackout === true || rawSched.overrideBlackout === true,
+          checkBlackout: true,
+          action: 'cves:db-sync:schedule'
         });
-        if (!gated.ok) {
-          sendJson(res, gated.status, gated.payload);
-          return;
-        }
-        validatedDbUrl = gated.url;
+        if (!feedGuard.ok) return;
+        validatedDbUrl = feedGuard.feedUrl;
       }
 
       cveDbSyncState = normalizeCveDbSyncState(
         {
           schedule: {
             ...rawSched,
-            ...(rawSched.dbUrl !== undefined ? { dbUrl: validatedDbUrl } : {})
+            ...((rawSched.dbUrl !== undefined || rawSched.feedUrl !== undefined || /^https?:\/\//i.test(rawSchedProv))
+              ? { dbUrl: validatedDbUrl }
+              : {})
           }
         },
         cveDbSyncState
@@ -5643,6 +7974,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/cves/db-sync/run') {
+      const authz = requirePrincipalAuthz(req, res, 'cves:sync');
+      if (!authz) return;
       if (cveDbSyncInFlight) {
         sendJson(res, 429, { error: 'A CVE database sync comparison is already in progress' });
         return;
@@ -5663,17 +7996,20 @@ export function createAppServer(options = {}) {
       }
 
       if (body.schedule && typeof body.schedule === 'object' && !Array.isArray(body.schedule)) {
-        if (typeof body.schedule.dbUrl === 'string' && body.schedule.dbUrl.trim()) {
-          const gatedSchedUrl = validateAndGateUrl(body.schedule.dbUrl.trim(), {
-            allowPrivate: defaultAllowPrivate,
-            scopeRules,
-            normalizeBare: true
+        const schedDbUrl = typeof body.schedule.dbUrl === 'string' && body.schedule.dbUrl.trim()
+          ? body.schedule.dbUrl.trim()
+          : (typeof body.schedule.feedUrl === 'string' && body.schedule.feedUrl.trim() ? body.schedule.feedUrl.trim() : '');
+        const schedProv = typeof body.schedule.provider === 'string' ? body.schedule.provider.trim() : '';
+        if (schedDbUrl || /^https?:\/\//i.test(schedProv)) {
+          const schedFeedGuard = await validateCallerCveFeedUrl(req, res, {
+            rawUrl: schedDbUrl,
+            provider: schedProv,
+            overrideBlackout: body.overrideBlackout === true || body.schedule.overrideBlackout === true,
+            checkBlackout: true,
+            action: 'cves:db-sync:run'
           });
-          if (!gatedSchedUrl.ok) {
-            sendJson(res, gatedSchedUrl.status, gatedSchedUrl.payload);
-            return;
-          }
-          body.schedule.dbUrl = gatedSchedUrl.url;
+          if (!schedFeedGuard.ok) return;
+          body.schedule.dbUrl = schedFeedGuard.feedUrl;
         }
         cveDbSyncState = normalizeCveDbSyncState({ schedule: body.schedule }, cveDbSyncState);
       }
@@ -5688,20 +8024,23 @@ export function createAppServer(options = {}) {
         ? body.packages
         : (cveDbSyncState.schedule?.packages || '');
 
-      let dbUrl = cveDbSyncState.schedule?.dbUrl || options.cveFeedUrl || null;
-      const explicitDbUrl = body.dbUrl ?? body.feedUrl;
-      if (typeof explicitDbUrl === 'string' && explicitDbUrl.trim()) {
-        const gated = validateAndGateUrl(explicitDbUrl.trim(), {
-          allowPrivate: defaultAllowPrivate,
-          scopeRules,
-          normalizeBare: true
-        });
-        if (!gated.ok) {
-          sendJson(res, gated.status, gated.payload);
-          return;
-        }
-        dbUrl = gated.url;
-      }
+      const includeFeed = body.includeFeed !== undefined ? Boolean(body.includeFeed) : true;
+      const explicitDbUrl = typeof (body.dbUrl ?? body.feedUrl) === 'string'
+        ? String(body.dbUrl ?? body.feedUrl).trim()
+        : '';
+      const candidateFeedUrl = explicitDbUrl || (includeFeed ? (cveDbSyncState.schedule?.dbUrl || '') : '');
+      const feedGuard = await validateCallerCveFeedUrl(req, res, {
+        rawUrl: candidateFeedUrl,
+        provider,
+        overrideBlackout: body.overrideBlackout === true,
+        checkBlackout: true,
+        action: 'cves:db-sync:run'
+      });
+      if (!feedGuard.ok) return;
+
+      const dbUrl = feedGuard.hasCustomUrl
+        ? feedGuard.feedUrl
+        : (cveDbSyncState.schedule?.dbUrl || options.cveFeedUrl || null);
 
       cveDbSyncInFlight = true;
       try {
@@ -5712,10 +8051,11 @@ export function createAppServer(options = {}) {
           dbUrl,
           advisories: body.advisories ?? null,
           externalPayload: body.externalPayload ?? null,
-          includeFeed: body.includeFeed !== undefined ? Boolean(body.includeFeed) : true,
+          includeFeed,
           allowPrivate: defaultAllowPrivate,
           ...(scopeRules.length ? { scopeRules } : {}),
           ...(agentDnsResolver ? { dnsResolver: agentDnsResolver } : {}),
+          ...(feedGuard.deploymentGuardCheck ? { deploymentGuardCheck: feedGuard.deploymentGuardCheck } : {}),
           ...(options.fetcher ? { fetchImpl: options.fetcher } : {}),
           trigger: 'manual'
         });
@@ -5804,7 +8144,7 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/cves/labs/scaffold ────────────────────────────────────
     if (method === 'POST' && pathname === '/api/cves/labs/scaffold') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'scaffold:write');
       if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
@@ -5837,7 +8177,7 @@ export function createAppServer(options = {}) {
 
     // ── API: GET /api/system/pc-audit ────────────────────────────────────────
     if (method === 'GET' && pathname === '/api/system/pc-audit') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'system:pc-audit');
       if (!authz) return;
       if (pcLocalAuditInFlight) {
         sendJson(res, 429, { error: 'A local PC security audit is already in progress.' });
@@ -5857,6 +8197,11 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/templates/run ─────────────────────────────────────────
     if (method === 'POST' && pathname === '/api/templates/run') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
+      if (!(await checkEndpointRateLimit(req, res, 'scan', null, authz.tenantId, pathname))) {
+        return;
+      }
       const body = await parseJsonBody(req, res);
       if (!body) return;
       if (typeof body !== 'object' || Array.isArray(body)) {
@@ -5865,6 +8210,16 @@ export function createAppServer(options = {}) {
       }
       if (!body.template || (typeof body.template !== 'string' && typeof body.template !== 'object')) {
         sendJson(res, 400, { error: 'template (YAML/JSON string or object) is required' });
+        return;
+      }
+      const blackoutGate = enforceScanBlackoutPolicy({
+        principal: authz.principal,
+        overrideBlackout: body.overrideBlackout === true,
+        tenantId: authz.tenantId,
+        resource: 'templates:run'
+      });
+      if (!blackoutGate.ok) {
+        sendJson(res, blackoutGate.status, blackoutGate.payload);
         return;
       }
       const rawTargetUrl = body.targetUrl ?? body.target ?? '';
@@ -5879,9 +8234,44 @@ export function createAppServer(options = {}) {
         return;
       }
 
+      const tplDnsCheck = await prevalidateResolvedTarget(gated.url, {
+        allowPrivate: effectiveAllowPrivate,
+        scopeRules,
+        dnsResolver: agentDnsResolver
+      });
+      if (!tplDnsCheck.ok) {
+        sendJson(res, tplDnsCheck.status, tplDnsCheck.payload);
+        return;
+      }
+      const tplResolvedIps = new Map();
+      if (Array.isArray(tplDnsCheck.preDns?.resolvedIps)) {
+        tplResolvedIps.set(gated.url, tplDnsCheck.preDns.resolvedIps);
+      }
+      try {
+        await enforceScanDeploymentGuardrails(
+          buildScanGuardContext({
+            tenantId: authz.tenantId,
+            principal: authz.principal,
+            targets: [gated.url],
+            resolvedIpsByTarget: tplResolvedIps,
+            allowPrivate: effectiveAllowPrivate
+          })
+        );
+      } catch (guardErr) {
+        const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403;
+        sendJson(res, status, { error: guardErr.message, ...(guardErr?.code ? { code: guardErr.code } : {}) });
+        return;
+      }
+
+      const tplDeploymentGuard = createDeploymentHopGuard({
+        authz,
+        allowPrivate: effectiveAllowPrivate,
+        action: 'templates:run'
+      });
       const governedFetch = createGovernedFetch({
         ...(scopeRules.length ? { scopeRules } : {}),
         ...(agentDnsResolver ? { dnsResolver: agentDnsResolver } : {}),
+        ...(tplDeploymentGuard ? { deploymentGuardCheck: tplDeploymentGuard } : {}),
         ...(options.fetcher ? { fetcher: options.fetcher } : {}),
         enforceDnsValidation: true,
         allowPrivate: effectiveAllowPrivate,
@@ -5920,6 +8310,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/fingerprint ───────────────────────────────────────────
     if (method === 'POST' && pathname === '/api/fingerprint') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
 
@@ -5934,6 +8326,15 @@ export function createAppServer(options = {}) {
       const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
       const fetchTimeout = Math.max(1000, Math.min(Number(timeout) || 10000, 60000));
       const rawInputs = typeof target === 'string' && normalizeTargetInput(target) ? [target] : [];
+      if (!(await enforceOutboundRouteGuardrails(req, res, {
+        authz,
+        targets: rawInputs,
+        allowPrivate,
+        overrideBlackout: body.overrideBlackout === true,
+        action: 'fingerprint'
+      }))) {
+        return;
+      }
       const bareResolved = await resolveBareIpTargets(rawInputs, {
         allowPrivate,
         ...(scopeRules.length ? { scopeRules } : {}),
@@ -5953,6 +8354,7 @@ export function createAppServer(options = {}) {
 
       const targetUrl = validation.targets[0];
       const targetPinStore = new TargetPinStore({ allowPrivate });
+      const resolvedIpsByTarget = new Map();
       for (const candidateUrl of validation.targets) {
         const gate = evaluateAssetGate(candidateUrl, { rules: scopeRules });
         if (!gate.allowed) {
@@ -5968,12 +8370,31 @@ export function createAppServer(options = {}) {
           sendJson(res, 403, { error: preDns.reason, code: preDns.code });
           return;
         }
+        if (Array.isArray(preDns.resolvedIps) && preDns.resolvedIps.length > 0) {
+          resolvedIpsByTarget.set(candidateUrl, preDns.resolvedIps);
+        }
+      }
+      if (!(await enforceOutboundRouteGuardrails(req, res, {
+        authz,
+        targets: validation.targets,
+        resolvedIpsByTarget,
+        allowPrivate,
+        checkBlackout: false,
+        action: 'fingerprint'
+      }))) {
+        return;
       }
 
       const authHeaders = auth ? { Authorization: String(auth).trim() } : {};
+      const fpDeploymentGuard = createDeploymentHopGuard({
+        authz,
+        allowPrivate,
+        action: 'fingerprint'
+      });
       const governedFetch = createGovernedFetch({
         ...(scopeRules.length ? { scopeRules } : {}),
         ...(dnsResolver ? { dnsResolver } : {}),
+        ...(fpDeploymentGuard ? { deploymentGuardCheck: fpDeploymentGuard } : {}),
         ...(options.fetcher ? { fetcher: options.fetcher } : {}),
         enforceDnsValidation: true,
         allowPrivate,
@@ -6071,6 +8492,8 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/real-ip ───────────────────────────────────────────────
     if (method === 'POST' && pathname === '/api/real-ip') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
 
@@ -6084,6 +8507,15 @@ export function createAppServer(options = {}) {
       const normalizedTarget = typeof body.target === 'string' ? normalizeTargetInput(body.target) : '';
       if (!normalizedTarget) {
         sendJson(res, 400, { error: 'Target URL or domain is required.' });
+        return;
+      }
+      if (!(await enforceOutboundRouteGuardrails(req, res, {
+        authz,
+        targets: [normalizedTarget],
+        allowPrivate,
+        overrideBlackout: body.overrideBlackout === true,
+        action: 'real-ip'
+      }))) {
         return;
       }
 
@@ -6111,11 +8543,51 @@ export function createAppServer(options = {}) {
         sendJson(res, 403, { error: gate.reason, code: gate.code || 'TARGET_RULE_BLOCKED' });
         return;
       }
+      if (authEnabled || deployedMode || requireDomainVerification) {
+        const preDnsCheck = await prevalidateResolvedTarget(targetUrl, {
+          allowPrivate,
+          scopeRules,
+          dnsResolver
+        });
+        if (!preDnsCheck.ok) {
+          sendJson(res, preDnsCheck.status, preDnsCheck.payload);
+          return;
+        }
+        const resolvedIpsByTarget = new Map();
+        if (Array.isArray(preDnsCheck.preDns?.resolvedIps) && preDnsCheck.preDns.resolvedIps.length > 0) {
+          resolvedIpsByTarget.set(targetUrl, preDnsCheck.preDns.resolvedIps);
+        }
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: [targetUrl],
+          resolvedIpsByTarget,
+          allowPrivate,
+          checkBlackout: false,
+          action: 'real-ip'
+        }))) {
+          return;
+        }
+      }
 
       try {
+        let tenantAllowedCidrs = null;
+        if (deployedMode && !hasEffectivePermission(authz?.principal, 'admin:manage')) {
+          let tenantRec = null;
+          if (dbRepos?.tenants?.getTenant) {
+            tenantRec = await dbRepos.tenants.getTenant(authEnabled ? authz.tenantId : 'default').catch(() => null);
+          }
+          tenantAllowedCidrs = Array.isArray(tenantRec?.allowedCidrs) ? tenantRec.allowedCidrs : [];
+        }
+        const realIpDeploymentGuard = createDeploymentHopGuard({
+          authz,
+          allowPrivate,
+          action: 'real-ip'
+        });
         const report = await discoverWebsiteRealIp(targetUrl, {
           allowPrivate,
           rules: scopeRules,
+          ...(tenantAllowedCidrs !== null ? { allowedCidrs: tenantAllowedCidrs } : {}),
+          ...(realIpDeploymentGuard ? { deploymentGuardCheck: realIpDeploymentGuard } : {}),
           ...(dnsResolver ? { dnsResolver } : {}),
           ...(options.fetcher ? { fetchFn: options.fetcher } : {}),
           verifyCandidates: body.verifyCandidates !== false,
@@ -6123,7 +8595,9 @@ export function createAppServer(options = {}) {
         });
         sendJson(res, 200, report);
       } catch (err) {
-        const status = err.code === 'SSRF_POLICY_BLOCKED' || err.code === 'TARGET_RULE_BLOCKED' ? 403 : 400;
+        const status = err instanceof DeploymentGuardError
+          ? err.statusCode
+          : (err.code === 'SSRF_POLICY_BLOCKED' || err.code === 'TARGET_RULE_BLOCKED' || err.code === 'PRIVATE_TARGET_FORBIDDEN' || err.code === 'CLOUD_IMDS_BLOCKED' ? 403 : 400);
         sendJson(res, status, { error: `Real IP discovery failed: ${err.message}`, code: err.code || 'REAL_IP_ERROR' });
       }
       return;
@@ -6467,6 +8941,17 @@ export function createAppServer(options = {}) {
       if (!authz) return;
       const callerTenantId = authEnabled ? authz.tenantId : 'default';
 
+      const blackoutGate = enforceScanBlackoutPolicy({
+        principal: authz.principal,
+        overrideBlackout: body.overrideBlackout === true,
+        tenantId: callerTenantId,
+        resource: 'scan'
+      });
+      if (!blackoutGate.ok) {
+        sendJson(res, blackoutGate.status, blackoutGate.payload);
+        return;
+      }
+
       const {
         target,
         targets,
@@ -6538,6 +9023,10 @@ export function createAppServer(options = {}) {
         return;
       }
       const rawOastRelay = typeof oastRelay === 'string' ? oastRelay.trim() : '';
+      if ((effectiveOastMode === 'remote-relay' || effectiveOastMode === 'interactsh') && !rawOastRelay) {
+        sendJson(res, 400, { error: `oastRelay is required when oastMode is "${effectiveOastMode}"` });
+        return;
+      }
       const effectiveProfile = typeof profile === 'string' && profile.trim() ? profile.trim() : 'smart';
       const isDeviceProfile = effectiveProfile.toLowerCase() === 'device' || DEVICE_PROFILE_ALIASES.has(effectiveProfile.toLowerCase());
       const effectiveDeviceMode = Boolean(deviceMode) || isDeviceProfile || parsedCat.category !== 'all';
@@ -6548,24 +9037,6 @@ export function createAppServer(options = {}) {
         ? sourceIpMap
         : null;
       const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
-
-      let validatedOastRelay = null;
-      if (effectiveOastMode === 'remote-relay' || effectiveOastMode === 'interactsh' || rawOastRelay.length > 0) {
-        if (!rawOastRelay) {
-          sendJson(res, 400, { error: `oastRelay is required when oastMode is "${effectiveOastMode}"` });
-          return;
-        }
-        const relayCheck = await validateOastRelayUrl(rawOastRelay, {
-          allowPrivate,
-          scopeRules,
-          dnsResolver
-        });
-        if (!relayCheck.ok) {
-          sendJson(res, relayCheck.status, relayCheck.payload);
-          return;
-        }
-        validatedOastRelay = relayCheck.url;
-      }
 
       const headerValidation = validateCustomHeadersResult(headers);
       if (!headerValidation.valid) {
@@ -6620,385 +9091,574 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      // Concurrency check (max 3 concurrent scans) — enforced BEFORE any network probing or DNS resolution
-      const activeRunningJobsEarly = Array.from(jobs.values()).filter(
+      // Atomic pre-await slot check & reservation to prevent TOCTOU concurrency/quota races
+      const maxGlobalConcurrent = getMaxGlobalConcurrentScans();
+      const activeRunningJobsCount = Array.from(jobs.values()).filter(
         j => j.status === 'running'
-      );
-      if (activeRunningJobsEarly.length >= 3) {
+      ).length;
+      if (activeRunningJobsCount + pendingTotalScans >= maxGlobalConcurrent) {
         sendJson(res, 429, {
-          error: 'Maximum concurrent scans reached (3). Please wait for an existing scan to finish.'
+          error: `Maximum concurrent scans reached (${maxGlobalConcurrent}). Please wait for an existing scan to finish.`,
+          code: 'CONCURRENT_SCAN_LIMIT'
         });
         return;
       }
 
-      const bareResolved = await resolveBareIpTargets(rawInputTargets, {
+      const scanId = crypto.randomUUID();
+      const preGuardTargets = (authEnabled || deployedMode || requireDomainVerification)
+        ? (rawOastRelay ? [...rawInputTargets, rawOastRelay] : rawInputTargets)
+        : [];
+      const preGuardContext = buildScanGuardContext({
+        tenantId: callerTenantId,
+        principal: authz.principal,
+        targets: preGuardTargets,
         allowPrivate,
-        ...(scopeRules.length ? { scopeRules } : {}),
-        ...(options.fetcher ? { fetcher: options.fetcher } : {}),
-        ...(typeof options.tcpProbe === 'function' ? { tcpProbe: options.tcpProbe } : {}),
-        timeoutMs: Math.min(Math.max(1000, Number(timeout) || 10000), 3500),
-        ...(cleanSourceIp ? { sourceIp: cleanSourceIp } : {}),
-        ...(cleanSourceIpMap ? { sourceIpMap: cleanSourceIpMap } : {}),
-        ...(dnsResolver ? { dnsResolver } : {})
+        skipQuota: typeof dbRepos?.scans?.reserveTenantScanSlot === 'function'
       });
-      const validation = validateTargets(bareResolved.targets, { allowPrivate });
-      if (!validation.valid) {
-        sendJson(res, 400, {
-          error: validation.errors.join('; '),
-          errors: validation.errors
-        });
-        return;
-      }
+      const releaseScanSlot = reserveTenantScanSlot(callerTenantId);
+      let dbReservationActive = false;
+      let scanCommitted = false;
+      const releaseDbReservationIfUncommitted = async () => {
+        if (dbReservationActive && !scanCommitted && typeof dbRepos?.scans?.releaseScanReservation === 'function') {
+          dbReservationActive = false;
+          await dbRepos.scans.releaseScanReservation(callerTenantId, scanId).catch(() => {});
+        }
+      };
+      const finishScanError = async (status, payload) => {
+        await releaseDbReservationIfUncommitted();
+        releaseScanSlot();
+        sendJson(res, status, payload);
+      };
 
-      for (const validatedTarget of validation.targets) {
-        const gate = evaluateAssetGate(validatedTarget, { rules: scopeRules });
-        if (!gate.allowed) {
-          sendJson(res, 403, { error: gate.reason, code: gate.code || 'TARGET_RULE_BLOCKED' });
-          return;
-        }
-        const preDns = await resolveAndValidateTarget(validatedTarget, {
-          resolver: dnsResolver,
-          allowPrivate,
-          ...(cleanSourceIp ? { sourceIp: cleanSourceIp } : {}),
-          ...(cleanSourceIpMap ? { sourceIpMap: cleanSourceIpMap } : {})
-        });
-        if (!preDns.valid && preDns.code === 'INVALID_SOURCE_IP') {
-          sendJson(res, 400, { error: preDns.reason, code: preDns.code });
-          return;
-        }
-        if (!preDns.valid && preDns.code === 'DNS_REBIND_OR_PRIVATE_IP') {
-          sendJson(res, 403, { error: preDns.reason, code: preDns.code });
-          return;
-        }
-        if (preDns.valid && Array.isArray(preDns.resolvedIps) && preDns.resolvedIps.length > 0 && scopeRules.length) {
-          const postDnsGate = evaluateAssetGate(
-            { url: validatedTarget, hostname: preDns.hostname, resolvedIps: preDns.resolvedIps },
-            { rules: scopeRules }
-          );
-          if (!postDnsGate.allowed) {
-            sendJson(res, 403, { error: postDnsGate.reason, code: postDnsGate.code || 'TARGET_RULE_BLOCKED' });
-            return;
-          }
-        }
-      }
-
-      const hasAuthSessionObj = Boolean(authSession && typeof authSession === 'object' && !Array.isArray(authSession));
-      const rawSystemVariables = body.systemVariables ?? (hasAuthSessionObj ? authSession.systemVariables : null);
-      const scanVarsMap = getTenantSystemVariablesMap(systemVariables, callerTenantId);
-      if (rawSystemVariables) {
-        storeSystemVariables(scanVarsMap, rawSystemVariables);
-      }
-      const effectiveSecrets = secrets ?? (hasAuthSessionObj ? authSession.secrets : null);
-
-      if (loginUrl !== null && loginUrl !== undefined && typeof loginUrl !== 'string') {
-        sendJson(res, 400, { error: 'Invalid loginUrl: must be a URL string' });
-        return;
-      }
-      const effectiveLoginUrl = typeof loginUrl === 'string' && loginUrl.trim()
-        ? loginUrl.trim()
-        : (hasAuthSessionObj && typeof authSession.loginUrl === 'string' && authSession.loginUrl.trim()
-          ? authSession.loginUrl.trim()
-          : null);
-      let validatedLoginUrl = null;
-      if (effectiveLoginUrl) {
-        const resolvedLoginInfo = resolveUrlPlaceholders(effectiveLoginUrl, {
-          systemVariables: Array.from(scanVarsMap.values()),
-          secrets: effectiveSecrets
-        });
-        const loginCheck = validateAndGateUrl(resolvedLoginInfo.resolvedUrl, { allowPrivate, scopeRules, normalizeBare: false });
-        if (!loginCheck.ok) {
-          sendJson(res, loginCheck.status, loginCheck.payload);
-          return;
-        }
-        validatedLoginUrl = loginCheck.url;
-      }
-      let validatedAuthTargetUrl = null;
-      if (hasAuthSessionObj && typeof authSession.targetUrl === 'string' && authSession.targetUrl.trim()) {
-        const resolvedAuthTarget = resolveUrlPlaceholders(authSession.targetUrl, {
-          systemVariables: Array.from(scanVarsMap.values()),
-          secrets: effectiveSecrets
-        });
-        const authTargetCheck = validateAndGateUrl(resolvedAuthTarget.resolvedUrl, { allowPrivate, scopeRules, normalizeBare: false });
-        if (!authTargetCheck.ok) {
-          sendJson(res, authTargetCheck.status, authTargetCheck.payload);
-          return;
-        }
-        validatedAuthTargetUrl = authTargetCheck.url;
-      }
-
-      const cleanRecordedSessionId = typeof recordedSessionId === 'string' && recordedSessionId.trim()
-        ? recordedSessionId.trim()
-        : (hasAuthSessionObj && typeof authSession.recordedSessionId === 'string' && authSession.recordedSessionId.trim()
-          ? authSession.recordedSessionId.trim()
-          : null);
-      if (cleanRecordedSessionId && recordedSessions.has(cleanRecordedSessionId)) {
-        const recSess = recordedSessions.get(cleanRecordedSessionId);
-        if (authEnabled && normalizeTenantId(recSess?.tenantId) !== callerTenantId) {
-          sendJson(res, 403, { error: 'Cross-tenant access denied' });
-          return;
-        }
-      }
-      const rawSequenceId = sequenceId ?? (hasAuthSessionObj ? authSession.sequenceId : null);
-      const cleanSequenceId = typeof rawSequenceId === 'string' && rawSequenceId.trim()
-        ? rawSequenceId.trim()
-        : null;
-      const rawLoginSequence = loginSequence ?? (hasAuthSessionObj ? authSession.loginSequence : null);
-      const effectiveOtpConfig = otpConfig ?? (hasAuthSessionObj ? authSession.otpConfig : null);
-      const effectiveRestrictions = restrictions ?? (hasAuthSessionObj ? authSession.restrictions : null);
-      const effectiveSessionDetection = sessionDetection ?? (hasAuthSessionObj ? authSession.sessionDetection : null);
-
-      let savedSeqForScan = null;
-      if (cleanSequenceId && savedSequences.has(cleanSequenceId)) {
-        const candidateSeq = savedSequences.get(cleanSequenceId);
-        if (authEnabled && normalizeTenantId(candidateSeq?.tenantId) !== callerTenantId) {
-          sendJson(res, 403, { error: 'Cross-tenant access denied' });
-          return;
-        }
-        savedSeqForScan = candidateSeq;
-      }
-      let validatedLoginSequence = null;
-      if (rawLoginSequence !== null && rawLoginSequence !== undefined) {
+      try {
+        // Concurrency, permission & quota check — enforced BEFORE any OAST DNS probe or target resolution
         try {
-          const parsedSeq = parseLsrSequence(rawLoginSequence);
-          let matchingSaved = savedSeqForScan;
-          if (!matchingSaved && parsedSeq.sequenceId && savedSequences.has(parsedSeq.sequenceId)) {
-            const candidateSeq = savedSequences.get(parsedSeq.sequenceId);
-            if (authEnabled && normalizeTenantId(candidateSeq?.tenantId) !== callerTenantId) {
-              sendJson(res, 403, { error: 'Cross-tenant access denied' });
-              return;
-            }
-            matchingSaved = candidateSeq;
-          }
-          validatedLoginSequence = mergeSavedSequenceSecrets(parsedSeq, matchingSaved);
-        } catch (err) {
-          sendJson(res, 400, { error: err.message });
+          await enforceScanDeploymentGuardrails(preGuardContext);
+        } catch (guardErr) {
+          const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 429;
+          await finishScanError(status, { error: guardErr.message, ...(guardErr?.code ? { code: guardErr.code } : {}) });
           return;
         }
-      } else if (savedSeqForScan) {
-        validatedLoginSequence = normalizeLoginSequence(savedSeqForScan);
-      }
 
-      const effectiveScanSystemVariables = Array.from(scanVarsMap.values());
-      if (validatedLoginSequence) {
-        let resolvedSeqBaseUrl = null;
-        if (validatedLoginSequence.targetUrl) {
-          const resolvedSeqTarget = resolveUrlPlaceholders(validatedLoginSequence.targetUrl, {
-            systemVariables: effectiveScanSystemVariables,
-            secrets: effectiveSecrets ?? validatedLoginSequence.secrets
-          });
-          const seqTargetCheck = validateAndGateUrl(resolvedSeqTarget.resolvedUrl, {
+        if (!(await checkEndpointRateLimit(req, res, 'scan', null, callerTenantId, pathname))) {
+          await releaseDbReservationIfUncommitted();
+          releaseScanSlot();
+          return;
+        }
+
+        const dbRes = await reserveDbScanSlot({
+          scanId,
+          tenantId: callerTenantId,
+          principal: authz.principal,
+          targets: rawInputTargets,
+          resource: 'scan'
+        });
+        if (!dbRes.ok) {
+          await finishScanError(dbRes.status, dbRes.payload);
+          return;
+        }
+        dbReservationActive = dbRes.reserved;
+
+        let validatedOastRelay = null;
+        let oastRelayResolvedIps = [];
+        if (effectiveOastMode === 'remote-relay' || effectiveOastMode === 'interactsh' || rawOastRelay.length > 0) {
+          const relayCheck = await validateOastRelayUrl(rawOastRelay, {
             allowPrivate,
             scopeRules,
-            normalizeBare: true
+            dnsResolver
           });
-          if (!seqTargetCheck.ok) {
-            sendJson(res, seqTargetCheck.status, seqTargetCheck.payload);
+          if (!relayCheck.ok) {
+            await finishScanError(relayCheck.status, relayCheck.payload);
             return;
           }
-          const seqTargetDns = await prevalidateResolvedTarget(seqTargetCheck.url, {
+          validatedOastRelay = relayCheck.url;
+          if (Array.isArray(relayCheck.resolvedIps)) {
+            oastRelayResolvedIps = relayCheck.resolvedIps;
+          }
+        }
+
+        const bareResolved = await resolveBareIpTargets(rawInputTargets, {
+          allowPrivate,
+          ...(scopeRules.length ? { scopeRules } : {}),
+          ...(options.fetcher ? { fetcher: options.fetcher } : {}),
+          ...(typeof options.tcpProbe === 'function' ? { tcpProbe: options.tcpProbe } : {}),
+          timeoutMs: Math.min(Math.max(1000, Number(timeout) || 10000), 3500),
+          ...(cleanSourceIp ? { sourceIp: cleanSourceIp } : {}),
+          ...(cleanSourceIpMap ? { sourceIpMap: cleanSourceIpMap } : {}),
+          ...(dnsResolver ? { dnsResolver } : {})
+        });
+        const validation = validateTargets(bareResolved.targets, { allowPrivate });
+        if (!validation.valid) {
+          await finishScanError(400, {
+            error: validation.errors.join('; '),
+            errors: validation.errors
+          });
+          return;
+        }
+
+        const resolvedIpsByTarget = new Map();
+        for (const validatedTarget of validation.targets) {
+          const gate = evaluateAssetGate(validatedTarget, { rules: scopeRules });
+          if (!gate.allowed) {
+            await finishScanError(403, { error: gate.reason, code: gate.code || 'TARGET_RULE_BLOCKED' });
+            return;
+          }
+          const preDns = await resolveAndValidateTarget(validatedTarget, {
+            resolver: dnsResolver,
+            allowPrivate,
+            ...(cleanSourceIp ? { sourceIp: cleanSourceIp } : {}),
+            ...(cleanSourceIpMap ? { sourceIpMap: cleanSourceIpMap } : {})
+          });
+          if (!preDns.valid && preDns.code === 'INVALID_SOURCE_IP') {
+            await finishScanError(400, { error: preDns.reason, code: preDns.code });
+            return;
+          }
+          if (!preDns.valid && preDns.code === 'DNS_REBIND_OR_PRIVATE_IP') {
+            await finishScanError(403, { error: preDns.reason, code: preDns.code });
+            return;
+          }
+          if (Array.isArray(preDns.resolvedIps)) {
+            resolvedIpsByTarget.set(validatedTarget, preDns.resolvedIps);
+          }
+          if (preDns.valid && Array.isArray(preDns.resolvedIps) && preDns.resolvedIps.length > 0 && scopeRules.length) {
+            const postDnsGate = evaluateAssetGate(
+              { url: validatedTarget, hostname: preDns.hostname, resolvedIps: preDns.resolvedIps },
+              { rules: scopeRules }
+            );
+            if (!postDnsGate.allowed) {
+              await finishScanError(403, { error: postDnsGate.reason, code: postDnsGate.code || 'TARGET_RULE_BLOCKED' });
+              return;
+            }
+          }
+        }
+
+        if (validatedOastRelay && oastRelayResolvedIps.length > 0) {
+          resolvedIpsByTarget.set(validatedOastRelay, oastRelayResolvedIps);
+        }
+
+        try {
+          await enforceScanDeploymentGuardrails(
+            buildScanGuardContext({
+              tenantId: callerTenantId,
+              principal: authz.principal,
+              targets: validatedOastRelay ? [...validation.targets, validatedOastRelay] : validation.targets,
+              resolvedIpsByTarget,
+              allowPrivate,
+              skipQuota: true
+            })
+          );
+        } catch (guardErr) {
+          const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403;
+          await finishScanError(status, { error: guardErr.message, ...(guardErr?.code ? { code: guardErr.code } : {}) });
+          return;
+        }
+
+        const hasAuthSessionObj = Boolean(authSession && typeof authSession === 'object' && !Array.isArray(authSession));
+        const rawSystemVariables = body.systemVariables ?? (hasAuthSessionObj ? authSession.systemVariables : null);
+        const scanVarsMap = getTenantSystemVariablesMap(systemVariables, callerTenantId);
+        if (rawSystemVariables) {
+          storeSystemVariables(scanVarsMap, rawSystemVariables);
+        }
+        const effectiveSecrets = secrets ?? (hasAuthSessionObj ? authSession.secrets : null);
+
+        if (loginUrl !== null && loginUrl !== undefined && typeof loginUrl !== 'string') {
+          await finishScanError(400, { error: 'Invalid loginUrl: must be a URL string' });
+          return;
+        }
+        const effectiveLoginUrl = typeof loginUrl === 'string' && loginUrl.trim()
+          ? loginUrl.trim()
+          : (hasAuthSessionObj && typeof authSession.loginUrl === 'string' && authSession.loginUrl.trim()
+            ? authSession.loginUrl.trim()
+            : null);
+        const authGuardTargets = [];
+        const authResolvedIps = new Map();
+        const recordAuthGuardUrl = (u, resolvedIps = null) => {
+          if (u && !authGuardTargets.includes(u)) {
+            authGuardTargets.push(u);
+          }
+          if (u && Array.isArray(resolvedIps) && resolvedIps.length > 0) {
+            authResolvedIps.set(u, resolvedIps);
+          }
+        };
+
+        let validatedLoginUrl = null;
+        if (effectiveLoginUrl) {
+          const resolvedLoginInfo = resolveUrlPlaceholders(effectiveLoginUrl, {
+            systemVariables: Array.from(scanVarsMap.values()),
+            secrets: effectiveSecrets
+          });
+          const loginCheck = validateAndGateUrl(resolvedLoginInfo.resolvedUrl, { allowPrivate, scopeRules, normalizeBare: false });
+          if (!loginCheck.ok) {
+            await finishScanError(loginCheck.status, loginCheck.payload);
+            return;
+          }
+          const loginDns = await prevalidateResolvedTarget(loginCheck.url, {
             allowPrivate,
             scopeRules,
             dnsResolver,
             sourceIp: cleanSourceIp,
             sourceIpMap: cleanSourceIpMap
           });
-          if (!seqTargetDns.ok) {
-            sendJson(res, seqTargetDns.status, seqTargetDns.payload);
+          if (!loginDns.ok) {
+            await finishScanError(loginDns.status, loginDns.payload);
             return;
           }
-          resolvedSeqBaseUrl = seqTargetCheck.url;
-          if (!resolvedSeqTarget.hadPlaceholder) {
-            validatedLoginSequence.targetUrl = seqTargetCheck.url;
+          validatedLoginUrl = loginCheck.url;
+          recordAuthGuardUrl(loginCheck.url, loginDns.preDns?.resolvedIps);
+        }
+        let validatedAuthTargetUrl = null;
+        if (hasAuthSessionObj && typeof authSession.targetUrl === 'string' && authSession.targetUrl.trim()) {
+          const resolvedAuthTarget = resolveUrlPlaceholders(authSession.targetUrl, {
+            systemVariables: Array.from(scanVarsMap.values()),
+            secrets: effectiveSecrets
+          });
+          const authTargetCheck = validateAndGateUrl(resolvedAuthTarget.resolvedUrl, { allowPrivate, scopeRules, normalizeBare: false });
+          if (!authTargetCheck.ok) {
+            await finishScanError(authTargetCheck.status, authTargetCheck.payload);
+            return;
+          }
+          const authTargetDns = await prevalidateResolvedTarget(authTargetCheck.url, {
+            allowPrivate,
+            scopeRules,
+            dnsResolver,
+            sourceIp: cleanSourceIp,
+            sourceIpMap: cleanSourceIpMap
+          });
+          if (!authTargetDns.ok) {
+            await finishScanError(authTargetDns.status, authTargetDns.payload);
+            return;
+          }
+          validatedAuthTargetUrl = authTargetCheck.url;
+          recordAuthGuardUrl(authTargetCheck.url, authTargetDns.preDns?.resolvedIps);
+        }
+
+        const cleanRecordedSessionId = typeof recordedSessionId === 'string' && recordedSessionId.trim()
+          ? recordedSessionId.trim()
+          : (hasAuthSessionObj && typeof authSession.recordedSessionId === 'string' && authSession.recordedSessionId.trim()
+            ? authSession.recordedSessionId.trim()
+            : null);
+        if (cleanRecordedSessionId && recordedSessions.has(cleanRecordedSessionId)) {
+          const recSess = recordedSessions.get(cleanRecordedSessionId);
+          if (authEnabled && normalizeTenantId(recSess?.tenantId) !== callerTenantId) {
+            await finishScanError(403, { error: 'Cross-tenant access denied' });
+            return;
           }
         }
-        const seqActionsCheck = await validateSequenceActionUrls(validatedLoginSequence, {
+        const rawSequenceId = sequenceId ?? (hasAuthSessionObj ? authSession.sequenceId : null);
+        const cleanSequenceId = typeof rawSequenceId === 'string' && rawSequenceId.trim()
+          ? rawSequenceId.trim()
+          : null;
+        const rawLoginSequence = loginSequence ?? (hasAuthSessionObj ? authSession.loginSequence : null);
+        const effectiveOtpConfig = otpConfig ?? (hasAuthSessionObj ? authSession.otpConfig : null);
+        const effectiveRestrictions = restrictions ?? (hasAuthSessionObj ? authSession.restrictions : null);
+        const effectiveSessionDetection = sessionDetection ?? (hasAuthSessionObj ? authSession.sessionDetection : null);
+
+        let savedSeqForScan = null;
+        if (cleanSequenceId && savedSequences.has(cleanSequenceId)) {
+          const candidateSeq = savedSequences.get(cleanSequenceId);
+          if (authEnabled && normalizeTenantId(candidateSeq?.tenantId) !== callerTenantId) {
+            await finishScanError(403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+          savedSeqForScan = candidateSeq;
+        }
+        let validatedLoginSequence = null;
+        if (rawLoginSequence !== null && rawLoginSequence !== undefined) {
+          try {
+            const parsedSeq = parseLsrSequence(rawLoginSequence);
+            let matchingSaved = savedSeqForScan;
+            if (!matchingSaved && parsedSeq.sequenceId && savedSequences.has(parsedSeq.sequenceId)) {
+              const candidateSeq = savedSequences.get(parsedSeq.sequenceId);
+              if (authEnabled && normalizeTenantId(candidateSeq?.tenantId) !== callerTenantId) {
+                await finishScanError(403, { error: 'Cross-tenant access denied' });
+                return;
+              }
+              matchingSaved = candidateSeq;
+            }
+            validatedLoginSequence = mergeSavedSequenceSecrets(parsedSeq, matchingSaved);
+          } catch (err) {
+            await finishScanError(400, { error: err.message });
+            return;
+          }
+        } else if (savedSeqForScan) {
+          validatedLoginSequence = normalizeLoginSequence(savedSeqForScan);
+        }
+
+        const effectiveScanSystemVariables = Array.from(scanVarsMap.values());
+        if (validatedLoginSequence) {
+          let resolvedSeqBaseUrl = null;
+          if (validatedLoginSequence.targetUrl) {
+            const resolvedSeqTarget = resolveUrlPlaceholders(validatedLoginSequence.targetUrl, {
+              systemVariables: effectiveScanSystemVariables,
+              secrets: effectiveSecrets ?? validatedLoginSequence.secrets
+            });
+            const seqTargetCheck = validateAndGateUrl(resolvedSeqTarget.resolvedUrl, {
+              allowPrivate,
+              scopeRules,
+              normalizeBare: true
+            });
+            if (!seqTargetCheck.ok) {
+              await finishScanError(seqTargetCheck.status, seqTargetCheck.payload);
+              return;
+            }
+            const seqTargetDns = await prevalidateResolvedTarget(seqTargetCheck.url, {
+              allowPrivate,
+              scopeRules,
+              dnsResolver,
+              sourceIp: cleanSourceIp,
+              sourceIpMap: cleanSourceIpMap
+            });
+            if (!seqTargetDns.ok) {
+              await finishScanError(seqTargetDns.status, seqTargetDns.payload);
+              return;
+            }
+            resolvedSeqBaseUrl = seqTargetCheck.url;
+            recordAuthGuardUrl(seqTargetCheck.url, seqTargetDns.preDns?.resolvedIps);
+            if (!resolvedSeqTarget.hadPlaceholder) {
+              validatedLoginSequence.targetUrl = seqTargetCheck.url;
+            }
+          }
+          const seqActionsCheck = await validateSequenceActionUrls(validatedLoginSequence, {
+            allowPrivate,
+            scopeRules,
+            dnsResolver,
+            baseUrl: resolvedSeqBaseUrl || validatedAuthTargetUrl || validation.targets[0] || null,
+            sourceIp: cleanSourceIp,
+            sourceIpMap: cleanSourceIpMap,
+            systemVariables: effectiveScanSystemVariables,
+            secrets: effectiveSecrets ?? validatedLoginSequence.secrets
+          });
+          if (!seqActionsCheck.ok) {
+            await finishScanError(seqActionsCheck.status, seqActionsCheck.payload);
+            return;
+          }
+          for (const actionUrl of seqActionsCheck.validatedUrls || []) {
+            recordAuthGuardUrl(actionUrl, seqActionsCheck.resolvedIpsByTarget?.get(actionUrl) || null);
+          }
+        }
+
+        if (authGuardTargets.length > 0 && (authEnabled || deployedMode || requireDomainVerification)) {
+          try {
+            await enforceScanDeploymentGuardrails(
+              buildScanGuardContext({
+                tenantId: callerTenantId,
+                principal: authz.principal,
+                targets: authGuardTargets,
+                resolvedIpsByTarget: authResolvedIps,
+                allowPrivate,
+                skipQuota: true
+              })
+            );
+          } catch (guardErr) {
+            const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403;
+            await finishScanError(status, {
+              error: guardErr.message,
+              ...(guardErr?.code ? { code: guardErr.code } : {})
+            });
+            return;
+          }
+        }
+
+        const effectiveLoginContentType = loginContentType ?? loginType ?? (hasAuthSessionObj ? (authSession.loginContentType ?? authSession.loginType ?? null) : null);
+        const hasAuthSessionConfig = Boolean(
+          authSession ||
+          cleanRecordedSessionId ||
+          cleanSequenceId ||
+          validatedLoginSequence?.actions?.length ||
+          validatedLoginUrl ||
+          (username !== null && username !== undefined && String(username) !== '') ||
+          (password !== null && password !== undefined && String(password) !== '') ||
+          (Array.isArray(effectiveRestrictions) && effectiveRestrictions.length > 0) ||
+          (effectiveOtpConfig && typeof effectiveOtpConfig === 'object' && !Array.isArray(effectiveOtpConfig)) ||
+          (effectiveSecrets && (Array.isArray(effectiveSecrets) ? effectiveSecrets.length > 0 : (typeof effectiveSecrets === 'object' && Object.keys(effectiveSecrets).length > 0)))
+        );
+        const authSessionConfig = hasAuthSessionConfig
+          ? {
+              ...(hasAuthSessionObj ? authSession : {}),
+              ...(validatedAuthTargetUrl ? { targetUrl: validatedAuthTargetUrl } : {}),
+              ...(cleanRecordedSessionId ? { recordedSessionId: cleanRecordedSessionId } : {}),
+              ...(cleanSequenceId ? { sequenceId: cleanSequenceId } : {}),
+              ...(validatedLoginSequence ? { loginSequence: validatedLoginSequence } : {}),
+              ...(effectiveSecrets !== null && effectiveSecrets !== undefined ? { secrets: effectiveSecrets } : {}),
+              ...(effectiveScanSystemVariables.length > 0 ? { systemVariables: effectiveScanSystemVariables } : {}),
+              ...(effectiveOtpConfig !== null && effectiveOtpConfig !== undefined ? { otpConfig: effectiveOtpConfig } : {}),
+              ...(effectiveRestrictions !== null && effectiveRestrictions !== undefined ? { restrictions: effectiveRestrictions } : {}),
+              ...(effectiveSessionDetection !== null && effectiveSessionDetection !== undefined ? { sessionDetection: effectiveSessionDetection } : {}),
+              ...(validatedLoginUrl ? { loginUrl: validatedLoginUrl } : {}),
+              ...(username !== null && username !== undefined ? { username: String(username) } : {}),
+              ...(password !== null && password !== undefined ? { password: String(password) } : {}),
+              ...(loginType !== null && loginType !== undefined ? { loginType: String(loginType) } : {}),
+              ...(effectiveLoginContentType !== null && effectiveLoginContentType !== undefined
+                ? { loginContentType: String(effectiveLoginContentType) }
+                : {})
+            }
+          : null;
+
+        let resolvedTargetSystemId = typeof body.targetSystemId === 'string' && body.targetSystemId.trim()
+          ? body.targetSystemId.trim()
+          : null;
+        if (resolvedTargetSystemId && targetSystems.has(resolvedTargetSystemId)) {
+          const existingSys = targetSystems.get(resolvedTargetSystemId);
+          if (authEnabled && normalizeTenantId(existingSys?.tenantId) !== callerTenantId) {
+            await finishScanError(403, { error: 'Cross-tenant access denied' });
+            return;
+          }
+        }
+        const resolvedScanMode = body.scanMode === 'open_issues_only' ? 'open_issues_only' : 'full_profile';
+
+        if (body.saveAsTargetSystem && !resolvedTargetSystemId) {
+          try {
+            const saveOpts = typeof body.saveAsTargetSystem === 'object' && !Array.isArray(body.saveAsTargetSystem)
+              ? body.saveAsTargetSystem
+              : {};
+            const newSys = normalizeTargetSystem({
+              ...body,
+              ...saveOpts,
+              targetUrl: validation.targets[0],
+              targets: validation.targets,
+              profile: effectiveProfile,
+              deviceMode: effectiveDeviceMode,
+              deviceCategory: parsedCat.category,
+              allowPrivate,
+              noiseProfile: requestedNoiseProfile || 'balanced',
+              maxDepth: effectiveMaxDepth,
+              sequenceId: cleanSequenceId,
+              sequenceName: savedSeqForScan?.name || saveOpts.sequenceName || null,
+              recordedSessionId: cleanRecordedSessionId,
+              loginUrl: validatedLoginUrl,
+              username: username !== null && username !== undefined ? String(username) : null,
+              authHeader: typeof auth === 'string' && auth.trim() ? auth.trim() : null,
+              customHeaders: validatedCustomHeaders
+            });
+            newSys.tenantId = callerTenantId;
+            storeTargetSystem(targetSystems, newSys);
+            if (!useInMemory) {
+              savePersistedTargetSystems(historyDir, targetSystems);
+            }
+            if (dbRepos?.targetSystems?.upsertTargetSystem) {
+              await persistTargetSystemToDb(dbRepos, callerTenantId, newSys);
+            }
+            resolvedTargetSystemId = newSys.id;
+          } catch {}
+        }
+
+        const jobTenantId = callerTenantId;
+        const initialOastResolution = resolveAutoOastMode({
+          requestedMode: effectiveOastMode,
+          targets: validation.targets,
+          relayUrl: validatedOastRelay
+        });
+        const job = {
+          id: scanId,
+          tenantId: jobTenantId,
+          createdBy: authz.principal?.userId || authz.principal?.keyId || null,
+          principal: authz.principal
+            ? {
+                userId: authz.principal.userId || null,
+                keyId: authz.principal.keyId || null,
+                role: authz.principal.role || null
+              }
+            : null,
+          status: 'running',
+          progress: 0,
+          phase: 'initializing',
+          targetSystemId: resolvedTargetSystemId,
+          scanMode: resolvedScanMode,
+          targets: validation.targets,
+          profile: effectiveProfile,
+          deviceMode: effectiveDeviceMode,
+          deviceCategory: parsedCat.category,
+          spa: effectiveSpa,
+          oastMode: effectiveOastMode,
+          oastResolvedMode: initialOastResolution.effectiveMode || 'off',
+          oastResolutionReason: initialOastResolution.reason,
+          oastRelay: validatedOastRelay,
+          forceAll: Boolean(forceAll),
           allowPrivate,
-          scopeRules,
-          dnsResolver,
-          baseUrl: resolvedSeqBaseUrl || validatedAuthTargetUrl || validation.targets[0] || null,
+          noiseProfile: requestedNoiseProfile,
+          agent: Boolean(agent || agentMode),
+          goal: typeof goal === 'string' && goal.trim() ? goal.trim() : null,
+          maxDepth: effectiveMaxDepth,
+          concurrency: Math.max(1, Math.min(Number(concurrency) || 5, 10)),
+          timeout: Math.max(1000, Math.min(Number(timeout) || 10000, 60000)),
+          auth: typeof auth === 'string' && auth.trim() ? auth.trim() : null,
+          headers: validatedCustomHeaders,
+          techOverride: Array.isArray(techOverride)
+            ? techOverride
+            : typeof techOverride === 'string' && techOverride.trim()
+            ? techOverride.split(',').map(s => s.trim()).filter(Boolean)
+            : null,
+          noHistory: Boolean(noHistory),
           sourceIp: cleanSourceIp,
           sourceIpMap: cleanSourceIpMap,
-          systemVariables: effectiveScanSystemVariables,
-          secrets: effectiveSecrets ?? validatedLoginSequence.secrets
-        });
-        if (!seqActionsCheck.ok) {
-          sendJson(res, seqActionsCheck.status, seqActionsCheck.payload);
-          return;
-        }
-      }
+          checks: Array.isArray(body.checks)
+            ? body.checks.map(s => String(s).trim()).filter(Boolean)
+            : typeof body.checks === 'string' && body.checks.trim()
+              ? body.checks.split(',').map(s => s.trim()).filter(Boolean)
+              : null,
+          authSessionConfig,
+          authSession: null,
+          oastInteractions: [],
+          oastInteractionsTruncated: false,
+          oastSummary: null,
+          createdAt: new Date().toISOString(),
+          events: [],
+          clients: new Set(),
+          result: null,
+          error: null
+        };
 
-      const effectiveLoginContentType = loginContentType ?? loginType ?? (hasAuthSessionObj ? (authSession.loginContentType ?? authSession.loginType ?? null) : null);
-      const hasAuthSessionConfig = Boolean(
-        authSession ||
-        cleanRecordedSessionId ||
-        cleanSequenceId ||
-        validatedLoginSequence?.actions?.length ||
-        validatedLoginUrl ||
-        (username !== null && username !== undefined && String(username) !== '') ||
-        (password !== null && password !== undefined && String(password) !== '') ||
-        (Array.isArray(effectiveRestrictions) && effectiveRestrictions.length > 0) ||
-        (effectiveOtpConfig && typeof effectiveOtpConfig === 'object' && !Array.isArray(effectiveOtpConfig)) ||
-        (effectiveSecrets && (Array.isArray(effectiveSecrets) ? effectiveSecrets.length > 0 : (typeof effectiveSecrets === 'object' && Object.keys(effectiveSecrets).length > 0)))
-      );
-      const authSessionConfig = hasAuthSessionConfig
-        ? {
-            ...(hasAuthSessionObj ? authSession : {}),
-            ...(validatedAuthTargetUrl ? { targetUrl: validatedAuthTargetUrl } : {}),
-            ...(cleanRecordedSessionId ? { recordedSessionId: cleanRecordedSessionId } : {}),
-            ...(cleanSequenceId ? { sequenceId: cleanSequenceId } : {}),
-            ...(validatedLoginSequence ? { loginSequence: validatedLoginSequence } : {}),
-            ...(effectiveSecrets !== null && effectiveSecrets !== undefined ? { secrets: effectiveSecrets } : {}),
-            ...(effectiveScanSystemVariables.length > 0 ? { systemVariables: effectiveScanSystemVariables } : {}),
-            ...(effectiveOtpConfig !== null && effectiveOtpConfig !== undefined ? { otpConfig: effectiveOtpConfig } : {}),
-            ...(effectiveRestrictions !== null && effectiveRestrictions !== undefined ? { restrictions: effectiveRestrictions } : {}),
-            ...(effectiveSessionDetection !== null && effectiveSessionDetection !== undefined ? { sessionDetection: effectiveSessionDetection } : {}),
-            ...(validatedLoginUrl ? { loginUrl: validatedLoginUrl } : {}),
-            ...(username !== null && username !== undefined ? { username: String(username) } : {}),
-            ...(password !== null && password !== undefined ? { password: String(password) } : {}),
-            ...(loginType !== null && loginType !== undefined ? { loginType: String(loginType) } : {}),
-            ...(effectiveLoginContentType !== null && effectiveLoginContentType !== undefined
-              ? { loginContentType: String(effectiveLoginContentType) }
-              : {})
+        pruneJobs();
+        jobs.set(scanId, job);
+
+        if (dbRepos?.scans?.saveScan) {
+          await ensureDbTenant(dbRepos, jobTenantId);
+          try {
+            await dbRepos.scans.saveScan({
+              scanId: job.id,
+              tenantId: jobTenantId,
+              createdBy: job.createdBy,
+              status: 'running',
+              targets: job.targets,
+              createdAt: job.createdAt
+            });
+          } catch {
+            jobs.delete(scanId);
+            if (deployedMode || dbReservationActive) {
+              await finishScanError(503, {
+                error: 'Scan quota store unavailable',
+                code: 'QUOTA_STORE_UNAVAILABLE'
+              });
+              return;
+            }
           }
-        : null;
+        }
+        setTaskTenant(`scan_${scanId}`, jobTenantId);
+        scanCommitted = true;
+        releaseScanSlot();
 
-      // Concurrency check (max 3 concurrent scans)
-      const activeRunningJobs = Array.from(jobs.values()).filter(
-        j => j.status === 'running'
-      );
-      if (activeRunningJobs.length >= 3) {
-        sendJson(res, 429, {
-          error: 'Maximum concurrent scans reached (3). Please wait for an existing scan to finish.'
+        // Launch async scan
+        executeScanJob(job, buildExecutionContext());
+
+        sendJson(res, 202, {
+          scanId,
+          targets: validation.targets,
+          profile: job.profile,
+          deviceMode: job.deviceMode,
+          deviceCategory: job.deviceCategory,
+          allowPrivate,
+          spa: job.spa,
+          oastMode: job.oastMode,
+          oastResolvedMode: job.oastResolvedMode,
+          ...(job.oastRelay ? { oastRelay: redactEndpointQuery(job.oastRelay) } : {}),
+          ...(resolvedTargetSystemId ? { targetSystemId: resolvedTargetSystemId } : {}),
+          scanMode: resolvedScanMode
         });
         return;
+      } finally {
+        await releaseDbReservationIfUncommitted();
+        releaseScanSlot();
       }
-
-      let resolvedTargetSystemId = typeof body.targetSystemId === 'string' && body.targetSystemId.trim()
-        ? body.targetSystemId.trim()
-        : null;
-      if (resolvedTargetSystemId && targetSystems.has(resolvedTargetSystemId)) {
-        const existingSys = targetSystems.get(resolvedTargetSystemId);
-        if (authEnabled && normalizeTenantId(existingSys?.tenantId) !== callerTenantId) {
-          sendJson(res, 403, { error: 'Cross-tenant access denied' });
-          return;
-        }
-      }
-      const resolvedScanMode = body.scanMode === 'open_issues_only' ? 'open_issues_only' : 'full_profile';
-
-      if (body.saveAsTargetSystem && !resolvedTargetSystemId) {
-        try {
-          const saveOpts = typeof body.saveAsTargetSystem === 'object' && !Array.isArray(body.saveAsTargetSystem)
-            ? body.saveAsTargetSystem
-            : {};
-          const newSys = normalizeTargetSystem({
-            ...body,
-            ...saveOpts,
-            targetUrl: validation.targets[0],
-            targets: validation.targets,
-            profile: effectiveProfile,
-            deviceMode: effectiveDeviceMode,
-            deviceCategory: parsedCat.category,
-            allowPrivate,
-            noiseProfile: requestedNoiseProfile || 'balanced',
-            maxDepth: effectiveMaxDepth,
-            sequenceId: cleanSequenceId,
-            sequenceName: savedSeqForScan?.name || saveOpts.sequenceName || null,
-            recordedSessionId: cleanRecordedSessionId,
-            loginUrl: validatedLoginUrl,
-            username: username !== null && username !== undefined ? String(username) : null,
-            authHeader: typeof auth === 'string' && auth.trim() ? auth.trim() : null,
-            customHeaders: validatedCustomHeaders
-          });
-          newSys.tenantId = callerTenantId;
-          storeTargetSystem(targetSystems, newSys);
-          if (!useInMemory) {
-            savePersistedTargetSystems(historyDir, targetSystems);
-          }
-          resolvedTargetSystemId = newSys.id;
-        } catch {}
-      }
-
-      const scanId = crypto.randomUUID();
-      const jobTenantId = callerTenantId;
-      const initialOastResolution = resolveAutoOastMode({
-        requestedMode: effectiveOastMode,
-        targets: validation.targets,
-        relayUrl: validatedOastRelay
-      });
-      const job = {
-        id: scanId,
-        tenantId: jobTenantId,
-        status: 'running',
-        progress: 0,
-        phase: 'initializing',
-        targetSystemId: resolvedTargetSystemId,
-        scanMode: resolvedScanMode,
-        targets: validation.targets,
-        profile: effectiveProfile,
-        deviceMode: effectiveDeviceMode,
-        deviceCategory: parsedCat.category,
-        spa: effectiveSpa,
-        oastMode: effectiveOastMode,
-        oastResolvedMode: initialOastResolution.effectiveMode || 'off',
-        oastResolutionReason: initialOastResolution.reason,
-        oastRelay: validatedOastRelay,
-        forceAll: Boolean(forceAll),
-        allowPrivate,
-        noiseProfile: requestedNoiseProfile,
-        agent: Boolean(agent || agentMode),
-        goal: typeof goal === 'string' && goal.trim() ? goal.trim() : null,
-        maxDepth: effectiveMaxDepth,
-        concurrency: Math.max(1, Math.min(Number(concurrency) || 5, 10)),
-        timeout: Math.max(1000, Math.min(Number(timeout) || 10000, 60000)),
-        auth: typeof auth === 'string' && auth.trim() ? auth.trim() : null,
-        headers: validatedCustomHeaders,
-        techOverride: Array.isArray(techOverride)
-          ? techOverride
-          : typeof techOverride === 'string' && techOverride.trim()
-          ? techOverride.split(',').map(s => s.trim()).filter(Boolean)
-          : null,
-        noHistory: Boolean(noHistory),
-        sourceIp: cleanSourceIp,
-        sourceIpMap: cleanSourceIpMap,
-        checks: Array.isArray(body.checks)
-          ? body.checks.map(s => String(s).trim()).filter(Boolean)
-          : typeof body.checks === 'string' && body.checks.trim()
-            ? body.checks.split(',').map(s => s.trim()).filter(Boolean)
-            : null,
-        authSessionConfig,
-        authSession: null,
-        oastInteractions: [],
-        oastInteractionsTruncated: false,
-        oastSummary: null,
-        createdAt: new Date().toISOString(),
-        events: [],
-        clients: new Set(),
-        result: null,
-        error: null
-      };
-
-      pruneJobs();
-      jobs.set(scanId, job);
-      setTaskTenant(`scan_${scanId}`, jobTenantId);
-
-      // Launch async scan
-      executeScanJob(job, buildExecutionContext());
-
-      sendJson(res, 202, {
-        scanId,
-        targets: validation.targets,
-        profile: job.profile,
-        deviceMode: job.deviceMode,
-        deviceCategory: job.deviceCategory,
-        allowPrivate,
-        spa: job.spa,
-        oastMode: job.oastMode,
-        oastResolvedMode: job.oastResolvedMode,
-        ...(job.oastRelay ? { oastRelay: redactEndpointQuery(job.oastRelay) } : {}),
-        ...(resolvedTargetSystemId ? { targetSystemId: resolvedTargetSystemId } : {}),
-        scanMode: resolvedScanMode
-      });
-      return;
     }
 
     // ── API: GET /api/scan/:id/stream (SSE) ──────────────────────────────────
@@ -7010,6 +9670,30 @@ export function createAppServer(options = {}) {
       const job = jobs.get(scanId);
 
       if (!job) {
+        if (dbRepos?.scans?.getScanById) {
+          const dbScan = await dbRepos.scans.getScanById(authz.tenantId, scanId).catch(() => null);
+          if (dbScan) {
+            sendJson(res, 200, {
+              id: dbScan.scanId,
+              status: dbScan.status,
+              progress: dbScan.status === 'completed' ? 100 : 0,
+              phase: dbScan.status,
+              targets: dbScan.targets,
+              result: dbScan.status === 'completed'
+                ? {
+                    scanId: dbScan.scanId,
+                    targets: dbScan.targets,
+                    risk: dbScan.risk,
+                    stacks: dbScan.stacks,
+                    results: dbScan.results,
+                    completedAt: dbScan.completedAt
+                  }
+                : null,
+              error: null
+            });
+            return;
+          }
+        }
         sendJson(res, 404, { error: 'Scan job not found' });
         return;
       }
@@ -7056,6 +9740,30 @@ export function createAppServer(options = {}) {
       const job = jobs.get(scanId);
 
       if (!job) {
+        if (dbRepos?.scans?.getScanById) {
+          const dbScan = await dbRepos.scans.getScanById(authz.tenantId, scanId).catch(() => null);
+          if (dbScan) {
+            sendJson(res, 200, {
+              id: dbScan.scanId,
+              status: dbScan.status,
+              progress: dbScan.status === 'completed' ? 100 : 0,
+              phase: dbScan.status,
+              targets: dbScan.targets,
+              result: dbScan.status === 'completed'
+                ? {
+                    scanId: dbScan.scanId,
+                    targets: dbScan.targets,
+                    risk: dbScan.risk,
+                    stacks: dbScan.stacks,
+                    results: dbScan.results,
+                    completedAt: dbScan.completedAt
+                  }
+                : null,
+              error: null
+            });
+            return;
+          }
+        }
         sendJson(res, 404, { error: 'Scan job not found' });
         return;
       }
@@ -7089,7 +9797,30 @@ export function createAppServer(options = {}) {
       if (!authz) return;
       try {
         let history;
-        if (authEnabled && useInMemory) {
+        if (dbRepos?.scans?.listScans) {
+          const dbScans = await dbRepos.scans.listScans(authz.tenantId, {
+            status: 'completed',
+            includeResults: true,
+            limit: 100
+          }).catch(() => []);
+          history = dbScans.map(s => {
+            const results = Array.isArray(s.results) ? s.results : [];
+            const grouped = groupFindings(results);
+            const vulnerable = grouped.length > 0 ? grouped.filter(r => r.status === 'VULNERABLE').length : s.vulnerableCount;
+            const suspicious = grouped.length > 0 ? grouped.filter(r => r.status === 'SUSPICIOUS').length : s.suspiciousCount;
+            const normalizedRisk = results.length > 0 ? calculateRisk(results) : (s.risk || null);
+            return {
+              id: s.scanId,
+              tenantId: s.tenantId,
+              timestamp: s.completedAt || s.createdAt || new Date().toISOString(),
+              targets: Array.isArray(s.targets) ? s.targets : [],
+              risk: normalizedRisk,
+              count: grouped.length > 0 ? grouped.length : s.findingsCount,
+              vulnerable,
+              suspicious
+            };
+          });
+        } else if (authEnabled && useInMemory) {
           history = [];
           for (const job of jobs.values()) {
             if (job?.status === 'completed' && job.result && normalizeTenantId(job.tenantId) === authz.tenantId) {
@@ -7132,20 +9863,34 @@ export function createAppServer(options = {}) {
 
     // ── API: GET /api/history/:id ────────────────────────────────────────────
     const historyMatch = pathname.match(/^\/api\/history\/([a-zA-Z0-9._-]+)$/);
-    if (method === 'GET' && historyMatch && (historyMatch[1].endsWith('.json') || (authEnabled && useInMemory))) {
+    if (method === 'GET' && historyMatch && (historyMatch[1].endsWith('.json') || (authEnabled && useInMemory) || Boolean(dbRepos?.scans?.getScanById))) {
       const authz = requirePrincipalAuthz(req, res, 'scans:read');
       if (!authz) return;
       const historyId = historyMatch[1];
       let record = null;
-      if (authEnabled && useInMemory) {
-        const lookupId = historyId.endsWith('.json') ? historyId.slice(0, -5) : historyId;
+      const lookupId = historyId.endsWith('.json') ? historyId.slice(0, -5) : historyId;
+      if (dbRepos?.scans?.getScanById) {
+        const dbScan = await dbRepos.scans.getScanById(authz.tenantId, lookupId).catch(() => null);
+        if (dbScan) {
+          record = {
+            id: dbScan.scanId,
+            tenantId: dbScan.tenantId,
+            timestamp: dbScan.completedAt || dbScan.createdAt,
+            targets: dbScan.targets,
+            risk: dbScan.risk,
+            stacks: dbScan.stacks,
+            results: dbScan.results
+          };
+        }
+      }
+      if (!record && authEnabled && useInMemory) {
         const jobLookup = loadTenantScanOrHistoryRecord(lookupId, authz.tenantId);
         if (jobLookup.forbidden) {
           sendJson(res, 403, { error: 'Cross-tenant access denied' });
           return;
         }
         record = jobLookup.record;
-      } else {
+      } else if (!record && !useInMemory && historyId.endsWith('.json')) {
         record = loadHistoryById(historyId, {
           tenantId: authz.tenantId,
           authEnabled,
@@ -7291,7 +10036,7 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/checks/scaffold ───────────────────────────────────────
     if (method === 'POST' && pathname === '/api/checks/scaffold') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'scaffold:write');
       if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
@@ -7528,15 +10273,32 @@ export function createAppServer(options = {}) {
           : defaultAllowPrivate;
       const rawTargetInput = typeof body.target === 'string' ? body.target.trim() : '';
       const rawTarget = rawTargetInput ? normalizeTargetInput(rawTargetInput) : '';
+      const rawTargetsArray = Array.isArray(body.targets)
+        ? body.targets.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim())
+        : [];
+      const taskRawInputs = [
+        ...(rawTargetInput ? [rawTarget || rawTargetInput] : []),
+        ...rawTargetsArray.map(t => normalizeTargetInput(t) || t)
+      ];
       const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
-      if (!rawTarget && !rawTitle) {
+      if (!rawTarget && rawTargetsArray.length === 0 && !rawTitle) {
         sendJson(res, 400, { error: 'target or title is required' });
+        return;
+      }
+      if (!(await enforceOutboundRouteGuardrails(req, res, {
+        authz,
+        targets: taskRawInputs,
+        allowPrivate,
+        overrideBlackout: body.overrideBlackout === true,
+        action: 'tasks:create'
+      }))) {
         return;
       }
 
       let validatedTarget = rawTarget;
-      if (rawTargetInput) {
-        const validation = validateTargets([rawTarget], { allowPrivate });
+      const validatedTaskTargets = [];
+      if (taskRawInputs.length > 0) {
+        const validation = validateTargets(taskRawInputs, { allowPrivate });
         if (!validation.valid) {
           sendJson(res, 400, {
             error: validation.errors.join('; '),
@@ -7545,40 +10307,57 @@ export function createAppServer(options = {}) {
           return;
         }
         validatedTarget = validation.targets[0];
-        const gate = evaluateAssetGate(validatedTarget, { rules: scopeRules });
-        if (!gate.allowed) {
-          sendJson(res, 403, { error: gate.reason, code: gate.code || 'TARGET_RULE_BLOCKED' });
-          return;
-        }
-
         const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
         const taskSourceIp = typeof body.sourceIp === 'string' && body.sourceIp.trim() ? body.sourceIp.trim() : null;
         const taskSourceIpMap = body.sourceIpMap && (typeof body.sourceIpMap === 'object' || typeof body.sourceIpMap === 'string')
           ? body.sourceIpMap
           : null;
-        const preDns = await resolveAndValidateTarget(validatedTarget, {
-          resolver: dnsResolver,
-          allowPrivate,
-          ...(taskSourceIp ? { sourceIp: taskSourceIp } : {}),
-          ...(taskSourceIpMap ? { sourceIpMap: taskSourceIpMap } : {})
-        });
-        if (!preDns.valid && preDns.code === 'INVALID_SOURCE_IP') {
-          sendJson(res, 400, { error: preDns.reason, code: preDns.code });
-          return;
-        }
-        if (!preDns.valid && preDns.code === 'DNS_REBIND_OR_PRIVATE_IP') {
-          sendJson(res, 403, { error: preDns.reason, code: preDns.code });
-          return;
-        }
-        if (preDns.valid && Array.isArray(preDns.resolvedIps) && preDns.resolvedIps.length > 0) {
-          const postDnsGate = evaluateAssetGate(
-            { url: validatedTarget, hostname: preDns.hostname, resolvedIps: preDns.resolvedIps },
-            { rules: scopeRules }
-          );
-          if (!postDnsGate.allowed) {
-            sendJson(res, 403, { error: postDnsGate.reason, code: postDnsGate.code || 'TARGET_RULE_BLOCKED' });
+        const resolvedIpsByTarget = new Map();
+        for (const candidateUrl of validation.targets) {
+          validatedTaskTargets.push(candidateUrl);
+          const gate = evaluateAssetGate(candidateUrl, { rules: scopeRules });
+          if (!gate.allowed) {
+            sendJson(res, 403, { error: gate.reason, code: gate.code || 'TARGET_RULE_BLOCKED' });
             return;
           }
+
+          const preDns = await resolveAndValidateTarget(candidateUrl, {
+            resolver: dnsResolver,
+            allowPrivate,
+            ...(taskSourceIp ? { sourceIp: taskSourceIp } : {}),
+            ...(taskSourceIpMap ? { sourceIpMap: taskSourceIpMap } : {})
+          });
+          if (!preDns.valid && preDns.code === 'INVALID_SOURCE_IP') {
+            sendJson(res, 400, { error: preDns.reason, code: preDns.code });
+            return;
+          }
+          if (!preDns.valid && preDns.code === 'DNS_REBIND_OR_PRIVATE_IP') {
+            sendJson(res, 403, { error: preDns.reason, code: preDns.code });
+            return;
+          }
+          if (Array.isArray(preDns.resolvedIps) && preDns.resolvedIps.length > 0) {
+            resolvedIpsByTarget.set(candidateUrl, preDns.resolvedIps);
+          }
+          if (preDns.valid && Array.isArray(preDns.resolvedIps) && preDns.resolvedIps.length > 0) {
+            const postDnsGate = evaluateAssetGate(
+              { url: candidateUrl, hostname: preDns.hostname, resolvedIps: preDns.resolvedIps },
+              { rules: scopeRules }
+            );
+            if (!postDnsGate.allowed) {
+              sendJson(res, 403, { error: postDnsGate.reason, code: postDnsGate.code || 'TARGET_RULE_BLOCKED' });
+              return;
+            }
+          }
+        }
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: validatedTaskTargets,
+          resolvedIpsByTarget,
+          allowPrivate,
+          checkBlackout: false,
+          action: 'tasks:create'
+        }))) {
+          return;
         }
       }
 
@@ -7612,9 +10391,15 @@ export function createAppServer(options = {}) {
         await agentEngine.decomposeGoals(task);
 
         if (body.autoRun === true || body.runLoop === true) {
+          const taskDeploymentGuard = createDeploymentHopGuard({
+            authz,
+            allowPrivate,
+            action: 'tasks:run'
+          });
           agentEngine.runTaskLoop(task.id, {
             maxRounds: Number(body.maxRounds || 5),
             allowPrivate,
+            ...(taskDeploymentGuard ? { deploymentGuardCheck: taskDeploymentGuard } : {}),
             getScopeRules: () => scopeRules,
             scopeRules: [...scopeRules]
           }).catch(() => {});
@@ -8156,11 +10941,12 @@ export function createAppServer(options = {}) {
       const authz = requirePrincipalAuthz(req, res, 'scans:read');
       if (!authz) return;
       const findingId = decodeURIComponent(findingEvidenceMatch[1]);
-      if (authEnabled && !isFindingOwnedByTenant(findingId, authz.tenantId)) {
+      const access = resolveFindingAccessForTenant(findingId, authz.tenantId);
+      if (authEnabled && !access.allowed) {
         sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
-      sendJson(res, 200, sanitizeFindingEvidenceForApi(evidenceStore.getFindingEvidence(findingId)));
+      sendJson(res, 200, sanitizeFindingEvidenceForApi(evidenceStore.getFindingEvidence(access.storageFindingId)));
       return;
     }
 
@@ -8168,25 +10954,103 @@ export function createAppServer(options = {}) {
       const authz = requirePrincipalAuthz(req, res, 'scans:write');
       if (!authz) return;
       const findingId = decodeURIComponent(findingEvidenceMatch[1]);
-      if (authEnabled && !isFindingOwnedByTenant(findingId, authz.tenantId)) {
+      const callerTenantId = authEnabled ? normalizeTenantId(authz.tenantId) : 'default';
+      if (authEnabled) {
+        const prefixedMatch = String(findingId).match(/^tenant:([^:]+):/);
+        if (prefixedMatch && normalizeTenantId(prefixedMatch[1]) !== callerTenantId) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+      }
+      const existingOwner = resolveFindingTenant(findingId);
+      if (authEnabled && existingOwner !== null && existingOwner !== callerTenantId) {
         sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
+
       const body = await parseJsonBody(req, res);
       if (!body) return;
 
       if (authEnabled && body.taskId) {
-        if ((graphStore.getTask(body.taskId) || taskTenants.has(body.taskId)) && !isTaskOwnedByTenant(body.taskId, authz.tenantId)) {
+        const cleanTaskId = String(body.taskId).trim();
+        const taskKnown = Boolean(
+          graphStore.getTask(cleanTaskId) ||
+          taskTenants.has(cleanTaskId) ||
+          (cleanTaskId.startsWith('scan_') && jobs.has(cleanTaskId.slice(5)))
+        );
+        if (!taskKnown || !isTaskOwnedByTenant(cleanTaskId, callerTenantId)) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+      }
+      if (authEnabled && body.scanId) {
+        const cleanScanId = String(body.scanId).trim();
+        const scanTaskId = `scan_${cleanScanId}`;
+        const scanLookup = loadTenantScanOrHistoryRecord(cleanScanId, callerTenantId);
+        const scanOwned = Boolean(
+          !scanLookup.forbidden &&
+          (scanLookup.record ||
+            ((taskTenants.has(scanTaskId) || jobs.has(cleanScanId)) &&
+              isTaskOwnedByTenant(scanTaskId, callerTenantId)))
+        );
+        if (scanLookup.forbidden || !scanOwned) {
           sendJson(res, 403, { error: 'Cross-tenant access denied' });
           return;
         }
       }
 
+      const rawUrlForGuard =
+        typeof body.url === 'string' && body.url.trim()
+          ? body.url.trim()
+          : (typeof body.snapshot?.url === 'string' && body.snapshot.url.trim()
+            ? body.snapshot.url.trim()
+            : null);
+
+      if (!body.exchangeId && !body.snapshotId && rawUrlForGuard && (authEnabled || deployedMode)) {
+        const effectiveAllowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
+        const syntaxCheck = validateTargetUrl(rawUrlForGuard, { allowPrivate: true });
+        if (!syntaxCheck.valid) {
+          const isImds = /Cloud metadata or forbidden/i.test(syntaxCheck.error || '');
+          sendJson(res, isImds ? 403 : 400, {
+            error: syntaxCheck.error,
+            ...(isImds ? { code: 'CLOUD_IMDS_BLOCKED' } : {})
+          });
+          return;
+        }
+        try {
+          await enforceScanDeploymentGuardrails(
+            buildScanGuardContext({
+              tenantId: callerTenantId,
+              principal: authz.principal,
+              targets: [rawUrlForGuard],
+              allowPrivate: effectiveAllowPrivate,
+              skipQuota: true
+            })
+          );
+        } catch (guardErr) {
+          const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403;
+          sendJson(res, status, { error: guardErr.message, ...(guardErr?.code ? { code: guardErr.code } : {}) });
+          return;
+        }
+        const urlPolicyCheck = validateTargetUrl(rawUrlForGuard, { allowPrivate: effectiveAllowPrivate });
+        if (!urlPolicyCheck.valid) {
+          sendJson(res, 403, {
+            error: urlPolicyCheck.error,
+            code: 'PRIVATE_TARGET_FORBIDDEN'
+          });
+          return;
+        }
+      }
+
+      const storageFindingId = authEnabled && existingOwner === null
+        ? makeTenantScopedFindingId(callerTenantId, findingId)
+        : findingId;
+
       try {
         let snapshot = null;
         if (body.exchangeId) {
           const ex = trafficStore.getExchange(body.exchangeId, { includeBodies: false });
-          if (authEnabled && ex && !isExchangeOwnedByTenant(ex, authz.tenantId)) {
+          if (authEnabled && ex && !isExchangeOwnedByTenant(ex, callerTenantId)) {
             sendJson(res, 403, { error: 'Cross-tenant access denied' });
             return;
           }
@@ -8199,7 +11063,7 @@ export function createAppServer(options = {}) {
             sendJson(res, 404, { error: `Snapshot not found: ${body.snapshotId}` });
             return;
           }
-          if (authEnabled && !isSnapshotOwnedByTenant(snapshot, authz.tenantId)) {
+          if (authEnabled && !isSnapshotOwnedByTenant(snapshot, callerTenantId)) {
             sendJson(res, 403, { error: 'Cross-tenant access denied' });
             return;
           }
@@ -8219,35 +11083,40 @@ export function createAppServer(options = {}) {
             resBody: body.resBody ?? body.responseBody ?? ''
           });
         }
-        setSnapshotTenant(snapshot.id, authEnabled ? authz.tenantId : 'default');
-        setFindingTenant(findingId, authEnabled ? authz.tenantId : 'default');
+        setSnapshotTenant(snapshot.id, callerTenantId);
+        setFindingTenant(storageFindingId, callerTenantId);
+
+        const safeQuote = typeof body.quote === 'string'
+          ? redactOastCallbackSignaturesInText(body.quote)
+          : '';
+        const safeQuotes = Array.isArray(body.evidenceQuotes)
+          ? body.evidenceQuotes.map(q => redactOastCallbackSignaturesInText(String(q ?? '')))
+          : (safeQuote ? [safeQuote] : []);
 
         const binding = evidenceStore.bindEvidence({
-          findingId,
+          findingId: storageFindingId,
           snapshotId: snapshot.id,
           role: body.role || 'proof',
-          quote: body.quote || '',
-          note: body.note || ''
+          quote: safeQuote,
+          note: typeof body.note === 'string' ? redactOastCallbackSignaturesInText(body.note) : ''
         });
 
         let verification = null;
         if (body.verify !== false) {
-          verification = evidenceStore.verifyFindingReceipts(findingId, {
+          verification = evidenceStore.verifyFindingReceipts(storageFindingId, {
             poeLevel: body.poeLevel ?? 3,
-            evidenceQuotes: Array.isArray(body.evidenceQuotes)
-              ? body.evidenceQuotes
-              : (body.quote ? [body.quote] : [])
+            evidenceQuotes: safeQuotes
           });
         }
 
         sendJson(res, 200, {
-          binding,
-          snapshot,
-          verification,
-          evidence: evidenceStore.getFindingEvidence(findingId)
+          binding: sanitizeEvidenceBindingForApi(binding),
+          snapshot: sanitizeEvidenceSnapshotForApi(snapshot),
+          verification: sanitizeVerificationAssessmentForApi(verification),
+          evidence: sanitizeFindingEvidenceForApi(evidenceStore.getFindingEvidence(storageFindingId))
         });
       } catch (err) {
-        sendJson(res, 400, { error: err.message });
+        sendJson(res, 400, { error: redactOastCallbackSignaturesInText(err.message) });
       }
       return;
     }
@@ -8257,7 +11126,8 @@ export function createAppServer(options = {}) {
       const authz = requirePrincipalAuthz(req, res, 'scans:write');
       if (!authz) return;
       const findingId = decodeURIComponent(findingVerifyMatch[1]);
-      if (authEnabled && !isFindingOwnedByTenant(findingId, authz.tenantId)) {
+      const access = resolveFindingAccessForTenant(findingId, authz.tenantId);
+      if (authEnabled && !access.allowed) {
         sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
@@ -8265,16 +11135,19 @@ export function createAppServer(options = {}) {
       if (!body) return;
 
       try {
-        const assessment = evidenceStore.verifyFindingReceipts(findingId, {
+        const safeQuotes = Array.isArray(body.evidenceQuotes)
+          ? body.evidenceQuotes.map(q => redactOastCallbackSignaturesInText(String(q ?? '')))
+          : [];
+        const assessment = evidenceStore.verifyFindingReceipts(access.storageFindingId, {
           poeLevel: body.poeLevel ?? 3,
-          evidenceQuotes: Array.isArray(body.evidenceQuotes) ? body.evidenceQuotes : []
+          evidenceQuotes: safeQuotes
         });
         sendJson(res, 200, {
-          assessment,
-          evidence: evidenceStore.getFindingEvidence(findingId)
+          assessment: sanitizeVerificationAssessmentForApi(assessment),
+          evidence: sanitizeFindingEvidenceForApi(evidenceStore.getFindingEvidence(access.storageFindingId))
         });
       } catch (err) {
-        sendJson(res, 400, { error: err.message });
+        sendJson(res, 400, { error: redactOastCallbackSignaturesInText(err.message) });
       }
       return;
     }
@@ -8284,46 +11157,112 @@ export function createAppServer(options = {}) {
       const authz = requirePrincipalAuthz(req, res, 'scans:write');
       if (!authz) return;
       const findingId = decodeURIComponent(findingRetestMatch[1]);
-      if (authEnabled && !isFindingOwnedByTenant(findingId, authz.tenantId)) {
+      const callerTenantId = authEnabled ? normalizeTenantId(authz.tenantId) : 'default';
+      const access = resolveFindingAccessForTenant(findingId, authz.tenantId);
+      if (authEnabled && !access.allowed) {
         sendJson(res, 403, { error: 'Cross-tenant access denied' });
         return;
       }
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
 
+      const blackoutGate = enforceScanBlackoutPolicy({
+        principal: authz.principal,
+        overrideBlackout: body.overrideBlackout === true,
+        tenantId: callerTenantId,
+        resource: `finding:${findingId}:retest`
+      });
+      if (!blackoutGate.ok) {
+        sendJson(res, blackoutGate.status, blackoutGate.payload);
+        return;
+      }
+
+      const existingEv = evidenceStore.getFindingEvidence(access.storageFindingId);
+      const proofBindings = (existingEv?.bindings || []).filter(b => b.role === 'proof' && b.snapshot);
+      const targetBinding =
+        proofBindings[proofBindings.length - 1] ||
+        (existingEv?.bindings || []).find(b => (b.role === 'proof' || b.role === 'verification') && b.snapshot);
+      if (!targetBinding || !targetBinding.snapshot) {
+        sendJson(res, 404, { error: `No bound proof snapshot found for finding: "${findingId}"` });
+        return;
+      }
+
+      const proofSnap = targetBinding.snapshot;
+      const linkedExchange = proofSnap.exchangeId
+        ? trafficStore.getExchange(proofSnap.exchangeId, { includeBodies: false })
+        : null;
+      const retestTargets = Array.from(new Set([proofSnap.url, linkedExchange?.url].filter(Boolean)));
+      const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
+
       try {
-        const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
-        const targetPinStore = new TargetPinStore({ allowPrivate });
-        const dnsResolver = options.retestOptions?.dnsResolver ?? options.dnsResolver ?? null;
-        const validateUrl =
-          options.retestOptions?.validateUrl ||
-          ((u, vOpts = {}) =>
-            resolveAndValidateTarget(u, {
-              resolver: vOpts.resolver ?? dnsResolver,
-              targetPinStore: vOpts.targetPinStore ?? targetPinStore,
-              allowPrivate: vOpts.allowPrivate ?? allowPrivate
-            }));
-        const retest = await evidenceStore.retestFinding(findingId, {
+        await enforceScanDeploymentGuardrails(
+          buildScanGuardContext({
+            tenantId: callerTenantId,
+            principal: authz.principal,
+            targets: retestTargets,
+            allowPrivate,
+            skipQuota: true
+          })
+        );
+      } catch (guardErr) {
+        const status = guardErr instanceof DeploymentGuardError ? guardErr.statusCode : 403;
+        sendJson(res, status, { error: guardErr.message, ...(guardErr?.code ? { code: guardErr.code } : {}) });
+        return;
+      }
+
+      const targetPinStore = new TargetPinStore({ allowPrivate });
+      const dnsResolver = options.retestOptions?.dnsResolver ?? options.dnsResolver ?? null;
+      const validateUrl = createDeploymentValidateUrlWrapper({
+        callerTenantId,
+        principal: authz.principal,
+        allowPrivate,
+        dnsResolver,
+        targetPinStore
+      });
+
+      const fetchCtx = buildRetestFetchOptions({
+        allowPrivate,
+        dnsResolver,
+        targetPinStore,
+        timeout: options.retestOptions?.timeoutMs ?? options.retestOptions?.timeout ?? 15000,
+        deploymentGuardCheck: createDeploymentHopGuard({
+          authz,
+          allowPrivate,
+          action: 'finding:retest'
+        })
+      });
+
+      try {
+        const safeEvidenceQuotes = Array.isArray(body.evidenceQuotes)
+          ? body.evidenceQuotes.map(q => redactOastCallbackSignaturesInText(String(q ?? '')))
+          : null;
+        const retest = await evidenceStore.retestFinding(access.storageFindingId, {
           ...(options.retestOptions || {}),
+          ...(fetchCtx.fetcher ? { fetcher: fetchCtx.fetcher } : {}),
+          pinnedDialer: fetchCtx.pinnedDialer,
           dnsResolver,
           targetPinStore,
           allowPrivate,
           validateUrl,
           guard: scopeRules.length ? scopeRules : null,
-          ...(Array.isArray(body.evidenceQuotes) ? { evidenceQuotes: body.evidenceQuotes } : {})
+          ...(safeEvidenceQuotes ? { evidenceQuotes: safeEvidenceQuotes } : {})
         });
         sendJson(res, 200, {
-          retest,
-          evidence: evidenceStore.getFindingEvidence(findingId)
+          retest: sanitizeRetestRecordForApi(retest),
+          evidence: sanitizeFindingEvidenceForApi(evidenceStore.getFindingEvidence(access.storageFindingId))
         });
       } catch (err) {
-        const msg = err.message || '';
-        const status = /No bound proof snapshot/i.test(msg)
-          ? 404
-          : /blocked by/i.test(msg)
-            ? 403
-            : 400;
+        const msg = redactOastCallbackSignaturesInText(err.message || '');
+        const status = err instanceof DeploymentGuardError
+          ? err.statusCode
+          : /No bound proof snapshot/i.test(msg)
+            ? 404
+            : err?.isGovernanceBlock || /blocked by/i.test(msg)
+              ? 403
+              : 400;
         sendJson(res, status, { error: msg });
+      } finally {
+        fetchCtx.cleanup();
       }
       return;
     }
@@ -8579,7 +11518,7 @@ export function createAppServer(options = {}) {
           })
           .slice(0, maxCap);
       }
-      applySecurityHeaders(res);
+      applySecurityHeaders(res, { isHttps: isHttpsRequest(req) });
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Content-Disposition': 'attachment; filename="secscan-traffic.har"'
@@ -8736,45 +11675,75 @@ export function createAppServer(options = {}) {
           }
         }
         const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
+        const effectiveReplayUrl = replayOverrides.url || body.url || original?.url || '';
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: effectiveReplayUrl ? [effectiveReplayUrl] : [],
+          allowPrivate,
+          overrideBlackout: body.overrideBlackout === true,
+          action: 'traffic:replay'
+        }))) {
+          return;
+        }
+        const callerTenantId = authEnabled ? normalizeTenantId(authz.tenantId) : 'default';
         const targetPinStore = new TargetPinStore({ allowPrivate });
         const dnsResolver = options.retestOptions?.dnsResolver ?? options.dnsResolver ?? null;
-        const validateUrl =
-          options.retestOptions?.validateUrl ||
-          ((u, vOpts = {}) =>
-            resolveAndValidateTarget(u, {
-              resolver: vOpts.resolver ?? dnsResolver,
-              targetPinStore: vOpts.targetPinStore ?? targetPinStore,
-              allowPrivate: vOpts.allowPrivate ?? allowPrivate
-            }));
+        const validateUrl = createDeploymentValidateUrlWrapper({
+          callerTenantId,
+          principal: authz.principal,
+          allowPrivate,
+          dnsResolver,
+          targetPinStore
+        });
         const followRedirects = body.followRedirects !== undefined
           ? Boolean(body.followRedirects)
           : options.retestOptions?.followRedirects !== undefined
             ? Boolean(options.retestOptions.followRedirects)
             : Number(options.retestOptions?.maxRedirects) === 0;
-        const result = await trafficStore.replayRequest(exchangeId, replayOverrides, {
-          ...(options.retestOptions || {}),
-          followRedirects,
+        const fetchCtx = buildRetestFetchOptions({
+          allowPrivate,
           dnsResolver,
           targetPinStore,
-          allowPrivate,
-          validateUrl,
-          guard: scopeRules.length ? scopeRules : null
+          timeout: options.retestOptions?.timeoutMs ?? options.retestOptions?.timeout ?? 15000,
+          deploymentGuardCheck: createDeploymentHopGuard({
+            authz,
+            allowPrivate,
+            action: 'traffic:replay'
+          })
         });
+        let result;
+        try {
+          result = await trafficStore.replayRequest(exchangeId, replayOverrides, {
+            ...(options.retestOptions || {}),
+            ...(fetchCtx.fetcher ? { fetcher: fetchCtx.fetcher } : {}),
+            pinnedDialer: fetchCtx.pinnedDialer,
+            followRedirects,
+            dnsResolver,
+            targetPinStore,
+            allowPrivate,
+            validateUrl,
+            guard: scopeRules.length ? scopeRules : null
+          });
+        } finally {
+          fetchCtx.cleanup();
+        }
         const replayedId = result?.replayedExchange?.id || result?.exchange?.id || result?.exchangeId;
         if (replayedId) {
           setExchangeTenant(replayedId, authEnabled ? authz.tenantId : 'default');
         }
         sendJson(res, 200, { ...result, rewrite: rewriteInfo });
       } catch (err) {
-        const msg = err.message || '';
-        const status = /Exchange not found/i.test(msg)
-          ? 404
-          : /Maximum redirect limit/i.test(msg)
-            ? 400
-            : /blocked by/i.test(msg)
-              ? 403
-              : 400;
-        sendJson(res, status, { error: msg });
+        const msg = redactOastCallbackSignaturesInText(err.message || '');
+        const status = err instanceof DeploymentGuardError
+          ? err.statusCode
+          : /Exchange not found/i.test(msg)
+            ? 404
+            : /Maximum redirect limit/i.test(msg)
+              ? 400
+              : err?.isGovernanceBlock || /blocked by/i.test(msg)
+                ? 403
+                : 400;
+        sendJson(res, status, { error: msg, ...(err?.code ? { code: err.code } : {}) });
       }
       return;
     }
@@ -8799,7 +11768,7 @@ export function createAppServer(options = {}) {
 
     // ── API: Multi-LLM Pool, Guardrails, Noise Governor & Skills ─────────────
     if (method === 'GET' && pathname === '/api/llm/pool') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'llm:manage');
       if (!authz) return;
       sendJson(res, 200, {
         ...llmPool.getPoolStatus(),
@@ -8809,7 +11778,7 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/llm/profiles') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'llm:manage');
       if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
@@ -8833,7 +11802,7 @@ export function createAppServer(options = {}) {
 
     const llmProfileResetMatch = pathname.match(/^\/api\/llm\/profiles\/([^/]+)\/reset$/);
     if (method === 'POST' && llmProfileResetMatch) {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'llm:manage');
       if (!authz) return;
       const profileId = decodeURIComponent(llmProfileResetMatch[1]);
       if (!llmPool.getProfile(profileId)) {
@@ -8847,7 +11816,7 @@ export function createAppServer(options = {}) {
 
     const llmProfileMatch = pathname.match(/^\/api\/llm\/profiles\/([^/]+)$/);
     if (method === 'DELETE' && llmProfileMatch) {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'llm:manage');
       if (!authz) return;
       const profileId = decodeURIComponent(llmProfileMatch[1]);
       if (!llmPool.getProfile(profileId)) {
@@ -8860,7 +11829,7 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/guard/settings') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'guard:manage');
       if (!authz) return;
       sendJson(res, 200, {
         noise: noiseGovernor.snapshot(),
@@ -8873,7 +11842,7 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'PUT' && pathname === '/api/guard/settings') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'guard:manage');
       if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
@@ -9036,14 +12005,28 @@ export function createAppServer(options = {}) {
 
     // ── API: System Doctor & Target Connectivity Triage ──────────────────────
     if ((method === 'GET' || method === 'POST') && pathname === '/api/system/doctor') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'system:doctor');
       if (!authz) return;
+      let probeWrites = false;
+      if (method === 'POST') {
+        const body = await parseOptionalJsonBody(req, res);
+        if (!body) return;
+        if (typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { error: 'Request body must be a JSON object' });
+          return;
+        }
+        probeWrites = body.probeWrites !== undefined ? Boolean(body.probeWrites) : true;
+        if (probeWrites) {
+          const probeAuthz = requirePrincipalAuthz(req, res, 'system:doctor:probe');
+          if (!probeAuthz) return;
+        }
+      }
       try {
         const report = await runSystemDoctor({
           allowPrivate: defaultAllowPrivate,
           llmPool,
           historyDir,
-          probeWrites: method === 'POST'
+          probeWrites
         });
         sendJson(res, 200, report);
       } catch (err) {
@@ -9053,6 +12036,8 @@ export function createAppServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/system/diagnose-target') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      if (!authz) return;
       const body = await parseJsonBody(req, res);
       if (!body) return;
       const normalizedTarget = typeof body.target === 'string' ? normalizeTargetInput(body.target) : '';
@@ -9060,11 +12045,52 @@ export function createAppServer(options = {}) {
         sendJson(res, 400, { error: 'target URL string is required' });
         return;
       }
+      const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
+      if (!(await enforceOutboundRouteGuardrails(req, res, {
+        authz,
+        targets: [normalizedTarget],
+        allowPrivate,
+        overrideBlackout: body.overrideBlackout === true,
+        action: 'system:diagnose-target'
+      }))) {
+        return;
+      }
+      if (authEnabled || deployedMode || requireDomainVerification) {
+        const preDnsCheck = await prevalidateResolvedTarget(normalizedTarget, {
+          allowPrivate,
+          scopeRules,
+          dnsResolver: agentDnsResolver
+        });
+        if (!preDnsCheck.ok) {
+          sendJson(res, preDnsCheck.status, preDnsCheck.payload);
+          return;
+        }
+        const resolvedIpsByTarget = new Map();
+        if (Array.isArray(preDnsCheck.preDns?.resolvedIps) && preDnsCheck.preDns.resolvedIps.length > 0) {
+          resolvedIpsByTarget.set(normalizedTarget, preDnsCheck.preDns.resolvedIps);
+        }
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: [normalizedTarget],
+          resolvedIpsByTarget,
+          allowPrivate,
+          checkBlackout: false,
+          action: 'system:diagnose-target'
+        }))) {
+          return;
+        }
+      }
       try {
+        const diagDeploymentGuard = createDeploymentHopGuard({
+          authz,
+          allowPrivate,
+          action: 'system:diagnose-target'
+        });
         const diag = await diagnoseTarget(normalizedTarget, {
-          allowPrivate: body.allowPrivate ?? defaultAllowPrivate,
+          allowPrivate,
           dnsResolver: agentDnsResolver,
           scopeRules,
+          ...(diagDeploymentGuard ? { deploymentGuardCheck: diagDeploymentGuard } : {}),
           ...(options.fetcher ? { fetcher: options.fetcher } : {})
         });
         sendJson(res, 200, diag);
@@ -9117,6 +12143,7 @@ export function createAppServer(options = {}) {
         const solution = await aiAdvisor.generateFixSolution(findingForAdvisor, {
           audience: body.audience !== undefined ? body.audience : 'pro',
           stack: resolvedStack,
+          tenantId: authz.tenantId,
           ...(resolvedApiComm ? { apiCommunication: resolvedApiComm } : {})
         });
         sendJson(res, 200, solution);
@@ -9174,7 +12201,8 @@ export function createAppServer(options = {}) {
 
       try {
         const summary = await aiAdvisor.summarizeScanForAudience(scanData, {
-          audience: body.audience !== undefined ? body.audience : 'beginner'
+          audience: body.audience !== undefined ? body.audience : 'beginner',
+          tenantId: authz.tenantId
         });
         sendJson(res, 200, summary);
       } catch (err) {
@@ -9249,6 +12277,322 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    // ── API: POST /api/ai/attack-paths (Chained Attack-Path Synthesizer) ─────
+    if (method === 'POST' && pathname === '/api/ai/attack-paths') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+
+      if (body.useLlm !== undefined && typeof body.useLlm !== 'boolean') {
+        sendJson(res, 400, { error: 'useLlm must be a boolean' });
+        return;
+      }
+
+      let findingsInput = null;
+      if (body.findings !== undefined && body.findings !== null) {
+        if (!Array.isArray(body.findings) && typeof body.findings !== 'object') {
+          sendJson(res, 400, { error: 'findings must be an array or scan result object' });
+          return;
+        }
+        findingsInput = body.findings;
+      }
+
+      let resolvedTarget = typeof body.target === 'string' && body.target.trim()
+        ? body.target.trim().slice(0, 2048)
+        : null;
+      let resolvedStack = body.stacks ?? body.stack ?? null;
+
+      if (body.scanId !== undefined && body.scanId !== null && String(body.scanId).trim()) {
+        if (typeof body.scanId !== 'string') {
+          sendJson(res, 400, { error: 'scanId must be a string' });
+          return;
+        }
+        const sid = body.scanId.trim();
+        const lookup = loadTenantScanOrHistoryRecord(sid, authz.tenantId);
+        if (lookup.forbidden) {
+          sendJson(res, 403, { error: 'Cross-tenant access denied' });
+          return;
+        }
+        const rec = lookup.record;
+        if (!rec) {
+          sendJson(res, 404, { error: `Scan or history record "${sid}" not found` });
+          return;
+        }
+        if (!findingsInput) {
+          findingsInput = Array.isArray(rec.results) ? rec.results : [];
+        }
+        if (!resolvedTarget && Array.isArray(rec.targets) && rec.targets[0]) {
+          resolvedTarget = rec.targets[0];
+        }
+        if (!resolvedStack && rec.stacks) {
+          resolvedStack = rec.stacks;
+        }
+      }
+
+      if (!findingsInput) {
+        sendJson(res, 400, { error: 'findings array or scanId string is required' });
+        return;
+      }
+
+      try {
+        const result = await aiAdvisor.synthesizeAttackPaths(
+          findingsInput,
+          { target: resolvedTarget, stack: resolvedStack },
+          {
+            tenantId: authz.tenantId,
+            ...(body.audience !== undefined ? { audience: body.audience } : {}),
+            ...(body.useLlm === false ? { llmPool: null } : {})
+          }
+        );
+        sendJson(res, 200, { ...result });
+      } catch (err) {
+        const status = err.code === 'INVALID_AUDIENCE' ? 400 : 500;
+        sendJson(res, status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+      }
+      return;
+    }
+
+    // ── API: POST /api/repo/audit (Local IaC & Secret Scanner) ───────────────
+    if (method === 'POST' && pathname === '/api/repo/audit') {
+      const authz = requirePrincipalAuthz(req, res, 'repo:audit');
+      if (!authz) return;
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+
+      const rawRepoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
+      if (!rawRepoPath || rawRepoPath.includes('\0')) {
+        sendJson(res, 400, { error: 'repoPath string is required' });
+        return;
+      }
+      if (rawRepoPath.split(/[\\/]+/).includes('..')) {
+        sendJson(res, 403, { error: 'Path traversal ("..") is not permitted in repoPath', code: 'REPO_AUDIT_PATH_FORBIDDEN' });
+        return;
+      }
+
+      let maxFilesOpt;
+      if (body.maxFiles !== undefined && body.maxFiles !== null) {
+        const num = Number(body.maxFiles);
+        if (!Number.isFinite(num) || num <= 0) {
+          sendJson(res, 400, { error: 'maxFiles must be a positive integer' });
+          return;
+        }
+        maxFilesOpt = Math.min(2000, Math.floor(num));
+      }
+
+      const isDeployedOrAuth = Boolean(
+        authEnabled ||
+        deployedMode ||
+        (options.nodeEnv ?? process.env.NODE_ENV) === 'production'
+      );
+      const configuredAuditRoot = options.repoAuditRoot ?? process.env.SECSCAN_REPO_AUDIT_ROOT;
+      const hasConfiguredAuditRoot = typeof configuredAuditRoot === 'string' && configuredAuditRoot.trim().length > 0;
+      if (isDeployedOrAuth && !hasConfiguredAuditRoot) {
+        sendJson(res, 403, {
+          error: 'Repository auditing is disabled unless SECSCAN_REPO_AUDIT_ROOT is explicitly configured',
+          code: 'REPO_AUDIT_ROOT_NOT_CONFIGURED'
+        });
+        return;
+      }
+
+      const effectiveAuditRoot = hasConfiguredAuditRoot ? configuredAuditRoot.trim() : process.cwd();
+      const auditRoot = path.resolve(String(effectiveAuditRoot));
+      const resolvedPath = path.resolve(auditRoot, rawRepoPath);
+
+      const cmpPath = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+      const normRoot = cmpPath(auditRoot);
+      const normTarget = cmpPath(resolvedPath);
+      const rootPrefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+      if (normTarget !== normRoot && !normTarget.startsWith(rootPrefix)) {
+        sendJson(res, 403, {
+          error: 'Repository path must reside inside configured SECSCAN_REPO_AUDIT_ROOT',
+          code: 'REPO_AUDIT_PATH_FORBIDDEN'
+        });
+        return;
+      }
+
+      let targetStat;
+      try {
+        targetStat = fs.lstatSync(resolvedPath);
+      } catch (err) {
+        sendJson(res, err?.code === 'ENOENT' ? 404 : 400, {
+          error: `Unable to access repository path: ${err.message}`
+        });
+        return;
+      }
+
+      if (targetStat.isSymbolicLink()) {
+        sendJson(res, 403, {
+          error: 'Refusing to scan symlinked repository path',
+          code: 'REPO_AUDIT_SYMLINK_FORBIDDEN'
+        });
+        return;
+      }
+      if (!targetStat.isDirectory()) {
+        sendJson(res, 400, { error: 'Repository path must be a directory' });
+        return;
+      }
+
+      try {
+        const realRoot = fs.realpathSync(auditRoot);
+        const realTarget = fs.realpathSync(resolvedPath);
+        const normRealRoot = cmpPath(realRoot);
+        const normRealTarget = cmpPath(realTarget);
+        const realRootPrefix = normRealRoot.endsWith(path.sep) ? normRealRoot : normRealRoot + path.sep;
+        if (normRealTarget !== normRealRoot && !normRealTarget.startsWith(realRootPrefix)) {
+          sendJson(res, 403, {
+            error: 'Repository path resolves outside configured SECSCAN_REPO_AUDIT_ROOT',
+            code: 'REPO_AUDIT_SYMLINK_FORBIDDEN'
+          });
+          return;
+        }
+      } catch (err) {
+        sendJson(res, 403, {
+          error: `Repository root boundary check failed: ${err.message}`,
+          code: 'REPO_AUDIT_PATH_FORBIDDEN'
+        });
+        return;
+      }
+
+      try {
+        const report = auditRepositorySecurity(resolvedPath, {
+          ...(maxFilesOpt !== undefined ? { maxFiles: maxFilesOpt } : {})
+        });
+        sendJson(res, 200, { ...report });
+      } catch (err) {
+        const msg = String(err?.message || '');
+        const status = /traversal|symlink/i.test(msg) ? 403 : 400;
+        sendJson(res, status, { error: msg });
+      }
+      return;
+    }
+
+    // ── API: POST /api/policy/validate-config (secscan.yml & Diff Routes) ────
+    if (method === 'POST' && pathname === '/api/policy/validate-config') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+      const body = await parseJsonBody(req, res);
+      if (!body) return;
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+
+      const hasYaml = body.yaml !== undefined && body.yaml !== null;
+      const hasConfig = body.config !== undefined && body.config !== null;
+      const hasGitDiff = body.gitDiff !== undefined && body.gitDiff !== null;
+
+      if (!hasYaml && !hasConfig && !hasGitDiff) {
+        sendJson(res, 400, { error: 'yaml string, config object, or gitDiff string is required' });
+        return;
+      }
+      if (hasYaml && typeof body.yaml !== 'string') {
+        sendJson(res, 400, { error: 'yaml must be a string' });
+        return;
+      }
+      if (hasConfig && (typeof body.config !== 'object' || Array.isArray(body.config))) {
+        sendJson(res, 400, { error: 'config must be a JSON object' });
+        return;
+      }
+      if (hasGitDiff && typeof body.gitDiff !== 'string') {
+        sendJson(res, 400, { error: 'gitDiff must be a string' });
+        return;
+      }
+
+      try {
+        let validatedConfig = null;
+        if (hasYaml) {
+          const parsedYaml = parseSimpleYaml(body.yaml);
+          validatedConfig = validateSecScanConfig(parsedYaml);
+        } else if (hasConfig) {
+          validatedConfig = validateSecScanConfig(body.config);
+        }
+        const changedRoutes = hasGitDiff ? extractChangedRoutesFromDiff(body.gitDiff) : undefined;
+        sendJson(res, 200, {
+          valid: true,
+          ...(validatedConfig ? { config: validatedConfig } : {}),
+          ...(changedRoutes !== undefined ? { changedRoutes } : {})
+        });
+      } catch (err) {
+        const isValidationErr = err instanceof ConfigAsCodeError || err instanceof ScanPolicyError;
+        sendJson(res, isValidationErr ? 400 : 500, {
+          valid: false,
+          error: err.message,
+          ...(err?.code ? { code: err.code } : {})
+        });
+      }
+      return;
+    }
+
+    // ── API: GET /api/policy/status (Blackout & Guardrail Policy Status) ─────
+    if (method === 'GET' && pathname === '/api/policy/status') {
+      const authz = requirePrincipalAuthz(req, res, 'scans:read');
+      if (!authz) return;
+
+      let tenantRecord = null;
+      if (dbRepos?.tenants?.getTenant) {
+        try {
+          tenantRecord = await dbRepos.tenants.getTenant(authz.tenantId);
+        } catch {
+          tenantRecord = null;
+        }
+      }
+
+      let blackoutInfo;
+      try {
+        blackoutInfo = evaluateScanBlackoutPolicy({ principal: authz.principal });
+      } catch (err) {
+        blackoutInfo = {
+          configured: true,
+          rawSpec: null,
+          windows: [],
+          blocked: true,
+          overridden: false,
+          activeWindow: null,
+          nextAllowedAt: null,
+          error: err.message
+        };
+      }
+
+      const maxConcurrentScansPerTenant = resolvePolicyQuotaInt(
+        options.maxConcurrentScans ??
+          options.maxConcurrentScansPerTenant ??
+          tenantRecord?.maxConcurrentScans ??
+          resolveEnvMaxConcurrentScans(process.env),
+        DEFAULT_MAX_CONCURRENT_SCANS,
+        1
+      );
+      const dailyScanQuota = resolvePolicyQuotaInt(
+        options.dailyScanQuota ?? tenantRecord?.dailyScanQuota ?? process.env.SECSCAN_DAILY_SCAN_QUOTA,
+        DEFAULT_DAILY_SCAN_QUOTA,
+        0
+      );
+
+      sendJson(res, 200, {
+        blackoutConfigured: blackoutInfo.configured,
+        blackoutStatus: {
+          blocked: blackoutInfo.blocked,
+          activeWindow: blackoutInfo.activeWindow,
+          nextAllowedAt: blackoutInfo.nextAllowedAt,
+          windows: blackoutInfo.windows.map(w => w.raw),
+          ...(blackoutInfo.error ? { error: blackoutInfo.error } : {})
+        },
+        requireDomainVerification,
+        deployedMode,
+        maxConcurrentScansPerTenant,
+        dailyScanQuota
+      });
+      return;
+    }
+
     // ── API: POST /api/reports/review (SecScan 7-Gate VDP Report Reviewer) ─────
     if (method === 'POST' && pathname === '/api/reports/review') {
       const authz = requirePrincipalAuthz(req, res, 'reports:read');
@@ -9299,7 +12643,7 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/llm/posture-check (SecScan 9-Probe Fenceline Posture) ───
     if (method === 'POST' && pathname === '/api/llm/posture-check') {
-      const authz = requirePrincipalAuthz(req, res, 'admin:manage');
+      const authz = requirePrincipalAuthz(req, res, 'llm:manage');
       if (!authz) return;
       const body = await parseOptionalJsonBody(req, res);
       if (!body) return;
@@ -9332,26 +12676,87 @@ export function createAppServer(options = {}) {
     if (method === 'POST' && pathname === '/api/intruder/run') {
       const authz = requirePrincipalAuthz(req, res, 'scans:write');
       if (!authz) return;
+      if (!(await checkEndpointRateLimit(req, res, 'scan', null, authz.tenantId, pathname))) {
+        return;
+      }
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
         return;
       }
+      let governedFetch = null;
       try {
+        const blackoutGate = enforceScanBlackoutPolicy({
+          principal: authz.principal,
+          overrideBlackout: body.overrideBlackout === true,
+          tenantId: authz.tenantId,
+          resource: 'intruder:run'
+        });
+        if (!blackoutGate.ok) {
+          sendJson(res, blackoutGate.status, blackoutGate.payload);
+          return;
+        }
         const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
         const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
+        const intruderTarget = typeof body.url === 'string' && body.url.trim()
+          ? body.url.trim()
+          : (typeof body.template?.url === 'string' && body.template.url.trim() ? body.template.url.trim() : null);
+        if (intruderTarget) {
+          const resolvedIpsByTarget = new Map();
+          if (/^https?:\/\//i.test(intruderTarget)) {
+            const preDns = await resolveAndValidateTarget(intruderTarget, {
+              resolver: dnsResolver,
+              allowPrivate,
+              ...(body.sourceIp ? { sourceIp: body.sourceIp } : {})
+            }).catch(() => null);
+            if (Array.isArray(preDns?.resolvedIps)) {
+              resolvedIpsByTarget.set(intruderTarget, preDns.resolvedIps);
+            }
+          }
+          await enforceScanDeploymentGuardrails(
+            buildScanGuardContext({
+              tenantId: authz.tenantId,
+              principal: authz.principal,
+              targets: [intruderTarget],
+              resolvedIpsByTarget,
+              allowPrivate
+            })
+          );
+        }
+        const intruderDeploymentGuard = createDeploymentHopGuard({
+          authz,
+          allowPrivate,
+          action: 'intruder:run'
+        });
+        governedFetch = createGovernedFetch({
+          allowPrivate,
+          sourceIp: body.sourceIp || null,
+          scopeRules,
+          trafficStore: createTenantTrafficStore(authz.tenantId),
+          enforceDnsValidation: !options.fetcher || Boolean(dnsResolver),
+          ...(dnsResolver ? { dnsResolver } : {}),
+          ...(intruderDeploymentGuard ? { deploymentGuardCheck: intruderDeploymentGuard } : {}),
+          ...(options.fetcher ? { fetcher: options.fetcher } : {}),
+          timeout: 10000,
+          retries: 0
+        });
         const result = await runIntruderCampaign(body, {
           allowPrivate,
           sourceIp: body.sourceIp || null,
           scopeRules,
           trafficStore: createTenantTrafficStore(authz.tenantId),
           ...(dnsResolver ? { dnsResolver } : {}),
-          ...(options.fetcher ? { fetchWithRetry: options.fetcher } : {})
+          ...(intruderDeploymentGuard ? { deploymentGuardCheck: intruderDeploymentGuard } : {}),
+          fetchWithRetry: governedFetch
         });
         sendJson(res, 200, result);
       } catch (err) {
-        const status = err?.isGovernanceBlock ? 403 : 400;
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError ? err.statusCode : (err?.isGovernanceBlock ? 403 : 400);
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      } finally {
+        try {
+          governedFetch?.destroyAgents?.();
+        } catch {}
       }
       return;
     }
@@ -9360,26 +12765,95 @@ export function createAppServer(options = {}) {
     if (method === 'POST' && pathname === '/api/autorize/run') {
       const authz = requirePrincipalAuthz(req, res, 'scans:write');
       if (!authz) return;
+      if (!(await checkEndpointRateLimit(req, res, 'scan', null, authz.tenantId, pathname))) {
+        return;
+      }
       const body = await parseJsonBody(req, res);
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
         return;
       }
+      let governedFetch = null;
       try {
+        const blackoutGate = enforceScanBlackoutPolicy({
+          principal: authz.principal,
+          overrideBlackout: body.overrideBlackout === true,
+          tenantId: authz.tenantId,
+          resource: 'autorize:run'
+        });
+        if (!blackoutGate.ok) {
+          sendJson(res, blackoutGate.status, blackoutGate.payload);
+          return;
+        }
         const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
         const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
+        const autorizeTargets = [];
+        if (typeof body.url === 'string' && body.url.trim()) autorizeTargets.push(body.url.trim());
+        if (typeof body.target === 'string' && body.target.trim()) autorizeTargets.push(body.target.trim());
+        if (Array.isArray(body.endpoints)) {
+          for (const ep of body.endpoints) {
+            const epUrl = typeof ep === 'string' ? ep.trim() : (typeof ep?.url === 'string' ? ep.url.trim() : '');
+            if (epUrl && !autorizeTargets.includes(epUrl)) autorizeTargets.push(epUrl);
+          }
+        }
+        if (autorizeTargets.length > 0) {
+          const resolvedIpsByTarget = new Map();
+          for (const epUrl of autorizeTargets) {
+            if (/^https?:\/\//i.test(epUrl)) {
+              const preDns = await resolveAndValidateTarget(epUrl, {
+                resolver: dnsResolver,
+                allowPrivate,
+                ...(body.sourceIp ? { sourceIp: body.sourceIp } : {})
+              }).catch(() => null);
+              if (Array.isArray(preDns?.resolvedIps)) {
+                resolvedIpsByTarget.set(epUrl, preDns.resolvedIps);
+              }
+            }
+          }
+          await enforceScanDeploymentGuardrails(
+            buildScanGuardContext({
+              tenantId: authz.tenantId,
+              principal: authz.principal,
+              targets: autorizeTargets,
+              resolvedIpsByTarget,
+              allowPrivate
+            })
+          );
+        }
+        const autorizeDeploymentGuard = createDeploymentHopGuard({
+          authz,
+          allowPrivate,
+          action: 'autorize:run'
+        });
+        governedFetch = createGovernedFetch({
+          allowPrivate,
+          sourceIp: body.sourceIp || null,
+          scopeRules,
+          trafficStore: createTenantTrafficStore(authz.tenantId),
+          enforceDnsValidation: !options.fetcher || Boolean(dnsResolver),
+          ...(dnsResolver ? { dnsResolver } : {}),
+          ...(autorizeDeploymentGuard ? { deploymentGuardCheck: autorizeDeploymentGuard } : {}),
+          ...(options.fetcher ? { fetcher: options.fetcher } : {}),
+          timeout: 10000,
+          retries: 0
+        });
         const result = await runAutorizeMatrix(body, {
           allowPrivate,
           sourceIp: body.sourceIp || null,
           scopeRules,
           trafficStore: createTenantTrafficStore(authz.tenantId),
           ...(dnsResolver ? { dnsResolver } : {}),
-          ...(options.fetcher ? { fetchWithRetry: options.fetcher } : {})
+          ...(autorizeDeploymentGuard ? { deploymentGuardCheck: autorizeDeploymentGuard } : {}),
+          fetchWithRetry: governedFetch
         });
         sendJson(res, 200, result);
       } catch (err) {
-        const status = err?.isGovernanceBlock ? 403 : 400;
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError ? err.statusCode : (err?.isGovernanceBlock ? 403 : 400);
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      } finally {
+        try {
+          governedFetch?.destroyAgents?.();
+        } catch {}
       }
       return;
     }
@@ -9497,6 +12971,7 @@ export function createAppServer(options = {}) {
         if (body !== null) sendJson(res, 400, { error: 'Request body must be a JSON object' });
         return;
       }
+      let governed = null;
       try {
         if (body.spec) {
           const imported = parseOpenApiSpec(body.spec, body.baseUrl || 'https://example.com', {
@@ -9505,21 +12980,69 @@ export function createAppServer(options = {}) {
           sendJson(res, 200, { discovered: true, ...imported });
           return;
         }
-        if (typeof body.targetUrl === 'string' && body.targetUrl.trim()) {
+        const remoteUrl = [body.targetUrl, body.specUrl, body.url]
+          .find(v => typeof v === 'string' && v.trim())
+          ?.trim() || '';
+        if (remoteUrl) {
           const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
-          const targetCheck = validateAndGateUrl(body.targetUrl, { allowPrivate, scopeRules, normalizeBare: true });
+          if (!(await enforceOutboundRouteGuardrails(req, res, {
+            authz,
+            targets: [remoteUrl],
+            allowPrivate,
+            overrideBlackout: body.overrideBlackout === true,
+            action: 'openapi:import'
+          }))) {
+            return;
+          }
+          const targetCheck = validateAndGateUrl(remoteUrl, { allowPrivate, scopeRules, normalizeBare: true });
           if (!targetCheck.ok) {
             sendJson(res, targetCheck.status, targetCheck.payload);
             return;
           }
           const dnsResolver = options.dnsResolver ?? options.retestOptions?.dnsResolver ?? null;
-          const governed = options.fetcher || createGovernedFetch({
+          const targetPinStore = new TargetPinStore({ allowPrivate });
+          const cleanSourceIp = typeof body.sourceIp === 'string' && body.sourceIp.trim() ? body.sourceIp.trim() : null;
+          const dnsCheck = await prevalidateResolvedTarget(targetCheck.url, {
             allowPrivate,
-            sourceIp: body.sourceIp || null,
+            scopeRules,
+            dnsResolver,
+            targetPinStore,
+            sourceIp: cleanSourceIp
+          });
+          if (!dnsCheck.ok) {
+            sendJson(res, dnsCheck.status, dnsCheck.payload);
+            return;
+          }
+          const resolvedIpsByTarget = new Map();
+          if (Array.isArray(dnsCheck.preDns?.resolvedIps) && dnsCheck.preDns.resolvedIps.length > 0) {
+            resolvedIpsByTarget.set(targetCheck.url, dnsCheck.preDns.resolvedIps);
+          }
+          if (!(await enforceOutboundRouteGuardrails(req, res, {
+            authz,
+            targets: [targetCheck.url],
+            resolvedIpsByTarget,
+            allowPrivate,
+            checkBlackout: false,
+            action: 'openapi:import'
+          }))) {
+            return;
+          }
+          const openApiDeploymentGuard = createDeploymentHopGuard({
+            authz,
+            allowPrivate,
+            action: 'openapi:import'
+          });
+          const openApiEnforceDns = !options.fetcher || Boolean(dnsResolver);
+          governed = createGovernedFetch({
+            allowPrivate,
+            sourceIp: cleanSourceIp,
             scopeRules,
             trafficStore: createTenantTrafficStore(authz.tenantId),
-            enforceDnsValidation: true,
-            ...(dnsResolver ? { dnsResolver } : {})
+            ...(openApiEnforceDns ? { targetPinStore } : {}),
+            enforceDnsValidation: openApiEnforceDns,
+            ...(dnsResolver ? { dnsResolver } : {}),
+            ...(openApiDeploymentGuard ? { deploymentGuardCheck: openApiDeploymentGuard } : {}),
+            ...(options.fetcher ? { fetcher: options.fetcher } : {})
           });
           const discovered = await discoverAndImportOpenApi(targetCheck.url, governed, {
             maxEndpoints: body.maxEndpoints
@@ -9529,8 +13052,12 @@ export function createAppServer(options = {}) {
         }
         sendJson(res, 400, { error: 'Provide either "spec" (OpenAPI JSON) or "targetUrl" to discover' });
       } catch (err) {
-        const status = err?.isGovernanceBlock ? 403 : 400;
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError ? err.statusCode : (err?.isGovernanceBlock ? 403 : 400);
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
+      } finally {
+        try {
+          governed?.destroyAgents?.();
+        } catch {}
       }
       return;
     }
@@ -9625,7 +13152,7 @@ export function createAppServer(options = {}) {
 
     const resolveSelfDemoUrl = (candidateUrl) => {
       const str = typeof candidateUrl === 'string' ? candidateUrl.trim() : '';
-      if (!str) return { url: str, isSelfDemo: false };
+      if (!str || authEnabled || deployedMode) return { url: str, isSelfDemo: false };
       const hostHdr = String(req.headers?.host || '127.0.0.1:4321').trim();
       const selfOrigin = `http://${hostHdr}`;
       if (str === '/api/auth/demo-login' || str.startsWith('/api/auth/demo-login?')) {
@@ -9678,9 +13205,18 @@ export function createAppServer(options = {}) {
         }).resolvedUrl;
         const demoCheck = resolveSelfDemoUrl(resolvedInspectRaw);
         const resolvedInspectUrl = demoCheck.url;
-        const allowPrivate = demoCheck.isSelfDemo
+        const allowPrivate = (!authEnabled && !deployedMode && demoCheck.isSelfDemo)
           ? true
           : (body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate);
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: [resolvedInspectUrl],
+          allowPrivate,
+          overrideBlackout: body.overrideBlackout === true,
+          action: 'auth:inspect-page'
+        }))) {
+          return;
+        }
         const targetCheck = validateAndGateUrl(resolvedInspectUrl, { allowPrivate, scopeRules, normalizeBare: true });
         if (!targetCheck.ok) {
           sendJson(res, targetCheck.status, targetCheck.payload);
@@ -9700,14 +13236,36 @@ export function createAppServer(options = {}) {
           sendJson(res, dnsCheck.status, dnsCheck.payload);
           return;
         }
-        governed = options.fetcher || createGovernedFetch({
+        const resolvedIpsByTarget = new Map();
+        if (Array.isArray(dnsCheck.preDns?.resolvedIps) && dnsCheck.preDns.resolvedIps.length > 0) {
+          resolvedIpsByTarget.set(targetCheck.url, dnsCheck.preDns.resolvedIps);
+        }
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: [targetCheck.url],
+          resolvedIpsByTarget,
+          allowPrivate,
+          checkBlackout: false,
+          action: 'auth:inspect-page'
+        }))) {
+          return;
+        }
+        const inspectDeploymentGuard = createDeploymentHopGuard({
+          authz,
+          allowPrivate,
+          action: 'auth:inspect-page'
+        });
+        const inspectEnforceDns = !options.fetcher || Boolean(dnsResolver);
+        governed = createGovernedFetch({
           allowPrivate,
           sourceIp: cleanSourceIp,
           scopeRules,
           trafficStore: createTenantTrafficStore(callerTenantId),
-          targetPinStore,
-          enforceDnsValidation: true,
-          ...(dnsResolver ? { dnsResolver } : {})
+          ...(inspectEnforceDns ? { targetPinStore } : {}),
+          enforceDnsValidation: inspectEnforceDns,
+          ...(dnsResolver ? { dnsResolver } : {}),
+          ...(inspectDeploymentGuard ? { deploymentGuardCheck: inspectDeploymentGuard } : {}),
+          ...(options.fetcher ? { fetcher: options.fetcher } : {})
         });
         const customHdrs = headerValidation.headers || {};
         const fetchRes = Object.keys(customHdrs).length > 0
@@ -9720,13 +13278,15 @@ export function createAppServer(options = {}) {
           ...domInfo
         });
       } catch (err) {
-        const status = Boolean(
-          err?.isGovernanceBlock ||
-          err?.code === 'SSRF_POLICY_BLOCKED' ||
-          err?.code === 'TARGET_RULE_BLOCKED' ||
-          err?.code === 'DNS_REBIND_OR_PRIVATE_IP'
-        ) ? 403 : 400;
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError
+          ? err.statusCode
+          : Boolean(
+              err?.isGovernanceBlock ||
+              err?.code === 'SSRF_POLICY_BLOCKED' ||
+              err?.code === 'TARGET_RULE_BLOCKED' ||
+              err?.code === 'DNS_REBIND_OR_PRIVATE_IP'
+            ) ? 403 : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
       } finally {
         try {
           governed?.destroyAgents?.();
@@ -9737,7 +13297,7 @@ export function createAppServer(options = {}) {
 
     // ── API: POST /api/auth/otp-preview (RFC 6238 TOTP Live Preview) ────────
     if (method === 'POST' && pathname === '/api/auth/otp-preview') {
-      const authz = requirePrincipalAuthz(req, res, 'scans:write');
+      const authz = requirePrincipalAuthz(req, res, 'vault:read');
       if (!authz) return;
       const callerTenantId = authEnabled ? authz.tenantId : 'default';
       const body = await parseJsonBody(req, res);
@@ -10043,8 +13603,10 @@ export function createAppServer(options = {}) {
           ? (seq.actions.find(a => a && typeof a.url === 'string' && a.url.trim())?.url || '')
           : '';
         const isDemoSeq =
-          resolveSelfDemoUrl(seq.targetUrl || '').isSelfDemo ||
-          resolveSelfDemoUrl(firstActionUrl).isSelfDemo;
+          !authEnabled &&
+          !deployedMode &&
+          (resolveSelfDemoUrl(seq.targetUrl || '').isSelfDemo ||
+            resolveSelfDemoUrl(firstActionUrl).isSelfDemo);
         const allowPrivate = isDemoSeq
           ? true
           : (body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate);
@@ -10064,9 +13626,53 @@ export function createAppServer(options = {}) {
             }
           }
         }
+        const seqPreGuardTargets = new Set();
+        const resolvedSeqTargetPre = seq.targetUrl
+          ? resolveUrlPlaceholders(seq.targetUrl, {
+              systemVariables: effectiveSeqVars,
+              secrets: seq.secrets
+            })
+          : null;
+        if (resolvedSeqTargetPre?.resolvedUrl && (!resolvedSeqTargetPre.hadPlaceholder || /^https?:\/\//i.test(resolvedSeqTargetPre.resolvedUrl))) {
+          seqPreGuardTargets.add(resolvedSeqTargetPre.resolvedUrl);
+        }
+        let seqPreGuardBase = resolvedSeqTargetPre?.resolvedUrl || null;
+        if (Array.isArray(seq.actions)) {
+          for (const act of seq.actions) {
+            if (!act || typeof act !== 'object') continue;
+            const rawActUrl = act.type === 'navigate' ? act.url : (act.type === 'click_button' ? act.submitUrl : (act.type === 'custom_request' ? act.url : ''));
+            const rawTrimmed = typeof rawActUrl === 'string' ? rawActUrl.trim() : '';
+            if (!rawTrimmed) continue;
+            const resolvedAct = resolveUrlPlaceholders(rawTrimmed, {
+              systemVariables: effectiveSeqVars,
+              secrets: seq.secrets
+            }).resolvedUrl;
+            if (!resolvedAct) continue;
+            const hasScheme = resolvedAct.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(resolvedAct);
+            if (hasScheme) {
+              seqPreGuardTargets.add(resolvedAct);
+              if (!seqPreGuardBase && act.type === 'navigate') seqPreGuardBase = resolvedAct;
+            } else if (seqPreGuardBase) {
+              try {
+                seqPreGuardTargets.add(new URL(resolvedAct, seqPreGuardBase).toString());
+              } catch {}
+            }
+          }
+        }
+        if ((authEnabled || deployedMode || requireDomainVerification) && !(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: Array.from(seqPreGuardTargets),
+          allowPrivate,
+          checkBlackout: false,
+          action: 'auth:sequences'
+        }))) {
+          return;
+        }
+        const seqPostGuardTargets = [];
+        const seqPostResolvedIps = new Map();
         let resolvedBaseUrl = null;
         if (seq.targetUrl) {
-          const resolvedTargetInfo = resolveUrlPlaceholders(seq.targetUrl, {
+          const resolvedTargetInfo = resolvedSeqTargetPre || resolveUrlPlaceholders(seq.targetUrl, {
             systemVariables: effectiveSeqVars,
             secrets: seq.secrets
           });
@@ -10090,6 +13696,10 @@ export function createAppServer(options = {}) {
               return;
             }
             resolvedBaseUrl = targetCheck.url;
+            seqPostGuardTargets.push(targetCheck.url);
+            if (Array.isArray(dnsCheck.preDns?.resolvedIps) && dnsCheck.preDns.resolvedIps.length > 0) {
+              seqPostResolvedIps.set(targetCheck.url, dnsCheck.preDns.resolvedIps);
+            }
             if (!resolvedTargetInfo.hadPlaceholder) {
               seq.targetUrl = targetCheck.url;
             }
@@ -10106,6 +13716,27 @@ export function createAppServer(options = {}) {
         if (!actionsCheck.ok) {
           sendJson(res, actionsCheck.status, actionsCheck.payload);
           return;
+        }
+        for (const actionUrl of actionsCheck.validatedUrls || []) {
+          if (!seqPostGuardTargets.includes(actionUrl)) {
+            seqPostGuardTargets.push(actionUrl);
+          }
+          const actionIps = actionsCheck.resolvedIpsByTarget?.get(actionUrl);
+          if (Array.isArray(actionIps) && actionIps.length > 0) {
+            seqPostResolvedIps.set(actionUrl, actionIps);
+          }
+        }
+        if ((authEnabled || deployedMode || requireDomainVerification) && seqPostGuardTargets.length > 0) {
+          if (!(await enforceOutboundRouteGuardrails(req, res, {
+            authz,
+            targets: seqPostGuardTargets,
+            resolvedIpsByTarget: seqPostResolvedIps,
+            allowPrivate,
+            checkBlackout: false,
+            action: 'auth:sequences'
+          }))) {
+            return;
+          }
         }
         seq.tenantId = callerTenantId;
         storeSavedSequence(savedSequences, seq);
@@ -10195,8 +13826,10 @@ export function createAppServer(options = {}) {
             ? (seq.actions.find(a => a && typeof a.url === 'string' && a.url.trim())?.url || '')
             : '';
           const isDemoSeq =
-            resolveSelfDemoUrl(seq.targetUrl || '').isSelfDemo ||
-            resolveSelfDemoUrl(firstActionUrl).isSelfDemo;
+            !authEnabled &&
+            !deployedMode &&
+            (resolveSelfDemoUrl(seq.targetUrl || '').isSelfDemo ||
+              resolveSelfDemoUrl(firstActionUrl).isSelfDemo);
           const allowPrivate = isDemoSeq
             ? true
             : (body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate);
@@ -10216,9 +13849,53 @@ export function createAppServer(options = {}) {
               }
             }
           }
+          const seqPreGuardTargets = new Set();
+          const resolvedSeqTargetPre = seq.targetUrl
+            ? resolveUrlPlaceholders(seq.targetUrl, {
+                systemVariables: effectiveSeqVars,
+                secrets: seq.secrets
+              })
+            : null;
+          if (resolvedSeqTargetPre?.resolvedUrl && (!resolvedSeqTargetPre.hadPlaceholder || /^https?:\/\//i.test(resolvedSeqTargetPre.resolvedUrl))) {
+            seqPreGuardTargets.add(resolvedSeqTargetPre.resolvedUrl);
+          }
+          let seqPreGuardBase = resolvedSeqTargetPre?.resolvedUrl || null;
+          if (Array.isArray(seq.actions)) {
+            for (const act of seq.actions) {
+              if (!act || typeof act !== 'object') continue;
+              const rawActUrl = act.type === 'navigate' ? act.url : (act.type === 'click_button' ? act.submitUrl : (act.type === 'custom_request' ? act.url : ''));
+              const rawTrimmed = typeof rawActUrl === 'string' ? rawActUrl.trim() : '';
+              if (!rawTrimmed) continue;
+              const resolvedAct = resolveUrlPlaceholders(rawTrimmed, {
+                systemVariables: effectiveSeqVars,
+                secrets: seq.secrets
+              }).resolvedUrl;
+              if (!resolvedAct) continue;
+              const hasScheme = resolvedAct.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(resolvedAct);
+              if (hasScheme) {
+                seqPreGuardTargets.add(resolvedAct);
+                if (!seqPreGuardBase && act.type === 'navigate') seqPreGuardBase = resolvedAct;
+              } else if (seqPreGuardBase) {
+                try {
+                  seqPreGuardTargets.add(new URL(resolvedAct, seqPreGuardBase).toString());
+                } catch {}
+              }
+            }
+          }
+          if ((authEnabled || deployedMode || requireDomainVerification) && !(await enforceOutboundRouteGuardrails(req, res, {
+            authz,
+            targets: Array.from(seqPreGuardTargets),
+            allowPrivate,
+            checkBlackout: false,
+            action: 'auth:sequences'
+          }))) {
+            return;
+          }
+          const seqPostGuardTargets = [];
+          const seqPostResolvedIps = new Map();
           let resolvedBaseUrl = null;
           if (seq.targetUrl) {
-            const resolvedTargetInfo = resolveUrlPlaceholders(seq.targetUrl, {
+            const resolvedTargetInfo = resolvedSeqTargetPre || resolveUrlPlaceholders(seq.targetUrl, {
               systemVariables: effectiveSeqVars,
               secrets: seq.secrets
             });
@@ -10242,6 +13919,10 @@ export function createAppServer(options = {}) {
                 return;
               }
               resolvedBaseUrl = targetCheck.url;
+              seqPostGuardTargets.push(targetCheck.url);
+              if (Array.isArray(dnsCheck.preDns?.resolvedIps) && dnsCheck.preDns.resolvedIps.length > 0) {
+                seqPostResolvedIps.set(targetCheck.url, dnsCheck.preDns.resolvedIps);
+              }
               if (!resolvedTargetInfo.hadPlaceholder) {
                 seq.targetUrl = targetCheck.url;
               }
@@ -10258,6 +13939,27 @@ export function createAppServer(options = {}) {
           if (!actionsCheck.ok) {
             sendJson(res, actionsCheck.status, actionsCheck.payload);
             return;
+          }
+          for (const actionUrl of actionsCheck.validatedUrls || []) {
+            if (!seqPostGuardTargets.includes(actionUrl)) {
+              seqPostGuardTargets.push(actionUrl);
+            }
+            const actionIps = actionsCheck.resolvedIpsByTarget?.get(actionUrl);
+            if (Array.isArray(actionIps) && actionIps.length > 0) {
+              seqPostResolvedIps.set(actionUrl, actionIps);
+            }
+          }
+          if ((authEnabled || deployedMode || requireDomainVerification) && seqPostGuardTargets.length > 0) {
+            if (!(await enforceOutboundRouteGuardrails(req, res, {
+              authz,
+              targets: seqPostGuardTargets,
+              resolvedIpsByTarget: seqPostResolvedIps,
+              allowPrivate,
+              checkBlackout: false,
+              action: 'auth:sequences'
+            }))) {
+              return;
+            }
           }
           seq.tenantId = callerTenantId;
           storeSavedSequence(savedSequences, seq);
@@ -10428,16 +14130,92 @@ export function createAppServer(options = {}) {
           }
         }
         const isSelfDemoPlay =
-          resolveSelfDemoUrl(rawTargetUrl).isSelfDemo ||
-          resolveSelfDemoUrl(resolvedSequence?.targetUrl || '').isSelfDemo;
+          !authEnabled &&
+          !deployedMode &&
+          (resolveSelfDemoUrl(rawTargetUrl).isSelfDemo ||
+            resolveSelfDemoUrl(resolvedSequence?.targetUrl || '').isSelfDemo);
         const effectiveAllowPrivate = isSelfDemoPlay ? true : allowPrivate;
 
+        const macroActionName = pathname === '/api/auth/macro-test' ? 'auth:macro-test' : 'auth:record-session';
+        const resolvedRawTargetInfo = rawTargetUrl
+          ? resolveUrlPlaceholders(rawTargetUrl, {
+              systemVariables: mergedSystemVars,
+              secrets: effectiveSecretsForLookup
+            })
+          : null;
+        const resolvedLoginInfoPre = (typeof body.loginUrl === 'string' && body.loginUrl.trim())
+          ? resolveUrlPlaceholders(body.loginUrl.trim(), {
+              systemVariables: mergedSystemVars,
+              secrets: effectiveSecretsForLookup
+            })
+          : null;
+        const demoLoginPre = resolvedLoginInfoPre
+          ? resolveSelfDemoUrl(resolvedLoginInfoPre.resolvedUrl)
+          : { url: '', isSelfDemo: false };
+        const effectiveMacroAllowPrivate = (!authEnabled && !deployedMode && demoLoginPre.isSelfDemo)
+          ? true
+          : effectiveAllowPrivate;
+        const resolvedSeqTargetInfoPre = resolvedSequence?.targetUrl
+          ? resolveUrlPlaceholders(resolvedSequence.targetUrl, {
+              systemVariables: mergedSystemVars,
+              secrets: effectiveSecretsForLookup
+            })
+          : null;
+
+        const preGuardTargetSet = new Set();
+        if (resolvedRawTargetInfo?.resolvedUrl) preGuardTargetSet.add(resolvedRawTargetInfo.resolvedUrl);
+        if (demoLoginPre.url) preGuardTargetSet.add(demoLoginPre.url);
+        if (resolvedSeqTargetInfoPre?.resolvedUrl) preGuardTargetSet.add(resolvedSeqTargetInfoPre.resolvedUrl);
+
+        let guardActionBase =
+          resolvedSeqTargetInfoPre?.resolvedUrl ||
+          resolvedRawTargetInfo?.resolvedUrl ||
+          demoLoginPre.url ||
+          null;
+        if (resolvedSequence && Array.isArray(resolvedSequence.actions)) {
+          for (const act of resolvedSequence.actions) {
+            if (!act || typeof act !== 'object') continue;
+            const rawActUrl =
+              act.type === 'navigate'
+                ? act.url
+                : act.type === 'click_button'
+                  ? act.submitUrl
+                  : act.type === 'custom_request'
+                    ? act.url
+                    : '';
+            const rawTrimmed = typeof rawActUrl === 'string' ? rawActUrl.trim() : '';
+            if (!rawTrimmed) continue;
+            const resolvedAct = resolveUrlPlaceholders(rawTrimmed, {
+              systemVariables: mergedSystemVars,
+              secrets: effectiveSecretsForLookup
+            }).resolvedUrl;
+            if (!resolvedAct) continue;
+            const hasScheme = resolvedAct.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(resolvedAct);
+            if (hasScheme) {
+              preGuardTargetSet.add(resolvedAct);
+              if (!guardActionBase && act.type === 'navigate') guardActionBase = resolvedAct;
+            } else if (guardActionBase) {
+              try {
+                preGuardTargetSet.add(new URL(resolvedAct, guardActionBase).toString());
+              } catch {}
+            }
+          }
+        }
+
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: Array.from(preGuardTargetSet),
+          allowPrivate: effectiveMacroAllowPrivate,
+          overrideBlackout: body.overrideBlackout === true,
+          action: macroActionName
+        }))) {
+          return;
+        }
+
+        const postDnsResolvedIps = new Map();
         let normalizedTargetUrl = null;
         if (rawTargetUrl) {
-          const resolvedTargetInfo = resolveUrlPlaceholders(rawTargetUrl, {
-            systemVariables: mergedSystemVars,
-            secrets: effectiveSecretsForLookup
-          });
+          const resolvedTargetInfo = resolvedRawTargetInfo;
           const targetCheck = validateAndGateUrl(resolvedTargetInfo.resolvedUrl, {
             allowPrivate: effectiveAllowPrivate,
             scopeRules,
@@ -10458,18 +14236,18 @@ export function createAppServer(options = {}) {
             sendJson(res, targetDns.status, targetDns.payload);
             return;
           }
+          if (Array.isArray(targetDns.preDns?.resolvedIps) && targetDns.preDns.resolvedIps.length > 0) {
+            postDnsResolvedIps.set(targetCheck.url, targetDns.preDns.resolvedIps);
+          }
           normalizedTargetUrl = targetCheck.url;
         }
 
         let normalizedLoginUrl = null;
         if (typeof body.loginUrl === 'string' && body.loginUrl.trim()) {
-          const resolvedLoginInfo = resolveUrlPlaceholders(body.loginUrl.trim(), {
-            systemVariables: mergedSystemVars,
-            secrets: effectiveSecretsForLookup
-          });
-          const demoLogin = resolveSelfDemoUrl(resolvedLoginInfo.resolvedUrl);
+          const demoLogin = demoLoginPre;
+          const loginAllowPrivate = (!authEnabled && !deployedMode && demoLogin.isSelfDemo) ? true : effectiveAllowPrivate;
           const loginCheck = validateAndGateUrl(demoLogin.url, {
-            allowPrivate: demoLogin.isSelfDemo ? true : effectiveAllowPrivate,
+            allowPrivate: loginAllowPrivate,
             scopeRules,
             normalizeBare: true
           });
@@ -10478,7 +14256,7 @@ export function createAppServer(options = {}) {
             return;
           }
           const loginDns = await prevalidateResolvedTarget(loginCheck.url, {
-            allowPrivate: demoLogin.isSelfDemo ? true : effectiveAllowPrivate,
+            allowPrivate: loginAllowPrivate,
             scopeRules,
             dnsResolver,
             targetPinStore,
@@ -10488,16 +14266,16 @@ export function createAppServer(options = {}) {
             sendJson(res, loginDns.status, loginDns.payload);
             return;
           }
+          if (Array.isArray(loginDns.preDns?.resolvedIps) && loginDns.preDns.resolvedIps.length > 0) {
+            postDnsResolvedIps.set(loginCheck.url, loginDns.preDns.resolvedIps);
+          }
           normalizedLoginUrl = loginCheck.url;
         }
 
         if (resolvedSequence) {
           let resolvedSeqBaseUrl = null;
           if (resolvedSequence.targetUrl) {
-            const resolvedSeqTarget = resolveUrlPlaceholders(resolvedSequence.targetUrl, {
-              systemVariables: mergedSystemVars,
-              secrets: effectiveSecretsForLookup
-            });
+            const resolvedSeqTarget = resolvedSeqTargetInfoPre;
             const seqTargetCheck = validateAndGateUrl(resolvedSeqTarget.resolvedUrl, {
               allowPrivate: effectiveAllowPrivate,
               scopeRules,
@@ -10517,6 +14295,9 @@ export function createAppServer(options = {}) {
             if (!seqTargetDns.ok) {
               sendJson(res, seqTargetDns.status, seqTargetDns.payload);
               return;
+            }
+            if (Array.isArray(seqTargetDns.preDns?.resolvedIps) && seqTargetDns.preDns.resolvedIps.length > 0) {
+              postDnsResolvedIps.set(seqTargetCheck.url, seqTargetDns.preDns.resolvedIps);
             }
             resolvedSeqBaseUrl = seqTargetCheck.url;
             if (!resolvedSeqTarget.hadPlaceholder) {
@@ -10541,6 +14322,11 @@ export function createAppServer(options = {}) {
             sendJson(res, seqActionsCheck.status, seqActionsCheck.payload);
             return;
           }
+          if (seqActionsCheck.resolvedIpsByTarget instanceof Map) {
+            for (const [k, v] of seqActionsCheck.resolvedIpsByTarget.entries()) {
+              postDnsResolvedIps.set(k, v);
+            }
+          }
         }
 
         if (!normalizedTargetUrl && !normalizedLoginUrl && !(resolvedSequence && resolvedSequence.actions.length > 0)) {
@@ -10548,17 +14334,38 @@ export function createAppServer(options = {}) {
           return;
         }
 
+        if (postDnsResolvedIps.size > 0) {
+          if (!(await enforceOutboundRouteGuardrails(req, res, {
+            authz,
+            targets: Array.from(postDnsResolvedIps.keys()),
+            resolvedIpsByTarget: postDnsResolvedIps,
+            allowPrivate: effectiveMacroAllowPrivate,
+            checkBlackout: false,
+            action: macroActionName
+          }))) {
+            return;
+          }
+        }
+
         const effectiveRecordTimeout = Math.max(2000, Math.min(Number(body.timeout) || 15000, 45000));
-        governed = options.fetcher || createGovernedFetch({
+        const macroDeploymentGuard = createDeploymentHopGuard({
+          authz,
+          allowPrivate: effectiveMacroAllowPrivate,
+          action: macroActionName
+        });
+        const macroEnforceDns = !options.fetcher || Boolean(dnsResolver);
+        governed = createGovernedFetch({
           allowPrivate: effectiveAllowPrivate,
           sourceIp: cleanSourceIp,
           scopeRules,
           trafficStore: createTenantTrafficStore(callerTenantId),
-          targetPinStore,
-          enforceDnsValidation: true,
+          ...(macroEnforceDns ? { targetPinStore } : {}),
+          enforceDnsValidation: macroEnforceDns,
           retries: 1,
           timeout: effectiveRecordTimeout,
-          ...(dnsResolver ? { dnsResolver } : {})
+          ...(dnsResolver ? { dnsResolver } : {}),
+          ...(macroDeploymentGuard ? { deploymentGuardCheck: macroDeploymentGuard } : {}),
+          ...(options.fetcher ? { fetcher: options.fetcher } : {})
         });
         const mgr = new AuthSessionManager({
           ...body,
@@ -10595,13 +14402,15 @@ export function createAppServer(options = {}) {
         };
         sendJson(res, 200, responsePayload);
       } catch (err) {
-        const status = Boolean(
-          err?.isGovernanceBlock ||
-          err?.code === 'SSRF_POLICY_BLOCKED' ||
-          err?.code === 'TARGET_RULE_BLOCKED' ||
-          err?.code === 'DNS_REBIND_OR_PRIVATE_IP'
-        ) ? 403 : 400;
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError
+          ? err.statusCode
+          : Boolean(
+              err?.isGovernanceBlock ||
+              err?.code === 'SSRF_POLICY_BLOCKED' ||
+              err?.code === 'TARGET_RULE_BLOCKED' ||
+              err?.code === 'DNS_REBIND_OR_PRIVATE_IP'
+            ) ? 403 : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
       } finally {
         try {
           governed?.destroyAgents?.();
@@ -10622,7 +14431,7 @@ export function createAppServer(options = {}) {
       }
       let governedFetch = null;
       try {
-        const rawTargetCandidate = body.target ?? body.targetUrl;
+        const rawTargetCandidate = body.target ?? body.targetUrl ?? body.url;
         const rawTarget = typeof rawTargetCandidate === 'string' ? rawTargetCandidate.trim() : '';
         if (typeof body.html === 'string' && !rawTarget) {
           const runtimeSca = extractRuntimeScaFromResponse({
@@ -10638,6 +14447,15 @@ export function createAppServer(options = {}) {
           return;
         }
         const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: [rawTarget],
+          allowPrivate,
+          overrideBlackout: body.overrideBlackout === true,
+          action: 'sca:analyze'
+        }))) {
+          return;
+        }
         const targetCheck = validateAndGateUrl(rawTarget, { allowPrivate, scopeRules, normalizeBare: true });
         if (!targetCheck.ok) {
           sendJson(res, targetCheck.status, targetCheck.payload);
@@ -10657,25 +14475,49 @@ export function createAppServer(options = {}) {
           sendJson(res, dnsCheck.status, dnsCheck.payload);
           return;
         }
-        governedFetch = options.fetcher || createGovernedFetch({
+        const resolvedIpsByTarget = new Map();
+        if (Array.isArray(dnsCheck.preDns?.resolvedIps) && dnsCheck.preDns.resolvedIps.length > 0) {
+          resolvedIpsByTarget.set(targetCheck.url, dnsCheck.preDns.resolvedIps);
+        }
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: [targetCheck.url],
+          resolvedIpsByTarget,
+          allowPrivate,
+          checkBlackout: false,
+          action: 'sca:analyze'
+        }))) {
+          return;
+        }
+        const scaDeploymentGuard = createDeploymentHopGuard({
+          authz,
+          allowPrivate,
+          action: 'sca:analyze'
+        });
+        const scaEnforceDns = !options.fetcher || Boolean(dnsResolver);
+        governedFetch = createGovernedFetch({
           allowPrivate,
           sourceIp: cleanSourceIp,
           scopeRules,
           trafficStore: createTenantTrafficStore(callerTenantId),
-          targetPinStore,
-          enforceDnsValidation: true,
-          ...(dnsResolver ? { dnsResolver } : {})
+          ...(scaEnforceDns ? { targetPinStore } : {}),
+          enforceDnsValidation: scaEnforceDns,
+          ...(dnsResolver ? { dnsResolver } : {}),
+          ...(scaDeploymentGuard ? { deploymentGuardCheck: scaDeploymentGuard } : {}),
+          ...(options.fetcher ? { fetcher: options.fetcher } : {})
         });
         const runtimeSca = await detectRuntimeScaFindings(targetCheck.url, governedFetch);
         sendJson(res, 200, { target: targetCheck.url, runtimeSca });
       } catch (err) {
-        const status = Boolean(
-          err?.isGovernanceBlock ||
-          err?.code === 'SSRF_POLICY_BLOCKED' ||
-          err?.code === 'TARGET_RULE_BLOCKED' ||
-          err?.code === 'DNS_REBIND_OR_PRIVATE_IP'
-        ) ? 403 : 400;
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError
+          ? err.statusCode
+          : Boolean(
+              err?.isGovernanceBlock ||
+              err?.code === 'SSRF_POLICY_BLOCKED' ||
+              err?.code === 'TARGET_RULE_BLOCKED' ||
+              err?.code === 'DNS_REBIND_OR_PRIVATE_IP'
+            ) ? 403 : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
       } finally {
         try {
           governedFetch?.destroyAgents?.();
@@ -10816,17 +14658,44 @@ export function createAppServer(options = {}) {
         const targetPinStore = new TargetPinStore({ allowPrivate });
         const cleanSourceIp = typeof body.sourceIp === 'string' && body.sourceIp.trim() ? body.sourceIp.trim() : null;
 
+        const rawTargetCandidate = body.target ?? body.targetUrl;
+        const explicitTargetUrl = typeof rawTargetCandidate === 'string' && rawTargetCandidate.trim()
+          ? rawTargetCandidate.trim()
+          : '';
         const candidateUrls = new Set();
+        const guardUrls = new Set();
+        if (explicitTargetUrl) {
+          candidateUrls.add(explicitTargetUrl);
+          guardUrls.add(explicitTargetUrl);
+        }
         for (const m of menus) {
-          if (typeof m?.url === 'string' && m.url.trim()) candidateUrls.add(m.url.trim());
+          if (typeof m?.url === 'string' && m.url.trim()) {
+            const mu = m.url.trim();
+            candidateUrls.add(mu);
+            guardUrls.add(mu);
+          }
         }
         for (const f of forms) {
-          const u = typeof f?.actionUrl === 'string' && f.actionUrl.trim()
-            ? f.actionUrl.trim()
-            : (typeof f?.pageUrl === 'string' && f.pageUrl.trim() ? f.pageUrl.trim() : '');
+          const actionU = typeof f?.actionUrl === 'string' && f.actionUrl.trim() ? f.actionUrl.trim() : '';
+          const pageU = typeof f?.pageUrl === 'string' && f.pageUrl.trim() ? f.pageUrl.trim() : '';
+          const u = actionU || pageU;
           if (u) candidateUrls.add(u);
+          if (actionU && /^https?:\/\//i.test(actionU)) guardUrls.add(actionU);
+          if (pageU && /^https?:\/\//i.test(pageU)) guardUrls.add(pageU);
         }
 
+        if (!(await enforceOutboundRouteGuardrails(req, res, {
+          authz,
+          targets: Array.from(guardUrls),
+          allowPrivate,
+          overrideBlackout: body.overrideBlackout === true,
+          action: 'asm:rbac-audit'
+        }))) {
+          return;
+        }
+
+        const validatedUrls = [];
+        const resolvedIpsByTarget = new Map();
         for (const rawUrl of candidateUrls) {
           const urlCheck = validateAndGateUrl(rawUrl, { allowPrivate, scopeRules, normalizeBare: false });
           if (!urlCheck.ok) {
@@ -10844,16 +14713,40 @@ export function createAppServer(options = {}) {
             sendJson(res, dnsCheck.status, dnsCheck.payload);
             return;
           }
+          validatedUrls.push(urlCheck.url);
+          if (Array.isArray(dnsCheck.preDns?.resolvedIps) && dnsCheck.preDns.resolvedIps.length > 0) {
+            resolvedIpsByTarget.set(urlCheck.url, dnsCheck.preDns.resolvedIps);
+          }
+        }
+        if (validatedUrls.length > 0) {
+          if (!(await enforceOutboundRouteGuardrails(req, res, {
+            authz,
+            targets: validatedUrls,
+            resolvedIpsByTarget,
+            allowPrivate,
+            checkBlackout: false,
+            action: 'asm:rbac-audit'
+          }))) {
+            return;
+          }
         }
 
-        governedFetch = options.fetcher || createGovernedFetch({
+        const rbacDeploymentGuard = createDeploymentHopGuard({
+          authz,
+          allowPrivate,
+          action: 'asm:rbac-audit'
+        });
+        const rbacEnforceDns = !options.fetcher || Boolean(dnsResolver);
+        governedFetch = createGovernedFetch({
           allowPrivate,
           sourceIp: cleanSourceIp,
           scopeRules,
           trafficStore: createTenantTrafficStore(callerTenantId),
-          targetPinStore,
-          enforceDnsValidation: true,
-          ...(dnsResolver ? { dnsResolver } : {})
+          ...(rbacEnforceDns ? { targetPinStore } : {}),
+          enforceDnsValidation: rbacEnforceDns,
+          ...(dnsResolver ? { dnsResolver } : {}),
+          ...(rbacDeploymentGuard ? { deploymentGuardCheck: rbacDeploymentGuard } : {}),
+          ...(options.fetcher ? { fetcher: options.fetcher } : {})
         });
 
         const maxProbes = Number.isFinite(Number(body.maxProbes))
@@ -10870,13 +14763,15 @@ export function createAppServer(options = {}) {
 
         sendJson(res, 200, { rbacMatrix });
       } catch (err) {
-        const status = Boolean(
-          err?.isGovernanceBlock ||
-          err?.code === 'SSRF_POLICY_BLOCKED' ||
-          err?.code === 'TARGET_RULE_BLOCKED' ||
-          err?.code === 'DNS_REBIND_OR_PRIVATE_IP'
-        ) ? 403 : 400;
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError
+          ? err.statusCode
+          : Boolean(
+              err?.isGovernanceBlock ||
+              err?.code === 'SSRF_POLICY_BLOCKED' ||
+              err?.code === 'TARGET_RULE_BLOCKED' ||
+              err?.code === 'DNS_REBIND_OR_PRIVATE_IP'
+            ) ? 403 : 400;
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
       } finally {
         try {
           governedFetch?.destroyAgents?.();
@@ -10962,6 +14857,9 @@ export function createAppServer(options = {}) {
       const authz = requirePrincipalAuthz(req, res, 'scans:read');
       if (!authz) return;
       const callerTenantId = authEnabled ? authz.tenantId : 'default';
+      if (dbRepos?.targetSystems?.listTargetSystems) {
+        await syncTargetSystemsFromDb(dbRepos, callerTenantId);
+      }
       const systems = [];
       for (const s of targetSystems.values()) {
         if (authEnabled && normalizeTenantId(s?.tenantId) !== callerTenantId) {
@@ -10991,19 +14889,36 @@ export function createAppServer(options = {}) {
         const allowPrivate = body.allowPrivate !== undefined ? Boolean(body.allowPrivate) : defaultAllowPrivate;
         const sys = normalizeTargetSystem({ ...body, allowPrivate });
         sys.tenantId = callerTenantId;
-        const validated = await validateTargetSystemUrls(sys, { checkDns: false });
+        const validated = await validateTargetSystemUrls(sys, {
+          checkDns: Boolean(authEnabled || deployedMode || requireDomainVerification)
+        });
         if (!validated.ok) {
           sendJson(res, validated.status, validated.payload);
           return;
+        }
+        if (authEnabled || deployedMode || requireDomainVerification) {
+          await enforceScanDeploymentGuardrails(
+            buildScanGuardContext({
+              tenantId: callerTenantId,
+              principal: authz.principal,
+              targets: validated.targets || sys.targets,
+              resolvedIpsByTarget: validated.resolvedIpsByTarget,
+              allowPrivate: Boolean(sys.allowPrivate),
+              skipQuota: true
+            })
+          );
         }
         storeTargetSystem(targetSystems, sys);
         if (!useInMemory) {
           savePersistedTargetSystems(historyDir, targetSystems);
         }
+        if (dbRepos?.targetSystems?.upsertTargetSystem) {
+          await persistTargetSystemToDb(dbRepos, callerTenantId, sys);
+        }
         sendJson(res, 201, { system: exportTargetSystem(sys, { includeSecrets: false }) });
       } catch (err) {
-        const status = err?.statusCode || (err?.isGovernanceBlock ? 403 : 400);
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError ? err.statusCode : (err?.statusCode || (err?.isGovernanceBlock ? 403 : 400));
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
       }
       return;
     }
@@ -11019,6 +14934,9 @@ export function createAppServer(options = {}) {
       } catch {
         sendJson(res, 400, { error: 'Invalid target system ID' });
         return;
+      }
+      if (dbRepos?.targetSystems?.listTargetSystems && (!sysId || !targetSystems.has(sysId))) {
+        await syncTargetSystemsFromDb(dbRepos, callerTenantId);
       }
       if (!sysId || !targetSystems.has(sysId)) {
         sendJson(res, 404, { error: 'Target system not found' });
@@ -11038,22 +14956,39 @@ export function createAppServer(options = {}) {
       try {
         const cloned = cloneTargetSystemConfig(source, body);
         cloned.tenantId = callerTenantId;
-        const validated = await validateTargetSystemUrls(cloned, { checkDns: false });
+        const validated = await validateTargetSystemUrls(cloned, {
+          checkDns: Boolean(authEnabled || deployedMode || requireDomainVerification)
+        });
         if (!validated.ok) {
           sendJson(res, validated.status, validated.payload);
           return;
         }
+        if (authEnabled || deployedMode || requireDomainVerification) {
+          await enforceScanDeploymentGuardrails(
+            buildScanGuardContext({
+              tenantId: callerTenantId,
+              principal: authz.principal,
+              targets: validated.targets || cloned.targets,
+              resolvedIpsByTarget: validated.resolvedIpsByTarget,
+              allowPrivate: Boolean(cloned.allowPrivate),
+              skipQuota: true
+            })
+          );
+        }
         storeTargetSystem(targetSystems, cloned);
         if (!useInMemory) {
           savePersistedTargetSystems(historyDir, targetSystems);
+        }
+        if (dbRepos?.targetSystems?.upsertTargetSystem) {
+          await persistTargetSystemToDb(dbRepos, callerTenantId, cloned);
         }
         sendJson(res, 201, {
           system: exportTargetSystem(cloned, { includeSecrets: false }),
           clonedFromId: source.id
         });
       } catch (err) {
-        const status = err?.statusCode || (err?.isGovernanceBlock ? 403 : 400);
-        sendJson(res, status, { error: err.message });
+        const status = err instanceof DeploymentGuardError ? err.statusCode : (err?.statusCode || (err?.isGovernanceBlock ? 403 : 400));
+        sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
       }
       return;
     }
@@ -11063,12 +14998,18 @@ export function createAppServer(options = {}) {
       const authz = requirePrincipalAuthz(req, res, 'scans:write');
       if (!authz) return;
       const callerTenantId = authEnabled ? authz.tenantId : 'default';
+      if (!(await checkEndpointRateLimit(req, res, 'scan', null, callerTenantId, pathname))) {
+        return;
+      }
       let sysId;
       try {
         sysId = decodeURIComponent(targetSystemRunMatch[1]).trim();
       } catch {
         sendJson(res, 400, { error: 'Invalid target system ID' });
         return;
+      }
+      if (dbRepos?.targetSystems?.listTargetSystems && (!sysId || !targetSystems.has(sysId))) {
+        await syncTargetSystemsFromDb(dbRepos, callerTenantId);
       }
       if (!sysId || !targetSystems.has(sysId)) {
         sendJson(res, 404, { error: 'Target system not found' });
@@ -11091,7 +15032,9 @@ export function createAppServer(options = {}) {
       const launched = await launchTargetSystemScan(sys, {
         runMode,
         checks,
-        tenantId: callerTenantId
+        tenantId: callerTenantId,
+        principal: authz.principal,
+        overrideBlackout: body.overrideBlackout === true
       });
       if (!launched.ok) {
         sendJson(res, launched.status, launched.payload);
@@ -11108,6 +15051,9 @@ export function createAppServer(options = {}) {
       sys.updatedAt = nowDate.toISOString();
       if (!useInMemory) {
         savePersistedTargetSystems(historyDir, targetSystems);
+      }
+      if (dbRepos?.targetSystems?.upsertTargetSystem) {
+        await persistTargetSystemToDb(dbRepos, callerTenantId, sys);
       }
 
       sendJson(res, 202, {
@@ -11136,6 +15082,9 @@ export function createAppServer(options = {}) {
         sendJson(res, 400, { error: 'Invalid target system ID' });
         return;
       }
+      if (dbRepos?.targetSystems?.listTargetSystems && (!sysId || !targetSystems.has(sysId))) {
+        await syncTargetSystemsFromDb(dbRepos, callerTenantId);
+      }
       if (!sysId || !targetSystems.has(sysId)) {
         sendJson(res, 404, { error: 'Target system not found' });
         return;
@@ -11160,10 +15109,24 @@ export function createAppServer(options = {}) {
         try {
           const updated = normalizeTargetSystem(body, existing);
           updated.tenantId = authEnabled ? normalizeTenantId(existing.tenantId) : 'default';
-          const validated = await validateTargetSystemUrls(updated, { checkDns: false });
+          const validated = await validateTargetSystemUrls(updated, {
+            checkDns: Boolean(authEnabled || deployedMode || requireDomainVerification)
+          });
           if (!validated.ok) {
             sendJson(res, validated.status, validated.payload);
             return;
+          }
+          if (authEnabled || deployedMode || requireDomainVerification) {
+            await enforceScanDeploymentGuardrails(
+              buildScanGuardContext({
+                tenantId: callerTenantId,
+                principal: authz.principal,
+                targets: validated.targets || updated.targets,
+                resolvedIpsByTarget: validated.resolvedIpsByTarget,
+                allowPrivate: Boolean(updated.allowPrivate),
+                skipQuota: true
+              })
+            );
           }
           if (updated.sequenceId && savedSequences.has(updated.sequenceId) && (body.sequenceId !== undefined || !updated.sequenceName)) {
             const seqCandidate = savedSequences.get(updated.sequenceId);
@@ -11175,10 +15138,13 @@ export function createAppServer(options = {}) {
           if (!useInMemory) {
             savePersistedTargetSystems(historyDir, targetSystems);
           }
+          if (dbRepos?.targetSystems?.upsertTargetSystem) {
+            await persistTargetSystemToDb(dbRepos, updated.tenantId, updated);
+          }
           sendJson(res, 200, { system: exportTargetSystem(updated, { includeSecrets: false }) });
         } catch (err) {
-          const status = err?.statusCode || (err?.isGovernanceBlock ? 403 : 400);
-          sendJson(res, status, { error: err.message });
+          const status = err instanceof DeploymentGuardError ? err.statusCode : (err?.statusCode || (err?.isGovernanceBlock ? 403 : 400));
+          sendJson(res, status, { error: err.message, ...(err?.code ? { code: err.code } : {}) });
         }
         return;
       }
@@ -11187,6 +15153,9 @@ export function createAppServer(options = {}) {
         targetSystems.delete(sysId);
         if (!useInMemory) {
           savePersistedTargetSystems(historyDir, targetSystems);
+        }
+        if (dbRepos?.targetSystems?.deleteTargetSystem) {
+          await dbRepos.targetSystems.deleteTargetSystem(callerTenantId, sysId).catch(() => {});
         }
         sendJson(res, 200, { deleted: true, id: sysId });
         return;
@@ -11210,6 +15179,12 @@ export function createAppServer(options = {}) {
     }
 
     sendJson(res, 405, { error: 'Method Not Allowed' });
+    } finally {
+      earlyBodyState?.detach?.();
+      if (req && typeof req === 'object' && '__secscanEarlyBody' in req) {
+        delete req.__secscanEarlyBody;
+      }
+    }
   });
 
   server.context = {
@@ -11239,7 +15214,13 @@ export function createAppServer(options = {}) {
     triageStore,
     runnerBroker,
     easmHistoryDir,
-    oastWorkbenches
+    oastWorkbenches,
+    dbLayer,
+    dbRepos,
+    cache,
+    domainVerificationService,
+    deployedMode,
+    requireDomainVerification
   };
 
   server.on('close', () => {
@@ -11258,6 +15239,12 @@ export function createAppServer(options = {}) {
     if (ownsEvidenceStore) evidenceStore.close();
     if (ownsTrafficStore) trafficStore.close();
     if (ownsGraphStore) graphStore.close();
+    if (ownsCache && typeof cache?.close === 'function') {
+      cache.close().catch?.(() => {});
+    }
+    if (ownsDbLayer && typeof dbLayer?.close === 'function') {
+      dbLayer.close().catch?.(() => {});
+    }
   });
 
   return server;
@@ -11266,21 +15253,108 @@ export function createAppServer(options = {}) {
 /**
  * Starts the server and listens on the configured host & port.
  */
-export function startServer(options = {}) {
+export async function startServer(options = {}) {
   const { port = 4321, host = '127.0.0.1' } = options;
-  const server = createAppServer(options);
+  const authEnabled = Boolean(
+    options.authEnabled ||
+    process.env.SECSCAN_AUTH_ENABLED === '1' ||
+    (options.authEnabled !== false && options.authStore)
+  );
 
-  return new Promise((resolve, reject) => {
-    server.on('error', reject);
-    server.listen(port, host, () => {
-      const address = server.address();
-      const actualPort = typeof address === 'object' && address ? address.port : port;
-      const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-      const url = `http://${formattedHost}:${actualPort}`;
-      console.log(`🚀 Security Scanner UI Server running at ${url}`);
-      resolve({ server, port: actualPort, host, url });
-    });
+  validateProductionStartup({
+    host,
+    nodeEnv: options.nodeEnv ?? process.env.NODE_ENV,
+    authEnabled,
+    authStore: options.authStore,
+    tokenSecret: options.tokenSecret ?? process.env.SECSCAN_TOKEN_SECRET,
+    vaultKey: options.vaultKey ?? process.env.SECSCAN_VAULT_KEY,
+    databaseUrl: options.databaseUrl ?? process.env.DATABASE_URL,
+    pgHost: process.env.PGHOST,
+    pgDatabase: process.env.PGDATABASE,
+    allowLocalStorageInProd: options.allowLocalStorageInProd ?? process.env.SECSCAN_ALLOW_LOCAL_STORAGE_IN_PROD,
+    allowUnsafeLocalNoAuth: options.allowUnsafeLocalNoAuth ?? process.env.SECSCAN_ALLOW_UNSAFE_LOCAL_NO_AUTH,
+    db: options.db,
+    dbRepos: options.dbRepos
   });
+
+  let dbLayer = options.db || null;
+  let ownsDb = Boolean(options.ownsDb);
+  const pgEnvConfigured =
+    Boolean(options.databaseUrl) ||
+    Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim()) ||
+    Boolean(options.pool) ||
+    String(options.storageBackend ?? process.env.STORAGE_BACKEND ?? '').trim().toLowerCase() === 'postgres' ||
+    Boolean(process.env.PGHOST && process.env.PGHOST.trim() && process.env.PGDATABASE && process.env.PGDATABASE.trim());
+
+  if (!dbLayer && !options.dbRepos && !options.inMemory && pgEnvConfigured) {
+    const requestedBackend = options.storageBackend ?? process.env.STORAGE_BACKEND ?? (process.env.PGHOST && process.env.PGDATABASE && !process.env.DATABASE_URL ? 'postgres' : 'auto');
+    dbLayer = await createDatabaseLayer({
+      ...(options.databaseUrl !== undefined ? { databaseUrl: options.databaseUrl } : {}),
+      storageBackend: requestedBackend,
+      ...(options.pool !== undefined ? { pool: options.pool } : {})
+    });
+    ownsDb = dbLayer?.backend === 'postgres';
+  }
+
+  const dbRepos = options.dbRepos || dbLayer?.repos || null;
+  const cache = options.cache || createCacheLayer({
+    dbRepos,
+    ...(options.redisUrl !== undefined ? { redisUrl: options.redisUrl } : {}),
+    ...(options.redisClient !== undefined ? { redisClient: options.redisClient } : {})
+  });
+  const ownsCache = !options.cache || Boolean(options.ownsCache);
+
+  try {
+    if (typeof cache?.connect === 'function') {
+      await cache.connect().catch(() => {});
+    }
+
+    const server = createAppServer({
+      ...options,
+      host,
+      db: dbLayer,
+      dbRepos,
+      ownsDb,
+      cache,
+      ownsCache
+    });
+
+    if (server.context.authStore && dbRepos) {
+      await server.context.authStore.hydrateFromDb(dbRepos);
+      if (dbRepos.tenants?.upsertTenant) {
+        for (const org of server.context.authStore.listOrgs()) {
+          const existingTenant = dbRepos.tenants.getTenant ? await dbRepos.tenants.getTenant(org.tenantId).catch(() => null) : null;
+          if (!existingTenant) {
+            await dbRepos.tenants.upsertTenant({
+              tenantId: org.tenantId,
+              name: org.name,
+              metadata: org.metadata || {}
+            }).catch(() => {});
+          }
+        }
+      }
+    }
+
+    return await new Promise((resolve, reject) => {
+      server.on('error', reject);
+      server.listen(port, host, () => {
+        const address = server.address();
+        const actualPort = typeof address === 'object' && address ? address.port : port;
+        const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+        const url = `http://${formattedHost}:${actualPort}`;
+        console.log(`🚀 Security Scanner UI Server running at ${url}`);
+        resolve({ server, port: actualPort, host, url });
+      });
+    });
+  } catch (err) {
+    if (ownsCache && typeof cache?.close === 'function') {
+      await cache.close().catch(() => {});
+    }
+    if (ownsDb && typeof dbLayer?.close === 'function') {
+      await dbLayer.close().catch(() => {});
+    }
+    throw err;
+  }
 }
 
 // Automatically start if executed directly via `node core/server.js`

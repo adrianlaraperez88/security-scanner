@@ -13,6 +13,15 @@ import { renderSystemGuardrails } from './components/system-guardrails.js';
 import { renderCveCoveragePanel } from './components/cve-coverage.js';
 import { renderEnterpriseSuitePanel } from './components/enterprise-suite.js';
 import { renderDocsHubPanel } from './components/docs-hub.js';
+import {
+  installGlobalAuthFetchInterceptor,
+  initAuthGate,
+  getAuthState,
+  subscribeAuthChange,
+  hasPermission,
+  applyPermissionVisibility,
+  formatPermissionDeniedMessage
+} from './components/auth-gate.js';
 
 const VALID_DASHBOARD_TABS = new Set([
   'new-scan',
@@ -443,7 +452,11 @@ async function apiGet(endpoint) {
   setServerStatus(true, 'Server Connected');
   if (!res.ok) {
     const errData = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-    throw new Error(errData.error || `HTTP ${res.status}`);
+    const err = new Error(errData.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = errData.code || null;
+    err.payload = errData;
+    throw err;
   }
   return res.json();
 }
@@ -468,7 +481,11 @@ async function apiPost(endpoint, body) {
   setServerStatus(true, 'Server Connected');
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = data.code || null;
+    err.payload = data;
+    throw err;
   }
   return data;
 }
@@ -492,7 +509,11 @@ async function apiRequest(method, endpoint, body = undefined) {
   setServerStatus(true, 'Server Connected');
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = data.code || null;
+    err.payload = data;
+    throw err;
   }
   return data;
 }
@@ -518,8 +539,13 @@ function triggerFileDownload(content, mimeType, filename) {
 }
 
 // ── Initialization ───────────────────────────────────────────────────────────
+if (typeof window !== 'undefined') {
+  installGlobalAuthFetchInterceptor();
+}
+
 if (typeof document !== 'undefined') {
-  document.addEventListener('DOMContentLoaded', () => {
+  document.addEventListener('DOMContentLoaded', async () => {
+    installGlobalAuthFetchInterceptor();
     initNavigation();
     initSystemDoctorModal();
     initNewScanForm();
@@ -532,11 +558,39 @@ if (typeof document !== 'undefined') {
     initCatalogAndBuilder();
     applyHashNavigation();
 
-    loadMeta();
-    loadHistory();
-    loadSystemVariables();
-    loadSavedLoginSequences();
-    loadTargetSystems();
+    let lastLoadedPrincipalKey = null;
+    const loadInitialDashboardData = () => {
+      if (hasPermission('scans:read')) {
+        loadMeta();
+        loadHistory();
+        loadTargetSystems();
+      }
+      if (hasPermission('vault:read')) {
+        loadSystemVariables();
+        loadSavedLoginSequences();
+      }
+    };
+
+    const handleAuthStateChange = nextAuth => {
+      applyPermissionVisibility(document);
+      if (!nextAuth?.authenticated) {
+        lastLoadedPrincipalKey = null;
+        if (nextAuth?.authEnabled) {
+          clearEnterpriseSensitiveClientState();
+        }
+        return;
+      }
+      const principalKey = `${nextAuth.tenantId || 'default'}:${nextAuth.userId || nextAuth.keyId || 'local'}`;
+      if (principalKey !== lastLoadedPrincipalKey) {
+        lastLoadedPrincipalKey = principalKey;
+        loadInitialDashboardData();
+      }
+    };
+
+    const initialAuthState = await initAuthGate({
+      onAuthChange: handleAuthStateChange
+    });
+    handleAuthStateChange(initialAuthState);
   });
 }
 
@@ -669,7 +723,9 @@ function switchTab(rawTabId) {
   });
 
   if (tabId === 'history') {
-    loadHistory();
+    if (hasPermission('scans:read')) {
+      loadHistory();
+    }
   } else if (tabId === 'tasks-sessions') {
     const root = document.getElementById('session-explorer-root');
     if (root) {
@@ -873,12 +929,14 @@ function initSystemDoctorModal() {
   const openBtn = document.getElementById('btn-open-system-doctor');
   const closeBtn = document.getElementById('btn-close-system-doctor');
   const refreshBtn = document.getElementById('btn-refresh-system-doctor');
+  const probeBtn = document.getElementById('btn-probe-system-doctor');
   const backdrop = document.getElementById('system-doctor-backdrop');
   const diagnoseForm = document.getElementById('doctor-diagnose-form');
 
   openBtn?.addEventListener('click', openSystemDoctorModal);
   closeBtn?.addEventListener('click', closeSystemDoctorModal);
-  refreshBtn?.addEventListener('click', loadSystemDoctor);
+  refreshBtn?.addEventListener('click', () => loadSystemDoctor({ probeWrites: false }));
+  probeBtn?.addEventListener('click', () => loadSystemDoctor({ probeWrites: true }));
 
   backdrop?.addEventListener('click', e => {
     if (e.target === backdrop) {
@@ -908,8 +966,20 @@ function openSystemDoctorModal() {
     targetInput.value = scanUrlInput.value.trim();
   }
 
+  applyPermissionVisibility(backdrop);
+  const probeBtn = document.getElementById('btn-probe-system-doctor');
+  if (probeBtn) {
+    const canProbe = hasPermission('system:doctor:probe');
+    probeBtn.disabled = !canProbe;
+    probeBtn.classList.toggle('hidden', !canProbe);
+  }
+  const diagnoseBtn = document.getElementById('btn-run-target-diagnose');
+  if (diagnoseBtn) {
+    diagnoseBtn.disabled = !hasPermission('scans:write');
+  }
+
   backdrop.classList.remove('hidden');
-  loadSystemDoctor();
+  loadSystemDoctor({ probeWrites: false });
 }
 
 function closeSystemDoctorModal() {
@@ -917,18 +987,42 @@ function closeSystemDoctorModal() {
   if (backdrop) backdrop.classList.add('hidden');
 }
 
-async function loadSystemDoctor() {
+async function loadSystemDoctor({ probeWrites = false } = {}) {
   const panel = document.getElementById('doctor-preflight-panel');
   if (!panel) return;
   hideInlineBanner('doctor-feedback');
-  panel.innerHTML = '<div class="empty-muted">Running local preflight diagnostics...</div>';
+
+  const requiredPerm = probeWrites ? 'system:doctor:probe' : 'system:doctor';
+  if (!hasPermission(requiredPerm)) {
+    const deniedMsg = formatPermissionDeniedMessage({
+      code: 'PERMISSION_DENIED',
+      requiredPermission: requiredPerm,
+      role: getAuthState().role
+    });
+    panel.innerHTML = `<div class="feedback-banner error">${escapeHtml(deniedMsg)}</div>`;
+    showInlineBanner('doctor-feedback', deniedMsg, true);
+    return;
+  }
+
+  panel.innerHTML = probeWrites
+    ? '<div class="empty-muted">Running active System Doctor write probes...</div>'
+    : '<div class="empty-muted">Running local preflight diagnostics...</div>';
 
   try {
-    const data = await apiGet('/api/system/doctor');
+    const data = probeWrites
+      ? await apiPost('/api/system/doctor', { probeWrites: true })
+      : await apiGet('/api/system/doctor');
     renderSystemDoctorPreflight(panel, data);
   } catch (err) {
-    panel.innerHTML = `<div class="feedback-banner error">Failed to load System Doctor preflight: ${escapeHtml(err.message)}</div>`;
-    showInlineBanner('doctor-feedback', `System Doctor error: ${err.message}`, true);
+    const isPermErr =
+      err?.status === 403 ||
+      err?.code === 'PERMISSION_DENIED' ||
+      /permission denied/i.test(String(err?.message || ''));
+    const displayMsg = isPermErr
+      ? formatPermissionDeniedMessage(err)
+      : `System Doctor error: ${err.message}`;
+    panel.innerHTML = `<div class="feedback-banner error">${escapeHtml(displayMsg)}</div>`;
+    showInlineBanner('doctor-feedback', displayMsg, true);
   }
 }
 
@@ -1047,6 +1141,17 @@ async function runDoctorTargetDiagnose() {
   target = normalizeTargetScheme(target);
   input.value = target;
 
+  if (!hasPermission('scans:write')) {
+    const deniedMsg = formatPermissionDeniedMessage({
+      code: 'PERMISSION_DENIED',
+      requiredPermission: 'scans:write',
+      role: getAuthState().role
+    });
+    resultBox.classList.remove('hidden');
+    resultBox.innerHTML = `<div class="feedback-banner error">${escapeHtml(deniedMsg)}</div>`;
+    return;
+  }
+
   const allowPrivate = Boolean(allowPrivateEl?.checked);
   if (btn) {
     btn.disabled = true;
@@ -1059,7 +1164,12 @@ async function runDoctorTargetDiagnose() {
     const res = await apiPost('/api/system/diagnose-target', { target, allowPrivate });
     renderTargetDiagnoseResult(resultBox, res);
   } catch (err) {
-    resultBox.innerHTML = `<div class="feedback-banner error">Diagnosis request failed: ${escapeHtml(err.message)}</div>`;
+    const isPermErr =
+      err?.status === 403 ||
+      err?.code === 'PERMISSION_DENIED' ||
+      /permission denied/i.test(String(err?.message || ''));
+    const msg = isPermErr ? formatPermissionDeniedMessage(err) : `Diagnosis request failed: ${err.message}`;
+    resultBox.innerHTML = `<div class="feedback-banner error">${escapeHtml(msg)}</div>`;
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -5152,6 +5262,59 @@ const LSR_SEQUENCES_STORAGE_KEY = 'secscan_saved_sequences_v1';
 const LSR_ACTIVE_SEQ_STORAGE_KEY = 'secscan_active_sequence_id_v1';
 const LSR_TOKEN_VAULT_STORAGE_KEY = 'secscan_auth_artifact_vault_v1';
 const LSR_TOKEN_VAULT_MAX_ORIGINS = 30;
+const ENTERPRISE_SENSITIVE_STORAGE_KEYS = [
+  SYS_VARS_STORAGE_KEY,
+  LSR_TOKEN_VAULT_STORAGE_KEY,
+  LSR_SEQUENCES_STORAGE_KEY,
+  LSR_ACTIVE_SEQ_STORAGE_KEY,
+  'secscan_lsr_sequences_v1',
+  'secscan_lsr_active_seq_v1'
+];
+const inMemoryAuthVault = Object.create(null);
+
+function isEnterpriseAuthEnabled() {
+  try {
+    return Boolean(getAuthState()?.authEnabled);
+  } catch {
+    return false;
+  }
+}
+
+function clearSensitiveLocalStorageKeys() {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    for (const key of ENTERPRISE_SENSITIVE_STORAGE_KEYS) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function clearEnterpriseSensitiveClientState() {
+  state.systemVariables = [];
+  state.savedSequences = [];
+  state.activeAuthArtifacts = null;
+  state.lsrDraftDismissed = true;
+  state.loginSequence = createDefaultLoginSequence();
+  for (const k of Object.keys(inMemoryAuthVault)) {
+    delete inMemoryAuthVault[k];
+  }
+  clearSensitiveLocalStorageKeys();
+  if (typeof document !== 'undefined') {
+    const recIdEl = document.getElementById('adv-recorded-session-id');
+    if (recIdEl) recIdEl.value = '';
+    renderSystemVariablesPanel();
+    renderModalSysVarsBar();
+    renderAuthArtifactsCard(null);
+  }
+}
+
+subscribeAuthChange(nextAuth => {
+  if (nextAuth?.authEnabled && !nextAuth?.authenticated) {
+    clearEnterpriseSensitiveClientState();
+  }
+});
 
 export function getCanonicalOrigin(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
@@ -5166,6 +5329,13 @@ export function getCanonicalOrigin(rawUrl) {
 
 function loadLocalAuthVault() {
   const out = Object.create(null);
+  if (isEnterpriseAuthEnabled()) {
+    for (const [k, v] of Object.entries(inMemoryAuthVault)) {
+      if (!k || LSR_FORBIDDEN_KEYS.has(k) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+      out[k] = v;
+    }
+    return out;
+  }
   try {
     if (typeof localStorage === 'undefined') return out;
     const raw = localStorage.getItem(LSR_TOKEN_VAULT_STORAGE_KEY);
@@ -5183,14 +5353,26 @@ function loadLocalAuthVault() {
 }
 
 function writeLocalAuthVault(vaultMap) {
+  const entries = Object.entries(vaultMap || {})
+    .filter(([k, v]) => k && !LSR_FORBIDDEN_KEYS.has(k) && v && typeof v === 'object')
+    .sort((a, b) => String(b[1].capturedAt || '').localeCompare(String(a[1].capturedAt || '')))
+    .slice(0, LSR_TOKEN_VAULT_MAX_ORIGINS);
+  const trimmed = Object.create(null);
+  for (const [k, v] of entries) trimmed[k] = v;
+
+  for (const existingKey of Object.keys(inMemoryAuthVault)) {
+    delete inMemoryAuthVault[existingKey];
+  }
+  for (const [k, v] of Object.entries(trimmed)) {
+    inMemoryAuthVault[k] = v;
+  }
+
   try {
     if (typeof localStorage === 'undefined') return;
-    const entries = Object.entries(vaultMap || {})
-      .filter(([k, v]) => k && !LSR_FORBIDDEN_KEYS.has(k) && v && typeof v === 'object')
-      .sort((a, b) => String(b[1].capturedAt || '').localeCompare(String(a[1].capturedAt || '')))
-      .slice(0, LSR_TOKEN_VAULT_MAX_ORIGINS);
-    const trimmed = Object.create(null);
-    for (const [k, v] of entries) trimmed[k] = v;
+    if (isEnterpriseAuthEnabled()) {
+      localStorage.removeItem(LSR_TOKEN_VAULT_STORAGE_KEY);
+      return;
+    }
     localStorage.setItem(LSR_TOKEN_VAULT_STORAGE_KEY, JSON.stringify(trimmed));
   } catch {
     // Ignore storage quota / privacy mode errors
@@ -5909,9 +6091,20 @@ function normalizeSystemVariable(raw = {}) {
 
 function persistSystemVariablesToLocal() {
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(SYS_VARS_STORAGE_KEY, JSON.stringify(state.systemVariables));
+    if (typeof localStorage === 'undefined') return;
+    if (isEnterpriseAuthEnabled()) {
+      // Never persist secret variables (isSecret or password/token/otp_seed) to localStorage in enterprise auth mode
+      const nonSecretOnly = (state.systemVariables || []).filter(
+        v => v && !v.isSecret && !isSecretVarCategory(v.category)
+      );
+      if (nonSecretOnly.length > 0) {
+        localStorage.setItem(SYS_VARS_STORAGE_KEY, JSON.stringify(nonSecretOnly));
+      } else {
+        localStorage.removeItem(SYS_VARS_STORAGE_KEY);
+      }
+      return;
     }
+    localStorage.setItem(SYS_VARS_STORAGE_KEY, JSON.stringify(state.systemVariables));
   } catch {
     // Ignore storage quota / privacy mode errors
   }
@@ -5919,10 +6112,14 @@ function persistSystemVariablesToLocal() {
 
 function persistSequencesToLocal() {
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LSR_SEQUENCES_STORAGE_KEY, JSON.stringify(state.savedSequences));
-      localStorage.setItem(LSR_ACTIVE_SEQ_STORAGE_KEY, state.loginSequence?.sequenceId || '');
+    if (typeof localStorage === 'undefined') return;
+    if (isEnterpriseAuthEnabled()) {
+      localStorage.removeItem(LSR_SEQUENCES_STORAGE_KEY);
+      localStorage.removeItem(LSR_ACTIVE_SEQ_STORAGE_KEY);
+      return;
     }
+    localStorage.setItem(LSR_SEQUENCES_STORAGE_KEY, JSON.stringify(state.savedSequences));
+    localStorage.setItem(LSR_ACTIVE_SEQ_STORAGE_KEY, state.loginSequence?.sequenceId || '');
   } catch {
     // Ignore storage quota / privacy mode errors
   }
@@ -6035,19 +6232,39 @@ function buildVariableAndSecretOptionsHtml(selectedVal = '') {
 }
 
 async function loadSystemVariables() {
+  const enterpriseMode = isEnterpriseAuthEnabled();
   let localVars = [];
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(SYS_VARS_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          localVars = parsed.map(normalizeSystemVariable).filter(Boolean);
+  if (!enterpriseMode) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(SYS_VARS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            localVars = parsed.map(normalizeSystemVariable).filter(Boolean);
+          }
         }
       }
+    } catch {
+      localVars = [];
     }
-  } catch {
-    localVars = [];
+  } else {
+    // Scrub any legacy secret entries from localStorage without loading them into state
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(SYS_VARS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            localVars = parsed
+              .map(normalizeSystemVariable)
+              .filter(v => v && !v.isSecret && !isSecretVarCategory(v.category));
+          }
+        }
+      }
+    } catch {
+      localVars = [];
+    }
   }
   if (localVars.length > 0) {
     state.systemVariables = localVars;
@@ -6068,14 +6285,20 @@ async function loadSystemVariables() {
         const sv = normalizeSystemVariable(rawSv);
         if (!sv) continue;
         const lv = localMap.get(sv.name);
-        if (lv && (!sv.value || sv.value === '[SECRET]' || sv.value === '[REDACTED]' || sv.value === '***')) {
+        if (
+          !enterpriseMode &&
+          lv &&
+          (!sv.value || sv.value === '[SECRET]' || sv.value === '[REDACTED]' || sv.value === '***')
+        ) {
           sv.value = lv.value;
         }
         localMap.delete(sv.name);
         merged.push(sv);
       }
       for (const leftover of localMap.values()) {
-        merged.push(leftover);
+        if (!enterpriseMode || (!leftover.isSecret && !isSecretVarCategory(leftover.category))) {
+          merged.push(leftover);
+        }
       }
       state.systemVariables = merged;
       persistSystemVariablesToLocal();
@@ -7974,21 +8197,26 @@ function deduplicateClientSequences(list = []) {
 }
 
 async function loadSavedLoginSequences() {
+  const enterpriseMode = isEnterpriseAuthEnabled();
   let localSequences = [];
   let localActiveId = '';
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const rawSeqs = localStorage.getItem(LSR_SEQUENCES_STORAGE_KEY);
-      if (rawSeqs) {
-        const parsed = JSON.parse(rawSeqs);
-        if (Array.isArray(parsed)) {
-          localSequences = deduplicateClientSequences(parsed);
+  if (!enterpriseMode) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const rawSeqs = localStorage.getItem(LSR_SEQUENCES_STORAGE_KEY);
+        if (rawSeqs) {
+          const parsed = JSON.parse(rawSeqs);
+          if (Array.isArray(parsed)) {
+            localSequences = deduplicateClientSequences(parsed);
+          }
         }
+        localActiveId = localStorage.getItem(LSR_ACTIVE_SEQ_STORAGE_KEY) || '';
       }
-      localActiveId = localStorage.getItem(LSR_ACTIVE_SEQ_STORAGE_KEY) || '';
+    } catch {
+      localSequences = [];
     }
-  } catch {
-    localSequences = [];
+  } else {
+    persistSequencesToLocal();
   }
 
   if (localSequences.length > 0) {
@@ -9754,6 +9982,9 @@ function initLoginSequenceRecorder() {
   const btnStudioClearStore = document.getElementById('btn-studio-clear-local-store');
   if (btnStudioClearStore) {
     btnStudioClearStore.addEventListener('click', () => {
+      for (const k of Object.keys(inMemoryAuthVault)) {
+        delete inMemoryAuthVault[k];
+      }
       try {
         if (typeof localStorage !== 'undefined') {
           localStorage.removeItem(LSR_TOKEN_VAULT_STORAGE_KEY);

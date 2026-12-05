@@ -64,9 +64,18 @@ export async function enforceTargetGovernance(
     targetPinStore = null,
     allowPrivate = false,
     sourceIp = null,
-    sourceIpMap = null
+    sourceIpMap = null,
+    deploymentGuardCheck = null,
+    onTargetGovernance = null
   } = {}
 ) {
+  const activeDeploymentGuard =
+    typeof deploymentGuardCheck === 'function'
+      ? deploymentGuardCheck
+      : typeof onTargetGovernance === 'function'
+        ? onTargetGovernance
+        : null;
+
   // 1. Standard URL SSRF validation on initial and redirect hops (forwarding allowPrivate)
   const urlCheck = validateTargetUrl(targetUrl, { allowPrivate });
   if (!urlCheck.valid) {
@@ -138,7 +147,7 @@ export async function enforceTargetGovernance(
       }
     }
 
-    return {
+    const govResult = {
       urlCheck,
       dnsRes,
       hostname: dnsRes.hostname,
@@ -147,6 +156,22 @@ export async function enforceTargetGovernance(
       sourceIp: dnsRes.sourceIp || null,
       sourceIpUsed: Boolean(dnsRes.sourceIpUsed)
     };
+    if (activeDeploymentGuard) {
+      try {
+        await activeDeploymentGuard({
+          url: targetUrl,
+          hostname: govResult.hostname,
+          resolvedIps: govResult.resolvedIps,
+          isRedirect: Boolean(isRedirect)
+        });
+      } catch (guardErr) {
+        if (guardErr && typeof guardErr === 'object') {
+          guardErr.isGovernanceBlock = true;
+        }
+        throw guardErr;
+      }
+    }
+    return govResult;
   }
 
   const cleanHost = String(urlCheck.hostname || '')
@@ -154,7 +179,7 @@ export async function enforceTargetGovernance(
     .replace(/\.+$/, '')
     .replace(/^\[|\]$/g, '');
   const literalIp = canonicalizeIpAddress(cleanHost);
-  return {
+  const govResult = {
     urlCheck,
     dnsRes: null,
     hostname: cleanHost,
@@ -163,6 +188,22 @@ export async function enforceTargetGovernance(
     sourceIp: null,
     sourceIpUsed: false
   };
+  if (activeDeploymentGuard) {
+    try {
+      await activeDeploymentGuard({
+        url: targetUrl,
+        hostname: govResult.hostname,
+        resolvedIps: govResult.resolvedIps,
+        isRedirect: Boolean(isRedirect)
+      });
+    } catch (guardErr) {
+      if (guardErr && typeof guardErr === 'object') {
+        guardErr.isGovernanceBlock = true;
+      }
+      throw guardErr;
+    }
+  }
+  return govResult;
 }
 
 /**
@@ -751,8 +792,16 @@ export async function fetchWithRetry(url, options = {}, retries = 2, timeout = 1
     httpAgent = null,
     httpsAgent = null,
     _pinVersionTracker = null,
+    deploymentGuardCheck = null,
+    onTargetGovernance = null,
     fetcher = null
   } = opts;
+  const activeDeploymentGuard =
+    typeof deploymentGuardCheck === 'function'
+      ? deploymentGuardCheck
+      : typeof onTargetGovernance === 'function'
+        ? onTargetGovernance
+        : null;
 
   const maxBytes = Number.isFinite(Number(opts.maxBytes)) && Number(opts.maxBytes) > 0
     ? Math.floor(Number(opts.maxBytes))
@@ -809,7 +858,8 @@ export async function fetchWithRetry(url, options = {}, retries = 2, timeout = 1
             targetPinStore,
             allowPrivate,
             sourceIp,
-            sourceIpMap
+            sourceIpMap,
+            deploymentGuardCheck: activeDeploymentGuard
           });
         }
 
@@ -1014,7 +1064,8 @@ export async function fetchWithRetry(url, options = {}, retries = 2, timeout = 1
             targetPinStore,
             allowPrivate,
             sourceIp,
-            sourceIpMap
+            sourceIpMap,
+            deploymentGuardCheck: activeDeploymentGuard
           });
 
           currentUrl = resolvedUrl;
@@ -1419,6 +1470,8 @@ const PROTECTED_FETCH_OPTION_KEYS = [
   'httpAgent',
   'httpsAgent',
   '_pinVersionTracker',
+  'deploymentGuardCheck',
+  'onTargetGovernance',
   'fetcher'
 ];
 
@@ -1472,6 +1525,7 @@ export function mergeGovernedFetchOptions(boundGovernance, callOptions = {}) {
     httpAgent: bound.httpAgent ?? null,
     httpsAgent: bound.httpsAgent ?? null,
     _pinVersionTracker: bound._pinVersionTracker ?? null,
+    deploymentGuardCheck: bound.deploymentGuardCheck ?? bound.onTargetGovernance ?? null,
     fetcher: bound.fetcher ?? null
   };
 }
@@ -1500,9 +1554,17 @@ export function createGovernedFetch({
   allowPrivate = false,
   retries = 2,
   timeout = 10000,
+  deploymentGuardCheck = null,
+  onTargetGovernance = null,
   fetcher = null
 } = {}) {
   const activeDnsResolver = dnsResolver || resolver || null;
+  const activeDeploymentGuard =
+    typeof deploymentGuardCheck === 'function'
+      ? deploymentGuardCheck
+      : typeof onTargetGovernance === 'function'
+        ? onTargetGovernance
+        : null;
   const activePinStore =
     targetPinStore ||
     (enforceDnsValidation || activeDnsResolver || resolveCache || sourceIp || sourceIpMap
@@ -1534,6 +1596,7 @@ export function createGovernedFetch({
       enforceDnsValidation || activeDnsResolver || resolveCache || activePinStore || sourceIp || sourceIpMap
     ),
     allowPrivate: Boolean(allowPrivate),
+    deploymentGuardCheck: activeDeploymentGuard,
     fetcher
   };
 

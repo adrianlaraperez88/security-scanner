@@ -3,7 +3,9 @@
  * Context-Window Pre-Filtering, and Per-Task Round-Robin Worker Rotation (`llmRotate`).
  */
 
+import crypto from 'node:crypto';
 import {
+  GEMINI_MODELS,
   HARD_FAILURE_STATUSES,
   SOFT_FAILURE_STATUSES,
   LlmProviderError,
@@ -11,9 +13,22 @@ import {
   callProvider,
   isQuotaExhaustedMessage,
   maskSecret,
+  normalizeGeminiModel,
 } from './llm-provider.js';
 
 export const COOLDOWN_LADDER_MS = Object.freeze([60_000, 300_000, 1_800_000]);
+export const DEFAULT_LLM_CACHE_TTL_MS = 3_600_000;
+
+const DEEP_ROLES = new Set([
+  'deep',
+  'attack-path',
+  'attack_path',
+  'exploit-chain',
+  'exploit_chain',
+  'reasoning',
+]);
+
+const FAST_ROLES = new Set(['fast', 'triage', 'fp-triage', 'classify']);
 
 /**
  * Fast character/token heuristic (~ceil(chars / 3.8) plus tool schema overhead).
@@ -131,10 +146,27 @@ export function bootstrapDefaultLlmProfiles(pool, env = process.env) {
   const specs = [];
   const geminiKey = envValue(env, 'GEMINI_API_KEY');
   if (geminiKey) {
+    const defaultGeminiModel = normalizeGeminiModel(
+      envValue(env, 'SECSCAN_GEMINI_MODEL') || GEMINI_MODELS.default
+    );
+    const deepGeminiModel = normalizeGeminiModel(
+      envValue(env, 'SECSCAN_GEMINI_DEEP_MODEL') || GEMINI_MODELS.deep
+    );
     specs.push({
       id: 'gemini',
       provider: 'gemini',
-      model: envValue(env, 'SECSCAN_GEMINI_MODEL') || 'gemini-2.5-flash',
+      model: defaultGeminiModel,
+      deepModel: deepGeminiModel,
+      roleModels: {
+        deep: deepGeminiModel,
+        'attack-path': deepGeminiModel,
+        'attack_path': deepGeminiModel,
+        'exploit-chain': deepGeminiModel,
+        'exploit_chain': deepGeminiModel,
+        reasoning: deepGeminiModel,
+        fast: GEMINI_MODELS.fast,
+        triage: GEMINI_MODELS.fast,
+      },
       apiKey: geminiKey,
       contextWindow: 1_000_000,
       rank: 1,
@@ -211,6 +243,9 @@ export class LlmPool {
     this.fetcher = opts.fetcher || globalThis.fetch;
     this.timeoutMs = Number(opts.timeoutMs ?? 60_000);
     this.recorder = opts.recorder || null;
+    this.cache = opts.cache || null;
+    this.defaultTenantId = opts.tenantId || 'default';
+    this.geminiClient = opts.geminiClient || null;
 
     /** @type {Map<string, object>} */
     this.profiles = new Map();
@@ -286,11 +321,37 @@ export class LlmPool {
         ? String(profile.source)
         : (existing?.source || (autoDiscovered ? 'env' : 'manual'));
 
+    const defaultModelForProvider =
+      nextProvider === 'gemini'
+        ? GEMINI_MODELS.default
+        : nextProvider === 'anthropic'
+          ? 'claude-sonnet-4-5'
+          : nextProvider === 'ollama'
+            ? 'llama3.1'
+            : 'gpt-4o';
+
+    const deepModel =
+      profile.deepModel !== undefined
+        ? String(profile.deepModel || '').trim()
+        : existing?.deepModel;
+
+    const roleModels =
+      profile.roleModels !== undefined
+        ? (profile.roleModels ? { ...profile.roleModels } : undefined)
+        : (existing?.roleModels ? { ...existing.roleModels } : undefined);
+
     const normalized = {
       id,
       name: profile.name || existing?.name || id,
       provider: nextProvider,
-      model: profile.model || existing?.model || 'gpt-4o',
+      model: profile.model || existing?.model || defaultModelForProvider,
+      ...(deepModel ? { deepModel } : {}),
+      ...(roleModels ? { roleModels } : {}),
+      ...(profile.useHttpTransport !== undefined
+        ? { useHttpTransport: Boolean(profile.useHttpTransport) }
+        : existing?.useHttpTransport !== undefined
+          ? { useHttpTransport: Boolean(existing.useHttpTransport) }
+          : {}),
       baseUrl: nextBaseUrl,
       apiKey: nextApiKey,
       contextWindow: Number(profile.contextWindow ?? existing?.contextWindow ?? 128_000),
@@ -784,18 +845,89 @@ export class LlmPool {
     return fitting.length > 0 ? fitting : [candidates[candidates.length - 1]];
   }
 
+  _resolveEffectiveProfile(profile, request, role) {
+    const normRole = String(role || '').toLowerCase();
+    let effectiveModel = profile.model;
+
+    if (profile.provider === 'gemini') {
+      const reqModel = typeof request?.model === 'string' ? request.model.trim() : '';
+      if (reqModel && /^gemini-/i.test(reqModel)) {
+        effectiveModel = normalizeGeminiModel(reqModel);
+      } else if (profile.roleModels && profile.roleModels[normRole]) {
+        effectiveModel = normalizeGeminiModel(profile.roleModels[normRole]);
+      } else if (DEEP_ROLES.has(normRole)) {
+        effectiveModel = normalizeGeminiModel(profile.deepModel || GEMINI_MODELS.deep);
+      } else if (FAST_ROLES.has(normRole)) {
+        effectiveModel = normalizeGeminiModel(GEMINI_MODELS.fast);
+      }
+    } else if (profile.roleModels && profile.roleModels[normRole]) {
+      effectiveModel = profile.roleModels[normRole];
+    }
+
+    return effectiveModel && effectiveModel !== profile.model
+      ? { ...profile, model: effectiveModel }
+      : profile;
+  }
+
   /**
    * Executes a completion request with context-window pre-filtering, equal-rank / worker round-robin
-   * selection, circuit breaker tracking, automatic pre-commit failover, and optional LlmRecorder logging.
+   * selection, circuit breaker tracking, automatic pre-commit failover, opt-in tenant-scoped caching,
+   * and optional LlmRecorder logging.
    *
    * @param {object} request
-   * @param {{ taskId?: string|null, role?: string, intentId?: string|null, recorder?: object|null, fetcher?: Function }} [options]
+   * @param {{ taskId?: string|null, role?: string, intentId?: string|null, recorder?: object|null, fetcher?: Function, cache?: object|null, tenantId?: string, geminiClient?: object|null }} [options]
    * @returns {Promise<object>}
    */
   async complete(
     request = {},
-    { taskId = null, role = 'planner', intentId = null, recorder = null, fetcher } = {}
+    {
+      taskId = null,
+      role = 'planner',
+      intentId = null,
+      recorder = null,
+      fetcher,
+      cache,
+      tenantId,
+      geminiClient,
+    } = {}
   ) {
+    const activeCache = cache !== undefined ? cache : this.cache;
+    const resolvedTenantId = String(tenantId || request?.tenantId || this.defaultTenantId || 'default');
+    const canCache = Boolean(
+      activeCache &&
+        typeof activeCache.get === 'function' &&
+        typeof activeCache.set === 'function' &&
+        typeof request?.cacheKey === 'string' &&
+        request.cacheKey.trim() &&
+        (request.temperature === 0 || request.cacheable === true) &&
+        !request.stream
+    );
+
+    const cacheDigest = canCache
+      ? crypto
+          .createHash('sha256')
+          .update(
+            JSON.stringify({
+              cacheKey: request.cacheKey,
+              role: String(role || 'planner'),
+              model: request.model || '',
+              system: typeof request.system === 'string' ? request.system : '',
+            })
+          )
+          .digest('hex')
+      : null;
+
+    if (canCache && cacheDigest) {
+      const cached = await activeCache.get('llm-pool', resolvedTenantId, cacheDigest);
+      if (cached && typeof cached === 'object') {
+        return {
+          ...cached,
+          cached: true,
+          failovers: [],
+        };
+      }
+    }
+
     const rawCandidates = this._buildCandidateChain({
       taskId,
       role,
@@ -816,17 +948,20 @@ export class LlmPool {
     const candidates = this.filterByContextWindow(rawCandidates, request);
     const activeRecorder = recorder || this.recorder;
     const activeFetcher = fetcher || this.fetcher;
+    const activeGeminiClient = geminiClient !== undefined ? geminiClient : this.geminiClient;
     const failovers = [];
     let lastError = null;
 
     for (const profile of candidates) {
+      const effectiveProfile = this._resolveEffectiveProfile(profile, request, role);
       const startMs = Date.now();
-      const builtReq = buildProviderRequest(profile, request);
+      const builtReq = buildProviderRequest(effectiveProfile, request);
 
       try {
-        const result = await callProvider(profile, request, {
+        const result = await callProvider(effectiveProfile, request, {
           fetcher: activeFetcher,
           timeoutMs: request.timeoutMs ?? this.timeoutMs,
+          geminiClient: activeGeminiClient,
         });
         const durationMs = Math.max(0, Date.now() - startMs);
 
@@ -838,8 +973,8 @@ export class LlmPool {
             role,
             intentId,
             profileId: profile.id,
-            provider: profile.provider,
-            model: result.model || profile.model,
+            provider: effectiveProfile.provider,
+            model: result.model || effectiveProfile.model,
             inputTokens: result.usage?.inputTokens ?? 0,
             outputTokens: result.usage?.outputTokens ?? 0,
             durationMs,
@@ -852,6 +987,29 @@ export class LlmPool {
             },
             responsePayload: result,
           });
+        }
+
+        if (canCache && cacheDigest) {
+          const cacheEntry = {
+            text: result.text,
+            toolCalls: Array.isArray(result.toolCalls) ? result.toolCalls : [],
+            usage: result.usage,
+            model: result.model || effectiveProfile.model,
+            provider: result.provider || effectiveProfile.provider,
+            finishReason: result.finishReason,
+            stopReason: result.stopReason,
+            ...(result.interactionId ? { interactionId: result.interactionId } : {}),
+            profileId: profile.id,
+          };
+          const ttlMs =
+            Number.isFinite(Number(request.cacheTtlMs)) && Number(request.cacheTtlMs) > 0
+              ? Math.floor(Number(request.cacheTtlMs))
+              : DEFAULT_LLM_CACHE_TTL_MS;
+          try {
+            await activeCache.set('llm-pool', resolvedTenantId, cacheDigest, cacheEntry, ttlMs);
+          } catch {
+            // Fail open on cache write guards/errors
+          }
         }
 
         return {
@@ -872,8 +1030,8 @@ export class LlmPool {
             role,
             intentId,
             profileId: profile.id,
-            provider: profile.provider,
-            model: profile.model,
+            provider: effectiveProfile.provider,
+            model: effectiveProfile.model,
             inputTokens: estimateTokens(request),
             outputTokens: 0,
             durationMs,
@@ -895,8 +1053,8 @@ export class LlmPool {
 
         failovers.push({
           profileId: profile.id,
-          provider: profile.provider,
-          model: profile.model,
+          provider: effectiveProfile.provider,
+          model: effectiveProfile.model,
           status: err?.status ?? 0,
           effectiveStatus,
           code: err?.code || 'LLM_PROVIDER_ERROR',

@@ -156,6 +156,8 @@ const FORBIDDEN_METADATA_HOSTS = [
   'metadata.internal',
   'metadata.local',
   'metadata.lan',
+  'metadata.azure.internal',
+  'metadata.azure.com',
   'instance-data',
   'instance-data.ec2.internal',
   'instance-data.internal',
@@ -195,6 +197,7 @@ export function isForbiddenMetadataHost(hostname) {
   if (
     clean === 'metadata' ||
     clean === '169.254.169.254' ||
+    clean === '169.254.170.2' ||
     clean === '100.100.100.200' ||
     FORBIDDEN_METADATA_HOSTS.some(host => clean === host || clean.endsWith(`.${host}`))
   ) {

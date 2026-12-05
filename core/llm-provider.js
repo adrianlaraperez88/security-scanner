@@ -1,8 +1,11 @@
 /**
- * Multi-Provider LLM Wire Adapter (`anthropic`, `openai`, `openai-responses`, `ollama`).
- * Implements SecScan quota-aware HTTP status classification (429 -> 402 hard trip on billing/quota exhaustion),
+ * Multi-Provider LLM Wire Adapter (`anthropic`, `openai`, `openai-responses`, `ollama`, `gemini`).
+ * Uses official `@google/genai` SDK Interactions API (`client.interactions.create`) for Gemini,
+ * implements SecScan quota-aware HTTP status classification (429 -> 402 hard trip on billing/quota exhaustion),
  * secret masking, request formatting, and response normalization.
  */
+
+import { GoogleGenAI } from '@google/genai';
 
 export const PROVIDERS = Object.freeze([
   'anthropic',
@@ -11,6 +14,45 @@ export const PROVIDERS = Object.freeze([
   'ollama',
   'gemini',
 ]);
+
+export const GEMINI_MODELS = Object.freeze({
+  default: 'gemini-3.8-flash',
+  deep: 'gemini-4-argon',
+  fast: 'gemini-3.5-flash-lite',
+});
+
+export const DEPRECATED_GEMINI_MODEL_RE = /^gemini-(?:1\.0|1\.5|2\.0|2\.5)\b/i;
+
+const _warnedDeprecatedGeminiModels = new Set();
+
+function resolveGeminiModel(model) {
+  const raw = typeof model === 'string' ? model.trim() : '';
+  if (!raw) {
+    return { model: GEMINI_MODELS.default, substitutedFrom: null };
+  }
+  const bare = raw.replace(/^models\//i, '');
+  if (DEPRECATED_GEMINI_MODEL_RE.test(bare)) {
+    if (!_warnedDeprecatedGeminiModels.has(raw)) {
+      _warnedDeprecatedGeminiModels.add(raw);
+      console.warn(
+        `[llm-provider] Deprecated Gemini model "${raw}" automatically upgraded to "${GEMINI_MODELS.default}".`
+      );
+    }
+    return { model: GEMINI_MODELS.default, substitutedFrom: raw };
+  }
+  return { model: raw, substitutedFrom: null };
+}
+
+/**
+ * Normalizes a Gemini model identifier, upgrading legacy/deprecated models
+ * (`gemini-1.0-*`, `gemini-1.5-*`, `gemini-2.0-*`, `gemini-2.5-*`) to `gemini-3.8-flash`.
+ *
+ * @param {string} model
+ * @returns {string}
+ */
+export function normalizeGeminiModel(model) {
+  return resolveGeminiModel(model).model;
+}
 
 const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set(['$schema', 'additionalProperties', '$id', '$ref', 'definitions', '$defs']);
 
@@ -26,23 +68,109 @@ function sanitizeGeminiSchema(schema) {
 }
 
 function normalizeGeminiTools(tools = []) {
-  const declarations = tools.map((t) => {
-    const fn = t.function || t;
+  return tools.map((t) => {
+    if (
+      t &&
+      typeof t === 'object' &&
+      !t.function &&
+      typeof t.type === 'string' &&
+      t.type !== 'function' &&
+      !t.parameters &&
+      !t.input_schema &&
+      !t.inputSchema
+    ) {
+      return t;
+    }
+    const fn = t?.function || t || {};
     const params =
       fn.parameters ||
       fn.input_schema ||
       fn.inputSchema ||
-      t.parameters ||
-      t.input_schema ||
-      t.inputSchema ||
+      t?.parameters ||
+      t?.input_schema ||
+      t?.inputSchema ||
       { type: 'object', properties: {} };
     return {
-      name: fn.name || t.name || 'tool',
-      description: fn.description || t.description || '',
+      type: 'function',
+      name: fn.name || t?.name || 'tool',
+      description: fn.description || t?.description || '',
       parameters: sanitizeGeminiSchema(params),
     };
   });
-  return [{ functionDeclarations: declarations }];
+}
+
+function buildGeminiInteractionsInput(nonSystemMessages = [], explicitInput) {
+  if (typeof explicitInput === 'string' || Array.isArray(explicitInput)) {
+    return explicitInput;
+  }
+  if (!Array.isArray(nonSystemMessages) || nonSystemMessages.length === 0) {
+    return '';
+  }
+  if (nonSystemMessages.length === 1) {
+    const first = nonSystemMessages[0];
+    const role = String(first?.role || 'user').toLowerCase();
+    if (
+      role === 'user' &&
+      !first?.type &&
+      !first?.toolCalls &&
+      !first?.tool_calls &&
+      typeof first?.content === 'string'
+    ) {
+      return first.content;
+    }
+  }
+
+  const steps = [];
+  for (const m of nonSystemMessages) {
+    if (!m) continue;
+    if (m.type && typeof m.type === 'string') {
+      steps.push(m);
+      continue;
+    }
+    const role = String(m.role || 'user').toLowerCase();
+    const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+
+    if (role === 'tool' || role === 'function') {
+      steps.push({
+        type: 'function_result',
+        call_id: m.tool_call_id || m.call_id || `call_${steps.length + 1}`,
+        name: m.name || 'tool',
+        result: text,
+      });
+      continue;
+    }
+
+    if (role === 'assistant' || role === 'model') {
+      if (text) {
+        steps.push({
+          type: 'model_output',
+          content: [{ type: 'text', text }],
+        });
+      }
+      const tcList = Array.isArray(m.toolCalls)
+        ? m.toolCalls
+        : Array.isArray(m.tool_calls)
+          ? m.tool_calls
+          : [];
+      for (const tc of tcList) {
+        steps.push({
+          type: 'function_call',
+          id: tc.id || `call_${steps.length + 1}`,
+          name: tc.name || tc.function?.name || 'tool',
+          arguments: safeJsonParse(tc.arguments ?? tc.function?.arguments, {}),
+        });
+      }
+      continue;
+    }
+
+    steps.push({
+      type: 'user_input',
+      content: Array.isArray(m.content)
+        ? m.content.map((part) => (typeof part === 'string' ? { type: 'text', text: part } : part))
+        : [{ type: 'text', text }],
+    });
+  }
+  return steps;
 }
 
 export const HARD_FAILURE_STATUSES = new Set([401, 402, 403, 404]);
@@ -221,7 +349,22 @@ function normalizeOpenAiResponsesTools(tools = []) {
  */
 export function buildProviderRequest(
   profile = {},
-  { messages = [], system = '', tools = [], temperature, maxTokens, stream = false } = {}
+  {
+    messages = [],
+    system = '',
+    tools = [],
+    temperature,
+    maxTokens,
+    stream = false,
+    input,
+    store,
+    responseSchema,
+    jsonSchema,
+    response_format: responseFormatInput,
+    previousInteractionId,
+    previous_interaction_id: previousInteractionIdSnake,
+    model: requestedModelRaw,
+  } = {}
 ) {
   const provider = (profile.provider || 'openai').toLowerCase();
   if (!PROVIDERS.includes(provider)) {
@@ -296,17 +439,19 @@ export function buildProviderRequest(
   }
 
   if (provider === 'gemini') {
-    const model = profile.model || 'gemini-2.5-flash';
+    const requestedGeminiModel =
+      typeof requestedModelRaw === 'string' && /^gemini-/i.test(requestedModelRaw.trim())
+        ? requestedModelRaw.trim()
+        : '';
+    const { model, substitutedFrom } = resolveGeminiModel(requestedGeminiModel || profile.model);
     const base = (profile.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
     let url;
-    if (/:(stream)?generateContent$/i.test(base)) {
+    if (/\/interactions$/i.test(base)) {
       url = base;
-    } else if (base.endsWith('/models')) {
-      url = `${base}/${encodeURIComponent(model)}:generateContent`;
-    } else if (/\/v1(beta)?$/.test(base)) {
-      url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
+    } else if (/\/v1(?:beta|alpha)?$/i.test(base)) {
+      url = `${base}/interactions`;
     } else {
-      url = `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      url = `${base}/v1beta/interactions`;
     }
 
     // API key goes in a header only; never in the URL query string (avoids leaking into logs).
@@ -316,30 +461,47 @@ export function buildProviderRequest(
       ...(profile.headers || {}),
     };
 
-    const contents = nonSystemMessages.map((m) => ({
-      role: m.role === 'assistant' || m.role === 'model' ? 'model' : 'user',
-      parts: [
-        {
-          text: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
-        },
-      ],
-    }));
-
     const body = {
-      contents: contents.length > 0 ? contents : [{ role: 'user', parts: [{ text: '' }] }],
+      model,
+      input: buildGeminiInteractionsInput(nonSystemMessages, input),
+      store: store === true,
     };
     if (combinedSystem) {
-      body.systemInstruction = { parts: [{ text: combinedSystem }] };
+      body.system_instruction = combinedSystem;
     }
     const generationConfig = {
-      ...(resolvedMaxTokens ? { maxOutputTokens: resolvedMaxTokens } : {}),
+      ...(resolvedMaxTokens ? { max_output_tokens: resolvedMaxTokens } : {}),
       ...(temperature !== undefined ? { temperature } : {}),
     };
     if (Object.keys(generationConfig).length > 0) {
-      body.generationConfig = generationConfig;
+      body.generation_config = generationConfig;
     }
     if (Array.isArray(tools) && tools.length > 0) {
       body.tools = normalizeGeminiTools(tools);
+    }
+
+    const rawSchema = responseSchema || jsonSchema;
+    if (responseFormatInput && typeof responseFormatInput === 'object') {
+      body.response_format = {
+        ...responseFormatInput,
+        ...(responseFormatInput.schema
+          ? { schema: sanitizeGeminiSchema(responseFormatInput.schema) }
+          : {}),
+      };
+    } else if (rawSchema && typeof rawSchema === 'object') {
+      body.response_format = {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: sanitizeGeminiSchema(rawSchema),
+      };
+    }
+
+    const prevId = previousInteractionId || previousInteractionIdSnake;
+    if (typeof prevId === 'string' && prevId.trim()) {
+      body.previous_interaction_id = prevId.trim();
+    }
+    if (stream === true) {
+      body.stream = true;
     }
 
     return {
@@ -349,6 +511,7 @@ export function buildProviderRequest(
       body,
       bodyText: JSON.stringify(body),
       provider,
+      ...(substitutedFrom ? { substitutedFrom } : {}),
     };
   }
 
@@ -543,6 +706,67 @@ export function parseProviderResponse(provider, rawJson) {
   }
 
   if (normProvider === 'gemini') {
+    const hasInteractionShape =
+      Array.isArray(raw.steps) ||
+      typeof raw.output_text === 'string' ||
+      (raw.usage && typeof raw.usage === 'object') ||
+      (typeof raw.id === 'string' && !Array.isArray(raw.candidates));
+
+    if (hasInteractionShape || !Array.isArray(raw.candidates)) {
+      const steps = Array.isArray(raw.steps) ? raw.steps : [];
+      let turnStartIdx = 0;
+      for (let i = steps.length - 1; i >= 0; i--) {
+        if (steps[i]?.type === 'user_input') {
+          turnStartIdx = i + 1;
+          break;
+        }
+      }
+
+      const textParts = [];
+      const toolCalls = [];
+      for (let i = turnStartIdx; i < steps.length; i++) {
+        const step = steps[i];
+        if (!step) continue;
+        if (step.type === 'model_output' && Array.isArray(step.content)) {
+          for (const block of step.content) {
+            if (!block) continue;
+            if ((block.type === 'text' || block.type === undefined) && typeof block.text === 'string') {
+              textParts.push(block.text);
+            }
+          }
+        } else if (step.type === 'function_call') {
+          toolCalls.push({
+            id: step.id || step.call_id || `call_${toolCalls.length + 1}`,
+            name: step.name || '',
+            arguments: safeJsonParse(step.arguments ?? step.args, {}),
+          });
+        }
+      }
+
+      const text =
+        typeof raw.output_text === 'string' && raw.output_text.length > 0
+          ? raw.output_text
+          : textParts.join('');
+      const u = raw.usage || {};
+      const inputTokens = Number(u.total_input_tokens ?? u.input_tokens ?? u.initial_input_tokens ?? u.inputTokens ?? 0);
+      const outputTokens = Number(u.total_output_tokens ?? u.output_tokens ?? u.outputTokens ?? 0);
+      const totalTokens = Number(u.total_tokens ?? u.totalTokens ?? inputTokens + outputTokens);
+      const finishReason = raw.status || raw.finishReason || 'completed';
+
+      return {
+        text,
+        toolCalls,
+        usage: { inputTokens, outputTokens, totalTokens },
+        model: raw.model || raw.modelVersion || '',
+        provider: normProvider,
+        finishReason,
+        stopReason: toolCalls.length > 0 ? 'tool_use' : finishReason,
+        ...(raw.id ? { interactionId: raw.id } : {}),
+        raw,
+      };
+    }
+
+    // Legacy generateContent mock fixture backwards compatibility
     const candidate = Array.isArray(raw.candidates) ? raw.candidates[0] : null;
     const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
     const textParts = [];
@@ -750,8 +974,201 @@ async function readResponseBodyWithLimit(res, signal, maxBytes = MAX_LLM_RESPONS
   }
 }
 
+function createGoogleGenAIClient(profile = {}, timeoutMs = 60000) {
+  const apiKey = typeof profile?.apiKey === 'string' ? profile.apiKey.trim() : '';
+  const envKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+  if (!apiKey && !envKey && !profile?.baseUrl) {
+    throw new LlmProviderError('Missing Gemini API key', {
+      status: 401,
+      effectiveStatus: 401,
+      code: 'MISSING_API_KEY',
+      isHardFailure: true,
+      isSoftFailure: false,
+      provider: 'gemini',
+    });
+  }
+
+  const sdkOpts = {};
+  if (apiKey) sdkOpts.apiKey = apiKey;
+
+  const httpOptions = {};
+  if (profile?.baseUrl) {
+    const trimmedBase = String(profile.baseUrl).trim().replace(/\/+$/, '');
+    const verMatch = trimmedBase.match(/\/(v1(?:beta|alpha)?)$/i);
+    if (verMatch) {
+      const rootBase = trimmedBase.slice(0, -verMatch[0].length);
+      if (rootBase) httpOptions.baseUrl = rootBase;
+      sdkOpts.apiVersion = verMatch[1];
+    } else if (trimmedBase) {
+      httpOptions.baseUrl = trimmedBase;
+    }
+  }
+  if (profile?.headers && typeof profile.headers === 'object') {
+    httpOptions.headers = { ...profile.headers };
+  }
+  if (timeoutMs > 0) {
+    httpOptions.timeout = timeoutMs;
+  }
+  if (Object.keys(httpOptions).length > 0) {
+    sdkOpts.httpOptions = httpOptions;
+  }
+
+  return new GoogleGenAI(sdkOpts);
+}
+
+function normalizeGeminiSdkError(err, timedOut = false) {
+  if (err instanceof LlmProviderError) return err;
+
+  const isAbort =
+    timedOut ||
+    err?.name === 'AbortError' ||
+    err?.name === 'RequestTimeoutError' ||
+    err?.name === 'APIUserAbortError' ||
+    err?.code === 'ABORT_ERR' ||
+    err?.code === 20;
+
+  if (isAbort) {
+    return new LlmProviderError(err?.message || 'Gemini interaction request timed out', {
+      status: 408,
+      effectiveStatus: 408,
+      code: 'ETIMEDOUT',
+      isHardFailure: false,
+      isSoftFailure: true,
+      provider: 'gemini',
+    });
+  }
+
+  const status = Number(err?.status ?? err?.statusCode ?? 0);
+  const rawBody =
+    typeof err?.body === 'string'
+      ? err.body
+      : err?.error
+        ? JSON.stringify(err.error)
+        : String(err?.message || '');
+
+  if (status > 0) {
+    const quotaExhausted = isQuotaExhaustedMessage(status, rawBody || err?.message || '');
+    const effectiveStatus = quotaExhausted ? 402 : status;
+    const parsedErr =
+      (err?.error && typeof err.error === 'object' ? err.error : safeJsonParse(rawBody, null)) || {};
+    const errObj = parsedErr.error || parsedErr;
+    const code =
+      (typeof errObj?.code === 'string' && errObj.code) ||
+      (typeof errObj?.status === 'string' && errObj.status) ||
+      (typeof errObj?.type === 'string' && errObj.type) ||
+      (quotaExhausted ? 'insufficient_quota' : `HTTP_${status}`);
+    const message =
+      (typeof errObj?.message === 'string' && errObj.message) ||
+      err?.message ||
+      rawBody ||
+      `Gemini API returned HTTP ${status}`;
+    const retryAfterHeader =
+      typeof err?.headers?.get === 'function'
+        ? err.headers.get('retry-after')
+        : err?.headers?.['retry-after'] ?? err?.headers?.['Retry-After'];
+
+    return new LlmProviderError(message, {
+      status,
+      effectiveStatus,
+      code,
+      isHardFailure: HARD_FAILURE_STATUSES.has(effectiveStatus),
+      isSoftFailure:
+        !HARD_FAILURE_STATUSES.has(effectiveStatus) &&
+        (SOFT_FAILURE_STATUSES.has(effectiveStatus) || effectiveStatus >= 500),
+      retryAfterMs: parseRetryAfterMs(retryAfterHeader),
+      provider: 'gemini',
+      rawBody,
+    });
+  }
+
+  return new LlmProviderError(err?.message || 'Gemini SDK transport failure', {
+    status: 0,
+    effectiveStatus: 503,
+    code: err?.code || 'NETWORK_ERROR',
+    isHardFailure: false,
+    isSoftFailure: true,
+    provider: 'gemini',
+    rawBody,
+  });
+}
+
 /**
- * Executes an HTTP completion request against the given provider profile.
+ * Executes a Gemini completion using the official `@google/genai` SDK Interactions API
+ * (`client.interactions.create`), enforcing request timeout and normalizing errors into `LlmProviderError`.
+ *
+ * @param {object} profile
+ * @param {object} [request]
+ * @param {object} [options]
+ * @returns {Promise<{ text: string, toolCalls: Array<object>, usage: object, model: string, provider: string, finishReason: string, interactionId?: string }>}
+ */
+export async function callGeminiInteraction(
+  profile = {},
+  request = {},
+  { timeoutMs = 60000, geminiClient = null } = {}
+) {
+  const built = buildProviderRequest({ ...profile, provider: 'gemini' }, request);
+  const client = geminiClient || createGoogleGenAIClient(profile, timeoutMs);
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer = null;
+
+  const sdkRequestOptions = {
+    signal: controller.signal,
+    ...(timeoutMs > 0 ? { timeout_ms: timeoutMs } : {}),
+  };
+
+  let interaction;
+  try {
+    const callPromise = client.interactions.create(built.body, sdkRequestOptions);
+    if (timeoutMs > 0) {
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          const timeoutErr = new Error('Gemini interaction request timed out');
+          timeoutErr.name = 'AbortError';
+          reject(timeoutErr);
+        }, timeoutMs);
+      });
+      interaction = await Promise.race([callPromise, timeoutPromise]);
+    } else {
+      interaction = await callPromise;
+    }
+  } catch (err) {
+    throw normalizeGeminiSdkError(err, timedOut || controller.signal.aborted);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  if (interaction && interaction.status === 'failed') {
+    const firstErr = Array.isArray(interaction.errors) ? interaction.errors[0] : null;
+    const msg = firstErr?.message || 'Gemini interaction failed';
+    const code = firstErr?.code || 'INTERACTION_FAILED';
+    throw new LlmProviderError(msg, {
+      status: 502,
+      effectiveStatus: 502,
+      code: String(code),
+      isHardFailure: false,
+      isSoftFailure: true,
+      provider: 'gemini',
+      rawBody: JSON.stringify(interaction),
+    });
+  }
+
+  const normalized = parseProviderResponse('gemini', interaction || {});
+  if (!normalized.model) {
+    normalized.model = built.body.model || profile?.model || GEMINI_MODELS.default;
+  }
+  if (built.substitutedFrom) {
+    normalized.substitutedFrom = built.substitutedFrom;
+  }
+  return normalized;
+}
+
+/**
+ * Executes a completion request against the given provider profile.
+ * For `gemini`, defaults to the official `@google/genai` SDK (`client.interactions.create`) unless
+ * a custom `fetcher` mock or `profile.useHttpTransport === true` is provided.
  * Throws `LlmProviderError` on non-2xx responses or transport timeouts.
  *
  * @param {object} profile
@@ -762,9 +1179,20 @@ async function readResponseBodyWithLimit(res, signal, maxBytes = MAX_LLM_RESPONS
 export async function callProvider(
   profile,
   request = {},
-  { fetcher = globalThis.fetch, timeoutMs = 60000, maxResponseBytes = MAX_LLM_RESPONSE_BYTES } = {}
+  {
+    fetcher = globalThis.fetch,
+    timeoutMs = 60000,
+    maxResponseBytes = MAX_LLM_RESPONSE_BYTES,
+    geminiClient = null,
+  } = {}
 ) {
   const built = buildProviderRequest(profile, request);
+  const hasCustomFetcher = typeof fetcher === 'function' && fetcher !== globalThis.fetch;
+
+  if (built.provider === 'gemini' && !profile?.useHttpTransport && (geminiClient || !hasCustomFetcher)) {
+    return await callGeminiInteraction(profile, request, { timeoutMs, geminiClient });
+  }
+
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
@@ -845,8 +1273,11 @@ export async function callProvider(
 
   const parsedJson = safeJsonParse(bodyText, {});
   const normalized = parseProviderResponse(built.provider, parsedJson);
-  if (!normalized.model && profile.model) {
-    normalized.model = profile.model;
+  if (!normalized.model) {
+    normalized.model = built.body?.model || profile.model || '';
+  }
+  if (built.substitutedFrom) {
+    normalized.substitutedFrom = built.substitutedFrom;
   }
   return normalized;
 }

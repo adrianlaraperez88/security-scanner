@@ -232,6 +232,21 @@ export function isDisallowedIp(ip, { allowPrivate = false } = {}) {
 }
 
 /**
+ * Checks whether an IP address belongs to any CIDR in `allowedCidrs`.
+ *
+ * @param {string} ip
+ * @param {string[]} allowedCidrs
+ * @returns {boolean}
+ */
+export function isIpInAllowedCidrs(ip, allowedCidrs) {
+  const canon = canonicalizeIpAddress(ip);
+  if (!canon || !Array.isArray(allowedCidrs) || allowedCidrs.length === 0) {
+    return false;
+  }
+  return allowedCidrs.some(cidr => ipMatchesCidr(canon, cidr));
+}
+
+/**
  * Validates a normalized target URL against SSRF and Scope/Deny asset gate rules.
  *
  * @param {string} targetUrl
@@ -958,6 +973,9 @@ function buildRecommendedCommands(normalizedUrl, realIp) {
  * @param {string} targetInput
  * @param {{
  *   allowPrivate?: boolean,
+ *   allowedCidrs?: string[],
+ *   isIpAllowed?: (ip: string) => boolean,
+ *   deploymentGuardCheck?: Function,
  *   rules?: Array<object>,
  *   dnsResolver?: object | Function,
  *   fetchFn?: Function,
@@ -973,6 +991,15 @@ function buildRecommendedCommands(normalizedUrl, realIp) {
  */
 export async function discoverWebsiteRealIp(targetInput, options = {}) {
   const allowPrivate = Boolean(options.allowPrivate);
+  const hasAllowedCidrs = Array.isArray(options.allowedCidrs);
+  const allowedCidrs = hasAllowedCidrs ? options.allowedCidrs : null;
+  const isIpAllowedFn = typeof options.isIpAllowed === 'function' ? options.isIpAllowed : null;
+  const deploymentGuardCheck =
+    typeof options.deploymentGuardCheck === 'function'
+      ? options.deploymentGuardCheck
+      : typeof options.onTargetGovernance === 'function'
+        ? options.onTargetGovernance
+        : null;
   const rules = Array.isArray(options.rules) ? options.rules : [];
   const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
     ? Number(options.timeoutMs)
@@ -980,6 +1007,19 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
   const maxVerifyCandidates = Number.isFinite(Number(options.maxVerifyCandidates)) && Number(options.maxVerifyCandidates) >= 0
     ? Math.floor(Number(options.maxVerifyCandidates))
     : 8;
+
+  const isCandidateBlocked = (ip) => {
+    const canon = canonicalizeIpAddress(ip);
+    if (!canon || net.isIP(canon) === 0) return true;
+    if (isDisallowedIp(canon, { allowPrivate })) return true;
+    if (allowPrivate && hasAllowedCidrs && voidsExemption(canon) && !isIpInAllowedCidrs(canon, allowedCidrs)) {
+      return true;
+    }
+    if (isIpAllowedFn && !isIpAllowedFn(canon)) {
+      return true;
+    }
+    return false;
+  };
 
   const rawNormalized = normalizeTargetInput(targetInput);
   const validation = validateTarget(rawNormalized, { allowPrivate, rules });
@@ -998,6 +1038,12 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
   // Immediate return for bare IP literal targets
   if (net.isIP(hostname) !== 0) {
     const canonIp = canonicalizeIpAddress(hostname) || hostname;
+    if (isCandidateBlocked(canonIp)) {
+      const err = new Error(`Target IP "${canonIp}" is not permitted by allowedCidrs / IP policy`);
+      err.code = isMetadataOrForbiddenIP(canonIp) ? 'CLOUD_IMDS_BLOCKED' : 'PRIVATE_TARGET_FORBIDDEN';
+      err.isGovernanceBlock = true;
+      throw err;
+    }
     const cdn = classifyCdnIp(canonIp);
     const candidate = {
       ip: canonIp,
@@ -1040,7 +1086,7 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
     const canon = canonicalizeIpAddress(rawIp);
     if (!canon || net.isIP(canon) === 0) return;
 
-    let blocked = isDisallowedIp(canon, { allowPrivate });
+    let blocked = isCandidateBlocked(canon);
     if (!blocked && rules.length > 0) {
       const ipGate = evaluateAssetGate(
         { url: normalizedUrl, hostname, resolvedIps: [canon] },
@@ -1139,7 +1185,7 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
     .filter(c => c && isValidDnsHostname(c));
 
   // Step B: Fetch baseline target response (unless skipHttp === true)
-  const safePrimaryIps = primaryIps.filter(ip => !isDisallowedIp(ip, { allowPrivate }));
+  const safePrimaryIps = primaryIps.filter(ip => !isCandidateBlocked(ip));
   let baseline = {
     status: null,
     headers: {},
@@ -1151,9 +1197,10 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
   };
 
   if (options.skipHttp !== true && !(primaryIps.length > 0 && safePrimaryIps.length === 0)) {
+    let governedBaselineFetch = null;
     try {
       let rawBaselineRes;
-      if (typeof options.fetchFn === 'function') {
+      if (typeof options.fetchFn === 'function' && !deploymentGuardCheck) {
         rawBaselineRes = await options.fetchFn(normalizedUrl, {
           headers: options.headers || {},
           timeoutMs
@@ -1170,15 +1217,17 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
               return [...v4, ...v6].map(ip => canonicalizeIpAddress(ip)).filter(Boolean);
             }
           : null;
-        const governedFetch = createGovernedFetch({
+        governedBaselineFetch = createGovernedFetch({
           allowPrivate,
           scopeRules: rules,
-          enforceDnsValidation: true,
+          enforceDnsValidation: !options.fetchFn || Boolean(options.dnsResolver),
           ...(baselineGovernanceDns ? { dnsResolver: baselineGovernanceDns } : {}),
+          ...(deploymentGuardCheck ? { deploymentGuardCheck } : {}),
+          ...(typeof options.fetchFn === 'function' ? { fetcher: options.fetchFn } : {}),
           retries: 0,
           timeout: timeoutMs
         });
-        rawBaselineRes = await governedFetch(normalizedUrl, {
+        rawBaselineRes = await governedBaselineFetch(normalizedUrl, {
           ...(options.headers ? { headers: options.headers } : {})
         });
       }
@@ -1188,6 +1237,10 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
       }
     } catch {
       // Baseline HTTP failure is non-fatal; DNS/SPF/MX/subdomain discovery continues
+    } finally {
+      try {
+        governedBaselineFetch?.destroyAgents?.();
+      } catch {}
     }
   }
 
@@ -1292,11 +1345,12 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
 
     await mapWithConcurrency(preProbeCandidates, 4, async (candidate) => {
       // Defensive guardrail re-check right before issuing any probe
-      if (candidate.blockedByPolicy || isDisallowedIp(candidate.ip, { allowPrivate })) {
+      if (candidate.blockedByPolicy || isCandidateBlocked(candidate.ip)) {
         candidate.blockedByPolicy = true;
         return;
       }
 
+      let probeFetch = null;
       try {
         let rawProbeRes;
         if (typeof options.probeFn === 'function') {
@@ -1306,12 +1360,13 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
             timeoutMs
           });
         } else {
-          const probeFetch = createGovernedFetch({
+          probeFetch = createGovernedFetch({
             allowPrivate,
             scopeRules: rules,
             sourceIp: `${hostname}=${candidate.ip}`,
             timeout: timeoutMs,
             retries: 0,
+            ...(deploymentGuardCheck ? { deploymentGuardCheck } : {}),
             ...(typeof options.fetchFn === 'function' ? { fetcher: options.fetchFn } : {})
           });
           rawProbeRes = await probeFetch(normalizedUrl, {
@@ -1332,6 +1387,10 @@ export async function discoverWebsiteRealIp(targetInput, options = {}) {
           ok: false,
           error: err?.message || String(err)
         };
+      } finally {
+        try {
+          probeFetch?.destroyAgents?.();
+        } catch {}
       }
     });
   }

@@ -334,7 +334,9 @@ export async function diagnoseTarget(targetUrl, {
   timeoutMs = 6000,
   dnsResolver = null,
   scopeRules = null,
-  fetcher = null
+  fetcher = null,
+  deploymentGuardCheck = null,
+  onTargetGovernance = null
 } = {}) {
   const permitPrivate = Boolean(allowPrivate);
 
@@ -484,8 +486,16 @@ export async function diagnoseTarget(targetUrl, {
     ? Number(timeoutMs)
     : 6000;
 
+  const activeDeploymentGuard =
+    typeof deploymentGuardCheck === 'function'
+      ? deploymentGuardCheck
+      : typeof onTargetGovernance === 'function'
+        ? onTargetGovernance
+        : null;
+  let governedFetch = null;
+
   try {
-    const governedFetch = createGovernedFetch({
+    governedFetch = createGovernedFetch({
       enforceDnsValidation: true,
       targetPinStore,
       allowPrivate: permitPrivate,
@@ -493,6 +503,7 @@ export async function diagnoseTarget(targetUrl, {
       dnsResolver,
       retries: 0,
       timeout: effectiveTimeout,
+      ...(activeDeploymentGuard ? { deploymentGuardCheck: activeDeploymentGuard } : {}),
       ...(typeof fetcher === 'function' ? { fetcher } : {})
     });
     const probeRes = await governedFetch(targetUrl, {}, 0, effectiveTimeout);
@@ -556,7 +567,10 @@ export async function diagnoseTarget(targetUrl, {
       code === 'SSRF_POLICY_BLOCKED' ||
       code === 'TARGET_RULE_BLOCKED' ||
       code === 'TARGET_OUT_OF_SCOPE' ||
-      code === 'DNS_REBIND_OR_PRIVATE_IP'
+      code === 'DNS_REBIND_OR_PRIVATE_IP' ||
+      code === 'DOMAIN_NOT_VERIFIED' ||
+      code === 'PRIVATE_TARGET_FORBIDDEN' ||
+      code === 'CLOUD_IMDS_BLOCKED'
     ) {
       return {
         ok: false,
@@ -565,6 +579,7 @@ export async function diagnoseTarget(targetUrl, {
         issueOrigin: 'policy_block',
         latencyMs: durationMs,
         resolvedIps,
+        ...(code ? { code } : {}),
         reason: msg,
         recommendation: 'Probe was blocked by security governance policies.'
       };
@@ -632,5 +647,9 @@ export async function diagnoseTarget(targetUrl, {
       reason: `HTTP connection failed: ${msg}`,
       recommendation: 'Check target server availability and connectivity.'
     };
+  } finally {
+    try {
+      governedFetch?.destroyAgents?.();
+    } catch {}
   }
 }

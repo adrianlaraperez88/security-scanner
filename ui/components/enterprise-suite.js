@@ -6,10 +6,24 @@
  * EASM drift, and Executive Board Reports.
  */
 
+import {
+  applyPermissionVisibility,
+  formatPermissionDeniedMessage,
+  getAuthState,
+  getAuthHeaders,
+  hasPermission,
+  logoutSession,
+  mountAdminAccessPanel,
+  refreshAuthPermissions,
+  subscribeAuthChange,
+  syncAuthSessionFromResponse
+} from './auth-gate.js';
+
 export const MAX_SBOM_CLIENT_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 // Module-local memory only — NEVER persist bearer tokens in Web Storage.
 let activeBearerToken = '';
+let unsubscribeEnterpriseAuth = null;
 
 /**
  * Escapes HTML special characters to neutralize XSS in rendered templates.
@@ -51,7 +65,7 @@ export function isSafeExternalOrApiUrl(rawUrl) {
  * @returns {{ hasToken: boolean }}
  */
 export function getActiveBearerTokenStatus() {
-  return { hasToken: Boolean(activeBearerToken) };
+  return { hasToken: Boolean(activeBearerToken || getAuthState().hasToken) };
 }
 
 /**
@@ -440,17 +454,21 @@ function triageStatusPillHtml(status) {
 }
 
 async function apiFetchJson(url, fetchOpts = {}) {
+  const method = String(fetchOpts.method || 'GET').toUpperCase();
   const headers = {
     Accept: 'application/json',
     ...(fetchOpts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...getAuthHeaders(method),
     ...(activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {}),
     ...(fetchOpts.headers || {})
   };
-  const res = await fetch(url, { ...fetchOpts, headers });
+  const res = await fetch(url, { credentials: 'same-origin', ...fetchOpts, headers });
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (!res.ok) {
     const err = new Error(data?.error || `HTTP ${res.status}`);
     err.status = res.status;
+    err.code = data?.code || null;
+    err.payload = data;
     throw err;
   }
   return data;
@@ -611,11 +629,15 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
   if (!rootEl) return;
 
   const subTabs = [
-    { id: 'labs', label: '🧪 CVE Verification Labs' },
-    { id: 'p0-discovery', label: '🕸️ SPA & OAST Discovery' },
-    { id: 'p1-sbom-ci', label: '📦 SBOM & CI Gate' },
-    { id: 'p2-templates-sync', label: '🧩 YAML Templates & Issue Sync' },
-    { id: 'p3-enterprise', label: '🔐 Enterprise Ops' }
+    { id: 'labs', label: '🧪 CVE Verification Labs', reqAny: 'scans:read,scans:write' },
+    { id: 'p0-discovery', label: '🕸️ SPA & OAST Discovery', reqAny: 'scans:read,scans:write' },
+    { id: 'p1-sbom-ci', label: '📦 SBOM & CI Gate', reqAny: 'scans:read,scans:write' },
+    { id: 'p2-templates-sync', label: '🧩 YAML Templates & Issue Sync', reqAny: 'scans:read,scans:write,issues:sync' },
+    {
+      id: 'p3-enterprise',
+      label: '🔐 Enterprise Ops',
+      reqAny: 'vault:read,vault:write,scans:read,reports:read,easm:read,runners:manage,users:manage,targets:verify,apikeys:manage,audit:read'
+    }
   ];
 
   let activeSubTab = 'labs';
@@ -661,6 +683,7 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
             aria-controls="es-subpanel-${t.id}"
             tabindex="${idx === 0 ? '0' : '-1'}"
             data-es-subtab="${t.id}"
+            data-require-any-perm="${escapeHtml(t.reqAny)}"
           >${escapeHtml(t.label)}</button>
         `).join('')}
       </div>
@@ -1535,6 +1558,17 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
             </div>
           </article>
         </div>
+
+        <!-- Domain Verification, API Keys, Users & Audit Log -->
+        <article class="es-card" data-es-role="admin-access-card" data-require-any-perm="targets:verify,apikeys:manage,users:manage,audit:read">
+          <div class="es-card-header">
+            <div>
+              <h3 class="es-card-title">🛡️ Domain Verification, API Keys, Users &amp; Audit Log</h3>
+              <p class="es-muted">Manage target ownership proofs (<code class="es-code">/api/targets/verify</code>), tenant API keys, RBAC users, and SHA-256 audit log.</p>
+            </div>
+          </div>
+          <div data-es-role="admin-access-mount"></div>
+        </article>
       </section>
     </div>
   `;
@@ -1779,6 +1813,10 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
 
   async function loadCveLabs() {
     hideAlert(labsFeedbackEl);
+    if (!hasPermission('scans:read')) {
+      renderLabsList([]);
+      return;
+    }
     try {
       const data = await apiFetchJson('/api/cves/labs');
       const labs = Array.isArray(data?.labs) ? data.labs : [];
@@ -1789,7 +1827,8 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
       renderLabsList(labs);
     } catch (err) {
       renderLabsList([]);
-      showAlert(labsFeedbackEl, `Could not load /api/cves/labs: ${err.message}`, 'warning');
+      const msg = err?.status === 403 ? formatPermissionDeniedMessage(err) : `Could not load /api/cves/labs: ${err.message}`;
+      showAlert(labsFeedbackEl, msg, 'warning');
     }
   }
 
@@ -2646,6 +2685,9 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
         body: JSON.stringify(bodyPayload)
       });
       activeBearerToken = data?.token || data?.accessToken || '';
+      syncAuthSessionFromResponse({ ...data, authenticated: true });
+      await refreshAuthPermissions();
+      syncSubtabVisibility();
       await refreshAllP3();
     } catch (err) {
       showAlert(authErrorEl, `Login failed: ${err.message}`, 'danger');
@@ -2654,6 +2696,7 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
 
   rootEl.querySelector('[data-es-action="auth-logout"]')?.addEventListener('click', async () => {
     clearActiveBearerToken();
+    await logoutSession();
     await refreshAllP3();
   });
 
@@ -3176,15 +3219,30 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
     }
   });
 
+  function syncSubtabVisibility() {
+    applyPermissionVisibility(rootEl);
+    const activeBtn = typeof rootEl.querySelector === 'function' ? rootEl.querySelector('.es-subnav-btn.is-active') : null;
+    if (activeBtn && typeof activeBtn.classList?.contains === 'function' && activeBtn.classList.contains('hidden')) {
+      const firstVisible = Array.from(rootEl.querySelectorAll('.es-subnav-btn') || []).find(
+        b => !(typeof b.classList?.contains === 'function' && b.classList.contains('hidden'))
+      );
+      firstVisible?.click?.();
+    }
+  }
+
   async function refreshAllP3() {
     await refreshAuthMe();
-    await Promise.allSettled([
-      refreshVaultStatus(),
-      refreshVaultSecrets(),
-      refreshFindingsTriage(),
-      refreshRunnersAndJobs(),
-      refreshExecutiveReport()
-    ]);
+    const tasks = [];
+    if (hasPermission('vault:read')) {
+      tasks.push(refreshVaultStatus(), refreshVaultSecrets());
+    }
+    if (hasPermission('scans:read')) {
+      tasks.push(refreshFindingsTriage(), refreshRunnersAndJobs());
+    }
+    if (hasPermission('reports:read')) {
+      tasks.push(refreshExecutiveReport());
+    }
+    await Promise.allSettled(tasks);
   }
 
   rootEl.querySelector('[data-es-action="refresh-p3"]')?.addEventListener('click', refreshAllP3);
@@ -3194,6 +3252,28 @@ export async function renderEnterpriseSuitePanel(rootEl, opts = {}) {
   rootEl.querySelector('[data-es-action="refresh-triage"]')?.addEventListener('click', refreshFindingsTriage);
   rootEl.querySelector('[data-es-action="refresh-runners"]')?.addEventListener('click', refreshRunnersAndJobs);
   rootEl.querySelector('[data-es-action="refresh-exec"]')?.addEventListener('click', refreshExecutiveReport);
+
+  const adminAccessMountEl = rootEl.querySelector('[data-es-role="admin-access-mount"]');
+  if (adminAccessMountEl) {
+    mountAdminAccessPanel(adminAccessMountEl);
+  }
+  syncSubtabVisibility();
+
+  if (unsubscribeEnterpriseAuth) {
+    unsubscribeEnterpriseAuth();
+    unsubscribeEnterpriseAuth = null;
+  }
+  unsubscribeEnterpriseAuth = subscribeAuthChange(nextAuth => {
+    currentTenantId = nextAuth?.tenantId || 'default';
+    if (!nextAuth?.authenticated) {
+      activeBearerToken = '';
+    }
+    void refreshAuthMe();
+    syncSubtabVisibility();
+    if (adminAccessMountEl) {
+      mountAdminAccessPanel(adminAccessMountEl);
+    }
+  });
 
   // Initial loads
   await Promise.allSettled([

@@ -49,12 +49,12 @@ import {
   McpHttpClient
 } from '../../core/mcphttp.js';
 
-// ── 1. Catalog Enrichment Tests (All 84 Checks) ───────────────────────────────
+// ── 1. Catalog Enrichment Tests (All 88 Checks) ───────────────────────────────
 
-test('catalog: all 86 checks in checks/*.js have CWE, OWASP, CVSS, remediation, and references via getCheckMeta', () => {
+test('catalog: all 88 checks in checks/*.js have CWE, OWASP, CVSS, remediation, and references via getCheckMeta', () => {
   const checksDir = path.join(process.cwd(), 'checks');
   const checkFiles = fs.readdirSync(checksDir).filter(f => f.endsWith('.js'));
-  assert.equal(checkFiles.length, 86, 'Expected 86 check plugins in checks/');
+  assert.equal(checkFiles.length, 88, 'Expected 88 check plugins in checks/');
 
   for (const file of checkFiles) {
     const checkId = file.replace(/\.js$/, '');
@@ -84,10 +84,10 @@ test('catalog: all 86 checks in checks/*.js have CWE, OWASP, CVSS, remediation, 
   assert.ok(fallback.owasp.includes('Server-Side Request Forgery'));
   assert.equal(typeof fallback.cvssScore, 'number');
 
-  // Verify getCatalogByCategory groups all 86 checks cleanly
+  // Verify getCatalogByCategory groups all 88 checks cleanly
   const byCategory = getCatalogByCategory();
   const totalGrouped = Object.values(byCategory).reduce((acc, arr) => acc + arr.length, 0);
-  assert.equal(totalGrouped, 86);
+  assert.equal(totalGrouped, 88);
 
   // Verify getCheckInfo backward-compatibility
   assert.deepEqual(getCheckInfo('xss'), getCheckMeta('xss'));

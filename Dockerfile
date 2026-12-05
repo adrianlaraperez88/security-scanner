@@ -23,11 +23,12 @@ USER node
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
-    PORT=4321
+    PORT=4321 \
+    SECSCAN_AUTH_ENABLED=1
 
 EXPOSE 4321
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 4321) + '/api/meta', { headers: { Host: 'localhost:' + (process.env.PORT || 4321) } }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 4321) + '/healthz', { headers: { Host: 'localhost:' + (process.env.PORT || 4321) } }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 CMD ["node", "core/server.js"]
